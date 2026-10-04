@@ -42,6 +42,7 @@ find_package(nlohmann_json REQUIRED)
 add_library(${PROJECT_NAME}
   src/param_loader.cpp
   src/conversions.cpp
+  src/drone_selector_driver.cpp
   src/fleet_conversions.cpp
   src/global_guidance.cpp
   src/planner_guidance.cpp
@@ -130,6 +131,13 @@ if(BUILD_TESTING)
   target_link_libraries(test_local_planner_node ${PROJECT_NAME})
   ament_target_dependencies(test_local_planner_node rclcpp mgg_msgs
     sensor_msgs nav_msgs)
+  # The drone selector driver uses the OctoMap-free rolling voxel map and a
+  # mola_snapshot planner: outside the MGG_WITH_OCTOMAP conditional.
+  ament_add_gtest(test_drone_selector_driver
+    test/test_drone_selector_driver.cpp TIMEOUT 300)
+  target_link_libraries(test_drone_selector_driver ${PROJECT_NAME})
+  ament_target_dependencies(test_drone_selector_driver rclcpp mgg_msgs
+    geometry_msgs sensor_msgs nav_msgs)
   if(mgg_map_octomap_WITH_OCTOMAP)
     target_compile_definitions(test_map_backend PRIVATE MGG_WITH_OCTOMAP)
     # These scenes are built by inserting points into the OctoMap backend.

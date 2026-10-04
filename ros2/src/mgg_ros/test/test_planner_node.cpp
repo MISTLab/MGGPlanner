@@ -2352,8 +2352,13 @@ TEST_F(PlannerNodeTest, ArchitectureParameter) {
       {rclcpp::Parameter("exploration_architecture", "v3")}), std::invalid_argument);
   auto aerial = makeNode("architecture_aerial", "world",
       {rclcpp::Parameter("exploration_architecture", "v2"),
-       rclcpp::Parameter("RobotParams.type", "kAerialRobot")});
-  EXPECT_EQ(aerial->get_parameter("exploration_architecture").as_string(), "legacy");
+       rclcpp::Parameter("RobotParams.type", "kAerialRobot"),
+       rclcpp::Parameter("viewpoint_selector.handover_distance_m", 4.9),
+       rclcpp::Parameter("viewpoint_selector.v_max_mps", 1.0),
+       rclcpp::Parameter("viewpoint_selector.yaw_rate_max_rps", 1.0)});
+  // p1b lifts p1a's aerial restriction: an aerial v2 planner runs the
+  // viewpoint selector.
+  EXPECT_EQ(aerial->get_parameter("exploration_architecture").as_string(), "v2");
 }
 
 std::shared_ptr<mgg_msgs::srv::PlanObjective::Response> narrowGuidanceObjective(

@@ -87,6 +87,7 @@
 #include "mgg_core/tour_planner.h"
 #include "mgg_core/fleet_coordinator.h"
 #include "mgg_map_octomap/mola_map.h"
+#include "mgg_ros/drone_selector_driver.h"
 #include "mgg_ros/keyframe_trajectory.h"
 
 namespace mgg {
@@ -125,6 +126,13 @@ class PlannerNode : public rclcpp::Node {
 
  private:
   void setupGuidance();
+  /// Aerial v2 only: the drone viewpoint selector's driver, configured from
+  /// the viewpoint_selector.* parameters in the planning frame.
+  void setupSelectorDriver();
+  /// Hands the exclusions in force to the selector driver, if any. Called
+  /// under the planner mutex after every accepted change of either set.
+  void updateSelectorExclusions();
+  std::unique_ptr<DroneSelectorDriver> selector_driver_;
   void guidanceTick();
   bool objectiveRouteIsGuidance() const;
   void onLocalPlannerStatus(mgg_msgs::msg::LocalPlannerStatus::ConstSharedPtr msg);

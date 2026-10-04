@@ -288,10 +288,6 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
   if (exploration_architecture_ != "legacy" && exploration_architecture_ != "v2") {
     throw std::invalid_argument("exploration_architecture must be legacy or v2");
   }
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-    exploration_architecture_ = "legacy";
-    set_parameter(rclcpp::Parameter("exploration_architecture", "legacy"));
-  }
 
   // The map: an octree built from point clouds, or the MOLA product a
   // mapping process publishes, placed in the planning frame by the
@@ -912,6 +908,9 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
       [this]() { expandGlobalGraphTimerCallback(); }, callback_group_);
 
   if (objectiveRouteIsGuidance()) setupGuidance();
+  if (exploration_architecture_ == "v2" &&
+      robot_params_.type == mgg::RobotType::kAerialRobot)
+    setupSelectorDriver();
 
   // The one way that choice bites: use_sim_time true with nothing publishing
   // /clock leaves ROS time pinned at zero, so the timer never fires and the
@@ -2947,6 +2946,7 @@ void PlannerNode::onNoGoZones(
   if (centres != no_go_zones_) {
     no_go_zones_ = std::move(centres);
     refreshNoGoZones();
+    updateSelectorExclusions();
     // Route costs change with the edges the searches leave out.
     ++graph_revision_;
     RCLCPP_INFO(get_logger(), "%zu no-go zone(s) of %.2f m radius",
@@ -2983,6 +2983,7 @@ void PlannerNode::onNoGoDiscs(
     no_go_disc_centres_ = std::move(centres);
     no_go_disc_reaches_ = std::move(reaches);
     refreshNoGoZones();
+    updateSelectorExclusions();
     ++graph_revision_;
   }
 }
@@ -3023,6 +3024,7 @@ void PlannerNode::onScoutingExclusions(
   scouting_exclusion_centres_ = std::move(centres);
   scouting_exclusion_reaches_ = std::move(reaches);
   scouting_zones_.set(scouting_exclusion_centres_, scouting_exclusion_reaches_);
+  updateSelectorExclusions();
   // The tour's candidates change: solve again.
   ++tour_assignment_version_;
   publishScoutingRevision();
@@ -3045,12 +3047,73 @@ void PlannerNode::refreshScoutingExclusions() {
   scouting_exclusion_centres_.clear();
   scouting_exclusion_reaches_.clear();
   scouting_zones_.set({}, std::vector<double>{});
+  updateSelectorExclusions();
   ++scouting_counters_.lapsed;
   ++tour_assignment_version_;
   publishScoutingRevision();
   RCLCPP_WARN(get_logger(),
               "scouting exclusions lapsed: none received for %.1f s",
               scouting_exclusion_ttl_s_);
+}
+
+void PlannerNode::setupSelectorDriver() {
+  const std::string p = "viewpoint_selector.";
+  mgg::DroneSelectorParams selector;
+  mgg::DroneViewpointParams& view = selector.viewpoint;
+  view.band_low_m = declareOrGet<double>(this, p + "band_low_m", view.band_low_m);
+  view.band_high_m =
+      declareOrGet<double>(this, p + "band_high_m", view.band_high_m);
+  view.dwell_clearance_m = declareOrGet<double>(
+      this, p + "dwell_clearance_m", view.dwell_clearance_m);
+  view.vertical_fov_rad = declareOrGet<double>(
+      this, p + "vertical_fov_rad", view.vertical_fov_rad);
+  view.horizontal_fov_rad = declareOrGet<double>(
+      this, p + "horizontal_fov_rad", view.horizontal_fov_rad);
+  view.gain_range_m =
+      declareOrGet<double>(this, p + "gain_range_m", view.gain_range_m);
+  // No defaults: the deployment sets them from the drone's EGO lookahead,
+  // cruise speed and yaw rate; DroneSelector refuses them unset.
+  const double unset = std::numeric_limits<double>::quiet_NaN();
+  selector.handover_distance_m =
+      declareOrGet<double>(this, p + "handover_distance_m", unset);
+  selector.v_max_mps = declareOrGet<double>(this, p + "v_max_mps", unset);
+  selector.yaw_rate_max_rps =
+      declareOrGet<double>(this, p + "yaw_rate_max_rps", unset);
+  selector.retire_radius_m = declareOrGet<double>(
+      this, p + "retire_radius_m", selector.retire_radius_m);
+  selector.deadline_ms =
+      declareOrGet<double>(this, p + "deadline_ms", selector.deadline_ms);
+
+  // The drone's window: 20 x 20 x 8 m of 0.2 m voxels, following z.
+  mgg::RollingWindowParams window;
+  const auto size = declareOrGet<std::vector<double>>(
+      this, p + "window_size_m", std::vector<double>{20.0, 20.0, 8.0});
+  if (size.size() != 3) {
+    throw std::invalid_argument(
+        "viewpoint_selector.window_size_m must have three values");
+  }
+  window.window_size_m = Eigen::Vector3d(size[0], size[1], size[2]);
+  window.resolution = declareOrGet<double>(this, p + "resolution", 0.2);
+  window.follow_vertical =
+      declareOrGet<bool>(this, p + "follow_vertical", true);
+  try {
+    selector_driver_ = std::make_unique<DroneSelectorDriver>(
+        *this, world_frame_, selector, window);
+  } catch (const std::invalid_argument& error) {
+    throw std::invalid_argument(
+        std::string("viewpoint_selector: ") + error.what() +
+        " (handover_distance_m, v_max_mps and yaw_rate_max_rps must be set)");
+  }
+  RCLCPP_INFO(get_logger(),
+              "viewpoint selector in '%s': window %.1f x %.1f x %.1f m at "
+              "%.2f m, handover %.2f m, v_max %.2f m/s, yaw rate %.2f rad/s",
+              world_frame_.c_str(), size[0], size[1], size[2],
+              window.resolution, selector.handover_distance_m,
+              selector.v_max_mps, selector.yaw_rate_max_rps);
+}
+
+void PlannerNode::updateSelectorExclusions() {
+  if (selector_driver_) selector_driver_->setExclusions(scouting_zones_, no_go_);
 }
 
 bool PlannerNode::scoutingPathAdmissible(const std::vector<mgg::StateVec>& path) {
