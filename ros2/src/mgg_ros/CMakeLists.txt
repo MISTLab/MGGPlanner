@@ -141,6 +141,20 @@ if(BUILD_TESTING)
   target_link_libraries(test_drone_selector_driver ${PROJECT_NAME})
   ament_target_dependencies(test_drone_selector_driver rclcpp mgg_msgs
     geometry_msgs sensor_msgs nav_msgs)
+  # The selector replay runner (C5 component selector, selector_replay.cpp):
+  # recorded bags through the production DroneSelectorDriver, at
+  # build/mgg_ros/mgg_selector_replay.
+  find_package(rosbag2_cpp REQUIRED)
+  find_package(OpenSSL REQUIRED)
+  add_executable(mgg_selector_replay test/selector_replay.cpp)
+  target_link_libraries(mgg_selector_replay ${PROJECT_NAME} OpenSSL::Crypto)
+  ament_target_dependencies(mgg_selector_replay rclcpp rosbag2_cpp
+    geometry_msgs sensor_msgs nav_msgs)
+  ament_add_gtest(test_selector_replay test/test_selector_replay.cpp
+    TIMEOUT 600)
+  target_link_libraries(test_selector_replay ${PROJECT_NAME} OpenSSL::Crypto)
+  ament_target_dependencies(test_selector_replay rclcpp rosbag2_cpp
+    geometry_msgs sensor_msgs nav_msgs)
   if(mgg_map_octomap_WITH_OCTOMAP)
     target_compile_definitions(test_map_backend PRIVATE MGG_WITH_OCTOMAP)
     # These scenes are built by inserting points into the OctoMap backend.
