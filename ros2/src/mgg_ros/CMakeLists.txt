@@ -43,6 +43,7 @@ add_library(${PROJECT_NAME}
   src/param_loader.cpp
   src/conversions.cpp
   src/drone_selector_driver.cpp
+  src/drone_plan_request.cpp
   src/fleet_conversions.cpp
   src/global_guidance.cpp
   src/planner_guidance.cpp
@@ -144,6 +145,9 @@ if(BUILD_TESTING)
     ament_add_gtest(test_planner_node test/test_planner_node.cpp)
     target_link_libraries(test_planner_node ${PROJECT_NAME})
     ament_target_dependencies(test_planner_node rclcpp mgg_msgs)
+    ament_add_gtest(test_drone_plan_request test/test_drone_plan_request.cpp TIMEOUT 300)
+    target_link_libraries(test_drone_plan_request ${PROJECT_NAME})
+    ament_target_dependencies(test_drone_plan_request rclcpp mgg_msgs sensor_msgs)
     # Two planners exploring one corridor over real topics: seconds, not
     # milliseconds.
     ament_add_gtest(test_fleet_exploration test/test_fleet_exploration.cpp

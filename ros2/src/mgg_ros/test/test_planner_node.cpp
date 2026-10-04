@@ -372,6 +372,70 @@ class MolaFloorProduct {
 
 class PlannerNodeTestPeer {
  public:
+  static DroneSelectorDriver& selector(PlannerNode& node) {
+    return *node.selector_driver_;
+  }
+  static void dronePlan(PlannerNode& node,
+      const std::shared_ptr<mgg_msgs::srv::PlannerSrv::Request>& request,
+      std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response>& response) {
+    node.onPlanRequest(request, response);
+  }
+  static bool droneProgress(PlannerNode& node, double dz) {
+    return node.explorationEndpointProgress(node.current_state_.head<3>() +
+                                            Eigen::Vector3d(0, 0, dz));
+  }
+  static void selectorExport(PlannerNode& node) { node.exportSelectorFrontiersTick(); }
+  static void droneFarGraph(PlannerNode& node) {
+    node.global_graph_->reset();
+    mgg::Vertex* previous = nullptr;
+    for (int i = 0; i <= 15; ++i) {
+      auto* v = new mgg::Vertex(node.global_graph_->generateVertexID(),
+                                mgg::StateVec(i * 3.0, 0.1, 1.7, 0));
+      v->robot_id = node.planning_params_.robot_id;
+      node.global_graph_->addVertex(v);
+      if (previous) node.global_graph_->addEdge(previous, v, 3.0);
+      previous = v;
+    }
+    previous->type = mgg::VertexType::kFrontier;
+    previous->vol_gain.is_frontier = true;
+    previous->vol_gain.gain = 100000;
+    previous->vol_gain.num_unknown_voxels = 100000;
+    ++node.graph_revision_;
+    node.flight_reach_m_ = 1.0;  // v2 must not cap by legacy battery reach.
+  }
+  static void droneVerticalGraph(PlannerNode& node, double dz) {
+    node.global_graph_->reset();
+    auto* start = new mgg::Vertex(node.global_graph_->generateVertexID(), node.current_state_);
+    node.global_graph_->addVertex(start);
+    auto state = node.current_state_;
+    state.z() += dz;
+    auto* goal = new mgg::Vertex(node.global_graph_->generateVertexID(), state);
+    goal->robot_id = node.planning_params_.robot_id;
+    goal->type = mgg::VertexType::kFrontier;
+    goal->vol_gain.is_frontier = true;
+    goal->vol_gain.gain = 100000;
+    node.global_graph_->addVertex(goal);
+    node.global_graph_->addEdge(start, goal, dz);
+    ++node.graph_revision_;
+  }
+  static void droneBypassChecks(PlannerNode& node) {
+    EXPECT_EQ(node.local_graph_->getNumVertices(), 0);
+    EXPECT_TRUE(node.lifted_targets_.empty());
+    EXPECT_EQ(node.aerial_counters_.lifted_proposed, 0);
+    EXPECT_EQ(node.aerial_counters_.reach_cap_rejects, 0u);
+  }
+  static std::vector<mgg::Vertex> selectorFrontiers(PlannerNode& node) {
+    std::vector<mgg::Vertex> vertices;
+    for (const auto& [id, v] : node.global_graph_->vertices_map_)
+      if (v && v->type == mgg::VertexType::kFrontier) vertices.push_back(*v);
+    return vertices;
+  }
+  static void refreshSelectorExports(PlannerNode& node, const SelectorFrontierSnapshot& snapshot) {
+    node.refreshSelectorFrontiers(snapshot);
+  }
+  static void ageDroneOdometry(PlannerNode& node) {
+    node.last_odometry_received_ -= std::chrono::seconds(60);
+  }
   static void guidanceExploreCycle(PlannerNode& node) {
     if (node.guidance_.mode().session_id.empty()) {
       mgg_msgs::srv::SetLocalPlannerMode::Request request;
@@ -2344,6 +2408,17 @@ class PlannerNodeTest : public ::testing::Test {
   static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
 };
+
+// The selector request binary reuses this OctoMap fixture without registering
+// the legacy suite twice.
+#ifndef MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY
+TEST_F(PlannerNodeTest, DroneV2VerticalProgress) {
+  auto node = makeNode("v2_progress", "world",
+      {rclcpp::Parameter("exploration_architecture", "v2")});
+  PlannerNodeTestPeer::setAerialRobot(*node);
+  EXPECT_TRUE(PlannerNodeTestPeer::droneProgress(*node, 2.0));
+  EXPECT_FALSE(PlannerNodeTestPeer::droneProgress(*node, 0.1));
+}
 
 TEST_F(PlannerNodeTest, ArchitectureParameter) {
   auto node = makeNode("architecture_default");
@@ -12393,4 +12468,5 @@ TEST_F(PlannerNodeTest, ARealFortyCentimetreStepIsRefused) {
   PlannerNodeTestPeer::shortcutAndResample(*node, up, {});
   EXPECT_TRUE(up.empty());
 }
+#endif  // MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY
 }  // namespace mgg_ros

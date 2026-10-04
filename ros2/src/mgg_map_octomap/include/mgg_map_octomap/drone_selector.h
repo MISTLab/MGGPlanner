@@ -94,7 +94,11 @@ struct SelectorAnswer {
 class DroneSelector {
  public:
   /// Throws std::invalid_argument for an unset or invalid parameter.
-  explicit DroneSelector(const DroneSelectorParams& params);
+  explicit DroneSelector(const DroneSelectorParams& params,
+                         std::function<uint64_t()> allocate_goal_id = {});
+  /// Completed, positive-gain candidates with no pending dependencies.
+  /// Reads cached work only; never casts rays or advances evaluation.
+  std::vector<DroneViewpoint> validatedViewpoints(const MapInterface& map) const;
 
   SelectorReport cycle(const MapInterface& map, const MapChange& change,
                        const StateVec& pose, double now_s,
@@ -176,7 +180,8 @@ class DroneSelector {
   double resolution_ = 0.0;
   uint64_t map_revision_ = 0;
   std::optional<Commitment> commitment_;
-  uint64_t last_goal_id_ = 0;
+  uint64_t last_goal_id_ = 0;  // Standalone algorithm users only.
+  std::function<uint64_t()> allocate_goal_id_;
   int empty_cycles_ = 0;
   bool frontiers_first_ = true;
   /// The cluster id the next round of candidate/gain work starts from.

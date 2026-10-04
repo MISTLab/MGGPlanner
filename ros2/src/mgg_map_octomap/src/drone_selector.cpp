@@ -37,8 +37,9 @@ bool sameZones(const NoGoZones& a, const NoGoZones& b) {
 
 }  // namespace
 
-DroneSelector::DroneSelector(const DroneSelectorParams& params)
-    : params_(params) {
+DroneSelector::DroneSelector(const DroneSelectorParams& params,
+                             std::function<uint64_t()> allocate_goal_id)
+    : params_(params), allocate_goal_id_(std::move(allocate_goal_id)) {
   if (!finiteNonNegative(params.handover_distance_m) ||
       !finiteNonNegative(params.retire_radius_m) ||
       !finitePositive(params.v_max_mps) ||
@@ -423,8 +424,26 @@ bool DroneSelector::certified(const MapInterface& map) const {
          map.getVoxelStatus(c->view.state.head<3>()) == VoxelStatus::kFree;
 }
 
+std::vector<DroneViewpoint> DroneSelector::validatedViewpoints(const MapInterface& map) const {
+  std::vector<DroneViewpoint> views;
+  for (const auto& [id, entry] : entries_) {
+    if (entry.regenerate) continue;
+    for (const auto& candidate : entry.candidates) {
+      if (!candidate.gain.complete() || candidate.gain.visible() <= 0 ||
+          dependsOnPending(candidate.view.dependency) ||
+          excluded(candidate.view.state.head<3>()) ||
+          map.getVoxelStatus(candidate.view.state.head<3>()) != VoxelStatus::kFree)
+        continue;
+      auto view = candidate.view;
+      view.gain = candidate.gain.visible();
+      views.push_back(std::move(view));
+    }
+  }
+  return views;
+}
+
 void DroneSelector::commit(const DroneViewpoint& view) {
-  commitment_ = Commitment{view, ++last_goal_id_};
+  commitment_ = Commitment{view, allocate_goal_id_ ? allocate_goal_id_() : ++last_goal_id_};
 }
 
 const DroneSelector::Candidate* DroneSelector::best(

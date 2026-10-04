@@ -50,6 +50,30 @@ bool hasFloatField(const sensor_msgs::msg::PointCloud2& cloud,
 
 }  // namespace
 
+std::uint64_t DroneSelectorDriver::allocateGoalIdLocked() { return ++last_goal_id_; }
+
+std::uint64_t DroneSelectorDriver::allocateGoalId() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return allocateGoalIdLocked();
+}
+
+std::vector<mgg::DroneViewpoint> DroneSelectorDriver::validatedViewpoints() const {
+  return frontierSnapshot().viewpoints;
+}
+
+SelectorFrontierSnapshot DroneSelectorDriver::frontierSnapshot() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  SelectorFrontierSnapshot snapshot;
+  snapshot.window = map_.window();
+  snapshot.pending_regions = pending_regions_;
+  if (!now_ns_ || !readiness(node_.now().nanoseconds()).empty()) {
+    snapshot.pending_regions.push_back(snapshot.window);
+  } else {
+    snapshot.viewpoints = selector_.validatedViewpoints(map_);
+  }
+  return snapshot;
+}
+
 DroneSelectorDriver::DroneSelectorDriver(
     rclcpp::Node& node, const std::string& planning_frame,
     const mgg::DroneSelectorParams& selector,
@@ -58,7 +82,7 @@ DroneSelectorDriver::DroneSelectorDriver(
       planning_frame_(planning_frame),
       params_(selector),
       map_(window),
-      selector_(selector) {
+      selector_(selector, [this] { return allocateGoalIdLocked(); }) {
   if (planning_frame_.empty())
     throw std::invalid_argument("DroneSelectorDriver: empty planning frame");
   status_.status = Status::WAITING_FOR_MAP;
@@ -183,6 +207,7 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   const mgg::MapChange change = std::exchange(undelivered_, mgg::MapChange{});
   const mgg::SelectorReport report =
       selector_.cycle(map_, change, *pose_, now.seconds(), expired);
+  pending_regions_ = report.pending_regions;
   checkHanded(report);
   updateStatus(report.status, report.reason, report.map_revision, false);
 }
@@ -225,6 +250,7 @@ mgg::SelectorAnswer DroneSelectorDriver::answer(const mgg::StateVec& state,
   }
   mgg::SelectorAnswer result =
       selector_.answer(map_, state, request.continuation, now.seconds());
+  pending_regions_ = result.report.pending_regions;
   if (result.goal) {
     handed_ = Handed{result.goal_id, result.goal->state.head<3>()};
   } else if (result.report.reason != "commitment_unverified") {

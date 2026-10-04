@@ -75,6 +75,14 @@ struct SelectorRequest {
   bool continuation = false;
 };
 
+/// One atomic, read-only view of cached selector evidence for the temporary
+/// phase-1b global frontier bridge. Coverage cells replace this in phase 2.
+struct SelectorFrontierSnapshot {
+  std::vector<mgg::DroneViewpoint> viewpoints;
+  Eigen::AlignedBox3d window;
+  std::vector<Eigen::AlignedBox3d> pending_regions;
+};
+
 class DroneSelectorDriver {
  public:
   /// Throws std::invalid_argument for invalid selector or window parameters.
@@ -92,6 +100,11 @@ class DroneSelectorDriver {
   mgg::SelectorAnswer answer(const mgg::StateVec& state,
                              const SelectorRequest& request,
                              const rclcpp::Time& now);
+
+  std::vector<mgg::DroneViewpoint> validatedViewpoints() const;
+  SelectorFrontierSnapshot frontierSnapshot() const;
+  /// Far answers share the driver's sequence with local commitments.
+  std::uint64_t allocateGoalId();
 
   /// The latest status, published or not.
   mgg_msgs::msg::LocalPlannerStatus status() const;
@@ -142,8 +155,12 @@ class DroneSelectorDriver {
   mutable std::mutex mutex_;
   mgg::RollingVoxelMap map_;
   mgg::DroneSelector selector_;
+  std::uint64_t last_goal_id_ = 0;
+  /// Called with mutex_ held (including from the selector's commit callback).
+  std::uint64_t allocateGoalIdLocked();
   /// Map changes made since the selector's last cycle.
   mgg::MapChange undelivered_;
+  std::vector<Eigen::AlignedBox3d> pending_regions_;
 
   std::deque<QueuedPoints> points_;
   std::deque<QueuedOrigin> origins_;

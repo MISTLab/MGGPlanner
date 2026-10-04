@@ -133,6 +133,16 @@ class PlannerNode : public rclcpp::Node {
   /// under the planner mutex after every accepted change of either set.
   void updateSelectorExclusions();
   std::unique_ptr<DroneSelectorDriver> selector_driver_;
+  bool droneExplorationV2() const;
+  bool answerDronePlanRequest(
+      const std::shared_ptr<mgg_msgs::srv::PlannerSrv::Request>& request,
+      std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response>& response);
+  void exportSelectorFrontiersTick();
+  bool explorationEndpointProgress(const Eigen::Vector3d& endpoint) const;
+  rclcpp::TimerBase::SharedPtr selector_export_timer_;
+  void refreshSelectorFrontiers(const SelectorFrontierSnapshot& snapshot);
+  std::weak_ptr<mgg::GraphManager> selector_export_graph_;
+  std::map<int, mgg::DroneViewpoint> selector_exports_;
   void guidanceTick();
   bool objectiveRouteIsGuidance() const;
   void onLocalPlannerStatus(mgg_msgs::msg::LocalPlannerStatus::ConstSharedPtr msg);
