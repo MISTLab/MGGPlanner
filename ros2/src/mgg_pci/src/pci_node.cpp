@@ -27,12 +27,16 @@ std::string retryStatusReason(const std::string& reason, double delay_seconds) {
 }
 
 std::string statusJson(const std::string& state, std::int64_t stamp_ns,
-                       const std::string& reason) {
+                       const std::string& reason, const PlanIdentity& identity) {
   nlohmann::json result = {
       {"stamp_ns", stamp_ns},
       {"state", state.substr(0, 32)},
       {"reason", reason.substr(0, 256)},
   };
+  if (!identity.session_id.empty()) {
+    result["session_id"] = identity.session_id;
+    result["request_id"] = identity.request_id;
+  }
   return result.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
@@ -87,6 +91,30 @@ PciNode::PciNode(const rclcpp::NodeOptions& options)
       },
       rclcpp::ServicesQoS(), callback_group_);
 
+  identified_trigger_srv_ = create_service<mgg_msgs::srv::PciIdentifiedTrigger>(
+      "pci_trigger_identified",
+      [this](const mgg_msgs::srv::PciIdentifiedTrigger::Request::SharedPtr req,
+             mgg_msgs::srv::PciIdentifiedTrigger::Response::SharedPtr res) {
+        auto result = std::make_shared<std_srvs::srv::Trigger::Response>();
+        onTrigger(nullptr, result, {req->session_id, req->request_id, req->continuation});
+        res->success = result->success;
+        res->message = result->message;
+        res->request_id = req->request_id;
+      },
+      rclcpp::ServicesQoS(), callback_group_);
+
+  identified_replan_srv_ = create_service<mgg_msgs::srv::PciIdentifiedTrigger>(
+      "pci_replan_identified",
+      [this](const mgg_msgs::srv::PciIdentifiedTrigger::Request::SharedPtr req,
+             mgg_msgs::srv::PciIdentifiedTrigger::Response::SharedPtr res) {
+        auto result = std::make_shared<std_srvs::srv::Trigger::Response>();
+        onReplan(nullptr, result, {req->session_id, req->request_id, req->continuation});
+        res->success = result->success;
+        res->message = result->message;
+        res->request_id = req->request_id;
+      },
+      rclcpp::ServicesQoS(), callback_group_);
+
   stop_srv_ = create_service<std_srvs::srv::Trigger>(
       "pci_stop",
       [this](const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
@@ -129,6 +157,8 @@ PciNode::PciNode(const rclcpp::NodeOptions& options)
       "status", rclcpp::QoS(1).transient_local());
   path_pub_ = create_publisher<nav_msgs::msg::Path>(
       "command_path", rclcpp::QoS(1).transient_local());
+  identified_path_pub_ = create_publisher<mgg_msgs::msg::IdentifiedPath>(
+      "command_path_identified", rclcpp::QoS(1).transient_local());
 
   if (auto_period > 0.0) {
     auto_timer_ = create_timer(std::chrono::duration<double>(auto_period),
@@ -213,12 +243,12 @@ void PciNode::onOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg) {
                 dist_to_goal, reach_distance_);
     path_in_progress_ = false;
     stall_budget_.noteProgress();
-    lock.unlock();
-    planAndPublish();
+    planAndPublish(std::move(lock));
   }
 }
 
-bool PciNode::requestPlan(std::vector<geometry_msgs::msg::Pose>& path,
+bool PciNode::requestPlan(const PlanIdentity& identity,
+                          mgg_msgs::srv::PlannerSrv::Response& response,
                           std::string& error) {
   if (!planner_client_->wait_for_service(std::chrono::seconds(2))) {
     error = "planner service 'mggplanner' is not available";
@@ -228,6 +258,9 @@ bool PciNode::requestPlan(std::vector<geometry_msgs::msg::Pose>& path,
   request->header.stamp = now();
   request->header.frame_id = world_frame_;
   request->bound_mode = bound_mode_;
+  request->session_id = identity.session_id;
+  request->request_id = identity.request_id;
+  request->continuation = identity.continuation;
 
   auto future = planner_client_->async_send_request(request);
 
@@ -241,20 +274,19 @@ bool PciNode::requestPlan(std::vector<geometry_msgs::msg::Pose>& path,
     return false;
   }
 
-  const auto response = future.get();
-  plan_status_ = response->status;
-  path = response->path;
+  response = *future.get();
   return true;
 }
 
 void PciNode::publishStatus(const std::string& state,
                             const std::string& reason) {
   std_msgs::msg::String msg;
-  msg.data = statusJson(state, now().nanoseconds(), reason);
+  msg.data = statusJson(state, now().nanoseconds(), reason, identity_);
   status_pub_->publish(msg);
 }
 
-void PciNode::publishPath(const std::vector<geometry_msgs::msg::Pose>& path) {
+void PciNode::publishPath(const std::vector<geometry_msgs::msg::Pose>& path,
+                          uint64_t goal_id, bool continuation) {
   nav_msgs::msg::Path msg;
   msg.header.stamp = now();
   msg.header.frame_id = world_frame_;
@@ -265,6 +297,16 @@ void PciNode::publishPath(const std::vector<geometry_msgs::msg::Pose>& path) {
     msg.poses.push_back(stamped);
   }
   path_pub_->publish(msg);
+  if (!identity_.session_id.empty()) {
+    mgg_msgs::msg::IdentifiedPath identified;
+    identified.header = msg.header;
+    identified.poses = msg.poses;
+    identified.session_id = identity_.session_id;
+    identified.request_id = identity_.request_id;
+    identified.goal_id = goal_id;
+    identified.continuation = continuation;
+    identified_path_pub_->publish(identified);
+  }
 }
 
 bool PciNode::pathEndpointMakesExternalProgress(
@@ -290,33 +332,38 @@ void PciNode::deferExternalRetry(const std::string& reason) {
                        "%s; retrying in %.1f s", reason.c_str(), delay);
 }
 
-void PciNode::planAndPublish() {
-  if (exploration_completed_) {
-    return;
-  }
-  uint64_t generation;
-  uint64_t scouting_revision;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (planning_in_progress_ || !running_) return;
-    generation = generation_;
-    scouting_revision = scouting_revision_;
-    scouting_retry_ = false;
-    planning_in_progress_ = true;
-    planning_blocked_ = false;
-  }
+void PciNode::planAndPublish(std::unique_lock<std::mutex> lock,
+                             bool explicit_request) {
+  if (planning_in_progress_ || !running_ || exploration_completed_) return;
+  // Reserve the cycle while still holding the trigger/timer lock: a watchdog
+  // must not consume an explicit continuation between acceptance and dispatch.
+  PlanIdentity identity = identity_;
+  identity.continuation = explicit_request && identity.continuation;
+  identity_.continuation = false;
+  const uint64_t generation = generation_;
+  const uint64_t scouting_revision = scouting_revision_;
+  scouting_retry_ = false;
+  planning_in_progress_ = true;
+  planning_blocked_ = false;
+  lock.unlock();
 
-  std::vector<geometry_msgs::msg::Pose> path;
+  mgg_msgs::srv::PlannerSrv::Response response;
   std::string error;
-  const bool ok = requestPlan(path, error);
+  const bool ok = requestPlan(identity, response, error);
+  const auto& path = response.path;
+  const int plan_status = response.status;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  lock.lock();
   planning_in_progress_ = false;
   if (!running_ || generation != generation_) return;
+  // Validate the response before publishing either wire or interpreting status.
+  // The generation fence also rejects Stop/start and legacy supersession.
+  if (ok && (response.session_id != identity_.session_id ||
+             response.request_id != identity_.request_id)) return;
 
   // Planner counts six no-path answers on one leased geometry and pose.
   // Do not publish an empty (terminal) path or retry behind recovery's back.
-  if (ok && path.empty() && plan_status_ == kPlannerStatusPlanningBlocked) {
+  if (ok && path.empty() && plan_status == kPlannerStatusPlanningBlocked) {
     planning_blocked_ = true;
     path_in_progress_ = false;
     waiting_for_plan_ = true;
@@ -324,7 +371,7 @@ void PciNode::planAndPublish() {
     publishStatus("planning_blocked", "six no-path answers on unchanged geometry and pose");
     return;
   }
-  if (ok && plan_status_ == mgg_msgs::srv::PlannerSrv::Response::CANCELLED) {
+  if (ok && plan_status == mgg_msgs::srv::PlannerSrv::Response::CANCELLED) {
     consecutive_empty_plans_ = 0;
     path_in_progress_ = false;
     waiting_for_plan_ = true;
@@ -336,7 +383,7 @@ void PciNode::planAndPublish() {
   // Missing observations (including a fresh epoch) are retryable forever.
   // Never replace MGG with the legacy blind bootstrap motion or terminal
   // empty-plan backoff while it is acquiring its first product.
-  if (ok && path.empty() && plan_status_ == -1) {
+  if (ok && path.empty() && plan_status == -1) {
     consecutive_empty_plans_ = 0;
     path_in_progress_ = false;
     waiting_for_plan_ = true;
@@ -348,7 +395,7 @@ void PciNode::planAndPublish() {
   // A revision arriving during the request invalidates even a completion
   // answer: the last disc may have lapsed while MGG was finishing the plan.
   if (external_path_execution_ && ok && path.empty() &&
-      (plan_status_ == mgg_msgs::srv::PlannerSrv::Response::SCOUTING_EXCLUDED ||
+      (plan_status == mgg_msgs::srv::PlannerSrv::Response::SCOUTING_EXCLUDED ||
        scouting_revision != scouting_revision_)) {
     path_in_progress_ = false;
     waiting_for_plan_ = true;
@@ -361,13 +408,13 @@ void PciNode::planAndPublish() {
     return;
   }
   // The planner says exploration is complete on an unchanged exclusion set.
-  if (ok && path.empty() && plan_status_ == kPlannerStatusComplete) {
+  if (ok && path.empty() && plan_status == kPlannerStatusComplete) {
     exploration_completed_ = true;
     running_ = false;
     path_in_progress_ = false;
     waiting_for_plan_ = false;
     scouting_retry_ = false;
-    publishPath({});
+    publishPath({}, response.goal_id, identity.continuation);
     publishStatus("complete", "exploration complete");
     RCLCPP_INFO(get_logger(), "exploration complete");
     return;
@@ -418,7 +465,7 @@ void PciNode::planAndPublish() {
       running_ = false;
       path_in_progress_ = false;
       publishPath({});
-      publishStatus(plan_status_ == -3 ? "complete" : "blocked");
+      publishStatus(plan_status == -3 ? "complete" : "blocked");
       RCLCPP_INFO(get_logger(),
                   "Exploration stopped: no reachable plan remains");
       return;
@@ -436,7 +483,7 @@ void PciNode::planAndPublish() {
   scouting_retry_ = false;
   retry_not_before_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   has_bootstrapped_ = true;
-  publishPath(path);
+  publishPath(path, response.goal_id, identity.continuation);
   publishStatus("exploring");
   goal_pose_ = path.back();
   path_in_progress_ = true;
@@ -455,8 +502,7 @@ void PciNode::tick() {
       return;
     }
     // If running in auto mode and not following any path, trigger planning
-    lock.unlock();
-    planAndPublish();
+    planAndPublish(std::move(lock));
     return;
   }
 
@@ -479,30 +525,29 @@ void PciNode::tick() {
         publishStatus("blocked");
         return;
       }
-      lock.unlock();
-      planAndPublish();
+      planAndPublish(std::move(lock));
     }
   }
 }
 
 void PciNode::onTrigger(
     const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    running_ = true;
-    ++generation_;
-    stall_budget_.noteProgress();
-    publishStatus("starting");
-    exploration_completed_ = false;
-    consecutive_empty_plans_ = 0;
-    path_in_progress_ = false;
-    waiting_for_plan_ = false;
-    retry_not_before_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
-  }
-  planAndPublish();
+    std::shared_ptr<std_srvs::srv::Trigger::Response> response,
+    const PlanIdentity& identity) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  identity_ = identity;
+  running_ = true;
+  ++generation_;
+  stall_budget_.noteProgress();
+  publishStatus("starting");
+  exploration_completed_ = false;
+  consecutive_empty_plans_ = 0;
+  path_in_progress_ = false;
+  waiting_for_plan_ = false;
+  retry_not_before_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  planAndPublish(std::move(lock), true);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> result_lock(mutex_);
   response->success = running_ || exploration_completed_;
   response->message = path_in_progress_
                           ? "started autonomous exploration"
@@ -513,28 +558,28 @@ void PciNode::onTrigger(
 
 void PciNode::onReplan(
     const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!running_) {
-      response->success = false;
-      response->message = "exploration is not active";
-      return;
-    }
-    if (planning_in_progress_) {
-      response->success = false;
-      response->message = "a planning cycle is already running";
-      return;
-    }
-    exploration_completed_ = false;
-    if (!waiting_for_plan_) consecutive_empty_plans_ = 0;
-    path_in_progress_ = false;
-    waiting_for_plan_ = false;
-    retry_not_before_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    std::shared_ptr<std_srvs::srv::Trigger::Response> response,
+    const PlanIdentity& identity) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (!running_) {
+    response->success = false;
+    response->message = "exploration is not active";
+    return;
   }
-  planAndPublish();
+  if (planning_in_progress_) {
+    response->success = false;
+    response->message = "a planning cycle is already running";
+    return;
+  }
+  identity_ = identity;
+  exploration_completed_ = false;
+  if (!waiting_for_plan_) consecutive_empty_plans_ = 0;
+  path_in_progress_ = false;
+  waiting_for_plan_ = false;
+  retry_not_before_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  planAndPublish(std::move(lock), true);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> result_lock(mutex_);
   response->success = path_in_progress_ ||
                       (external_path_execution_ && running_ && waiting_for_plan_);
   response->message = path_in_progress_
@@ -554,12 +599,12 @@ void PciNode::onStop(const std::shared_ptr<std_srvs::srv::Trigger::Request>,
     path_in_progress_ = false;
     waiting_for_plan_ = false;
     scouting_retry_ = false;
+    publishPath({});
+    publishStatus("blocked", "stopped");
   }
   if (cancel_client_->service_is_ready()) {
     cancel_client_->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
   }
-  publishPath({});
-  publishStatus("blocked", "stopped");
   response->success = true;
   response->message = "stopped";
   RCLCPP_INFO(get_logger(), "stopped");

@@ -14,6 +14,11 @@ int32 bound_mode
 # Set root pose if requires the planner starts planning from this root.
 # Otherwise, set all to zero, planner will start at robot's current state.
 geometry_msgs/Pose root_pose
+
+# Adapter execution session and request identity (empty for legacy callers).
+string session_id
+string request_id
+bool continuation
 ---
 # Interrupted by an explicit cancel or a newer request (not missing observations).
 int32 CANCELLED = -4
@@ -31,3 +36,8 @@ int32 planning_bound_mode
 
 # Return best path.
 geometry_msgs/Pose[] path
+
+# Echo the request identity and identify the selected goal.
+string session_id
+string request_id
+uint64 goal_id

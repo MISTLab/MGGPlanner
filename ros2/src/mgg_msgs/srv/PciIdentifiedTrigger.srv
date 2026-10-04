@@ -1,0 +1,7 @@
+string session_id
+string request_id
+bool continuation
+---
+bool success
+string message
+string request_id
