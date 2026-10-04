@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <functional>
 #include <random>
+#include <limits>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 #include "drone_world.h"
@@ -151,12 +153,6 @@ bool contains(const std::vector<DroneCluster>& clusters,
     if (std::find(c.voxels.begin(), c.voxels.end(), voxel) != c.voxels.end())
       return true;
   return false;
-}
-
-std::size_t voxelCount(const ClusterSets& sets) {
-  std::size_t n = 0;
-  for (const auto& s : sets) n += s.size();
-  return n;
 }
 
 TEST(DroneFrontiers, KeysMatchRollingMap) {
@@ -307,6 +303,96 @@ TEST(DroneFrontiers, VerticalWindow) {
     EXPECT_LE(c.bounds.sizes().maxCoeff(), 4.0 + 1e-9);
     EXPECT_GE(c.voxels.size(), 10u);
   }
+  EXPECT_EQ(clusterSets(update), referenceClusters(map));
+}
+
+TEST(DroneFrontiers, ParameterValidation) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  EXPECT_THROW(DroneFrontiers(10, 0.0), std::invalid_argument);
+  EXPECT_THROW(DroneFrontiers(10, -1.0), std::invalid_argument);
+  EXPECT_THROW(DroneFrontiers(10, nan), std::invalid_argument);
+  EXPECT_THROW(DroneFrontiers(10, inf), std::invalid_argument);
+  EXPECT_THROW(DroneFrontiers(0, 4.0), std::invalid_argument);
+  EXPECT_NO_THROW(DroneFrontiers(1, 0.1));
+}
+
+// An extent below one voxel (0.1 m at 0.2 m) cannot be met by splitting:
+// splitting stops at single voxels.
+TEST(DroneFrontiers, SubVoxelExtentTerminates) {
+  RollingVoxelMap map(droneWindowParams());
+  const MapChange change =
+      droneScan(map, mgg::test::droneRoom(), Eigen::Vector3d(0.1, 0.1, 1.1));
+  DroneFrontiers frontiers(1, 0.1);
+  const FrontierUpdate update = frontiers.update(map, change, 0.0, never());
+  EXPECT_TRUE(update.complete);
+  ASSERT_FALSE(update.clusters.empty());
+  for (const DroneCluster& c : update.clusters) ASSERT_EQ(c.voxels.size(), 1u);
+  EXPECT_EQ(clusterSets(update), referenceClusters(map, 1, 0.2));
+}
+
+// One observed voxel dissolves a large component; its regrowth runs out of
+// budget and resumes over later updates, while another observation lands
+// mid-regrowth. A reported stale frontier is always inside a pending region.
+TEST(DroneFrontiers, RegrowthResumes) {
+  RollingVoxelMap map(droneWindowParams());
+  const double res = map.getResolution();
+  const Eigen::Vector3d robot(0.1, 0.1, 1.1);
+  DroneFrontiers frontiers;
+  FrontierUpdate update;
+  // A free block x in [0, 44], y in [0, 14], z in [5, 19], closed at
+  // x = 45: its shell is one component of about 3000 frontier voxels.
+  for (int y = 0; y <= 14; ++y)
+    for (int z = 5; z <= 19; ++z)
+      update = frontiers.update(
+          map,
+          map.insertScan({centre({45, y, z}, res)}, centre({0, y, z}, res),
+                         robot),
+          0.0, never());
+  const Eigen::Vector3i f1(22, 0, 12), f2(10, 14, 12);
+  ASSERT_TRUE(contains(update.clusters, f1));
+  ASSERT_TRUE(contains(update.clusters, f2));
+
+  int calls = 0;
+  const std::function<bool()> one_check = [&] { return calls++ >= 1; };
+  const auto covered = [&](const FrontierUpdate& u, const Eigen::Vector3i& v) {
+    const Eigen::Vector3d p = centre(toKey(v), res);
+    for (const auto& region : u.pending_regions)
+      if (region.contains(p)) return true;
+    return false;
+  };
+
+  // Observe f1's only unknown neighbour.
+  MapChange change = map.insertScan({centre({22, -1, 12}, res)},
+                                    centre({22, 5, 12}, res), robot);
+  int incomplete_updates = 0;
+  bool second_observed = false;
+  for (int i = 0; i < 1000; ++i) {
+    calls = 0;
+    update = frontiers.update(map, change, 0.1 * i, one_check);
+    change = MapChange{};
+    if (update.complete) break;
+    ++incomplete_updates;
+    EXPECT_FALSE(update.pending_regions.empty());
+    if (contains(update.clusters, f1)) {
+      EXPECT_TRUE(covered(update, f1));
+    }
+    if (second_observed && contains(update.clusters, f2)) {
+      EXPECT_TRUE(covered(update, f2));
+    }
+    if (incomplete_updates == 4) {
+      // Observe f2's only unknown neighbour while regrowth is in progress.
+      change = map.insertScan({centre({10, 15, 12}, res)},
+                              centre({10, 8, 12}, res), robot);
+      second_observed = true;
+    }
+  }
+  ASSERT_TRUE(update.complete);
+  // Each observation's grown box is 3 x 3 x 3 voxels, at most 8 chunks to
+  // classify: the other slices are regrowth.
+  EXPECT_GT(incomplete_updates, 16);
+  EXPECT_FALSE(contains(update.clusters, f1));
+  EXPECT_FALSE(contains(update.clusters, f2));
   EXPECT_EQ(clusterSets(update), referenceClusters(map));
 }
 
