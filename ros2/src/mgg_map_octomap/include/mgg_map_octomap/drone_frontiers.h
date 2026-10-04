@@ -12,10 +12,15 @@
 //
 // All work is sliced by `expired()`: it is checked before each reclassified
 // chunk of the grown boxes, nearest to the vehicle (the window centre) first,
-// and at least every 512 voxels of regrowth. Unfinished work stays queued
-// for the next update. Its regions are reported in `pending_regions`, and a
-// component awaiting regrowth reports no clusters until it is rebuilt, so a
-// reported cluster is never stale outside a pending region.
+// and during regrowth before each step (retiring or naming one cluster,
+// splitting one part) and at least every 512 voxels. An expired budget does
+// no further work. Unfinished work stays queued for the next update. Its
+// regions are reported in `pending_regions`: the chunks still to classify,
+// the components being dissolved or built, and the chunks holding frontier
+// voxels not yet in any component. A component awaiting regrowth reports no
+// clusters until it is rebuilt, so a reported cluster is never stale outside
+// a pending region, and a finished component is never inside one because of
+// work elsewhere (C10).
 //
 // Frontier state changes only with observations. Space that scrolls back
 // into the window is unknown until a scan observes it; time alone never
@@ -87,6 +92,8 @@ class DroneFrontiers {
   };
   struct Component {
     std::vector<DroneCluster> clusters;
+    /// voxelsHash of each cluster, cached for retirement.
+    std::vector<std::size_t> hashes;
     std::vector<VoxelKey> voxels;
     Eigen::AlignedBox3d bounds;
   };
@@ -98,6 +105,9 @@ class DroneFrontiers {
     bool split_started = false;
     std::vector<std::vector<VoxelKey>> split_stack;
     std::vector<DroneCluster> clusters;
+    /// Clusters whose ids and hashes are assigned, in order.
+    std::size_t named = 0;
+    std::vector<std::size_t> hashes;
     Eigen::Vector3i lo, hi;
   };
   /// The update's budget: once expired, every later stop() is true.
@@ -116,7 +126,13 @@ class DroneFrontiers {
   void regrow(Budget& budget);
   void splitStep(std::vector<VoxelKey> voxels);
   void finishBuilding();
-  void addSeed(const VoxelKey& key);
+  /// `key`'s frontier entry just became unassigned (component 0): it is
+  /// queued as a seed and counted in its chunk.
+  void release(const VoxelKey& key);
+  /// An unassigned entry was claimed by a component or erased.
+  void claim(const VoxelKey& key);
+
+  friend struct DroneFrontiersTestAccess;
 
   int min_cluster_voxels_;
   double max_extent_m_;
@@ -132,11 +148,14 @@ class DroneFrontiers {
   /// Components whose voxels are being returned to the seeds, in order.
   std::deque<uint64_t> dissolve_;
   std::unordered_set<uint64_t> dissolving_;
+  /// Progress through the front component: clusters retired, then voxels.
+  std::size_t retire_pos_ = 0;
   std::size_t dissolve_pos_ = 0;
-  /// Voxels awaiting a component, and the chunks that hold them.
+  /// Voxels that were unassigned when queued; entries may be stale.
   std::vector<VoxelKey> seeds_;
   std::size_t seed_pos_ = 0;
-  std::unordered_set<VoxelKey, VoxelKeyHash> seed_chunks_;
+  /// Chunk -> number of frontier entries in it with component 0.
+  std::unordered_map<VoxelKey, std::size_t, VoxelKeyHash> unassigned_chunks_;
   std::optional<Building> building_;
   /// Clusters of regrown components, by voxel hash, whose ids an identical
   /// rebuilt cluster takes back.

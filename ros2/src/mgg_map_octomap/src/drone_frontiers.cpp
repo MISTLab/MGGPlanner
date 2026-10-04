@@ -131,9 +131,15 @@ void DroneFrontiers::enqueue(const MapInterface& map,
       }
 }
 
-void DroneFrontiers::addSeed(const VoxelKey& key) {
+void DroneFrontiers::release(const VoxelKey& key) {
   seeds_.push_back(key);
-  seed_chunks_.insert(chunkOf(key));
+  ++unassigned_chunks_[chunkOf(key)];
+}
+
+void DroneFrontiers::claim(const VoxelKey& key) {
+  const auto it = unassigned_chunks_.find(chunkOf(key));
+  if (it != unassigned_chunks_.end() && --it->second == 0)
+    unassigned_chunks_.erase(it);
 }
 
 void DroneFrontiers::markAffected(uint64_t id) {
@@ -148,6 +154,9 @@ void DroneFrontiers::markAffected(uint64_t id) {
 }
 
 void DroneFrontiers::abortBuilding() {
+  // Ids already matched go back to the pool for the rebuilt clusters.
+  for (std::size_t i = 0; i < building_->named; ++i)
+    retired_.emplace(building_->hashes[i], std::move(building_->clusters[i]));
   // The partial component dissolves like any other: its voxels carry its id.
   Component partial;
   partial.voxels = std::move(building_->voxels);
@@ -200,21 +209,9 @@ void DroneFrontiers::splitStep(std::vector<VoxelKey> voxels) {
 
 void DroneFrontiers::finishBuilding() {
   Building& b = *building_;
-  for (DroneCluster& c : b.clusters) {
-    const std::size_t hash = voxelsHash(c.voxels);
-    auto [first, last] = retired_.equal_range(hash);
-    const auto same = std::find_if(first, last, [&](const auto& entry) {
-      return entry.second.voxels == c.voxels;
-    });
-    if (same != last) {
-      c.id = same->second.id;
-      retired_.erase(same);
-    } else {
-      c.id = next_cluster_id_++;
-    }
-  }
   Component component;
   component.clusters = std::move(b.clusters);
+  component.hashes = std::move(b.hashes);
   component.voxels = std::move(b.voxels);
   component.bounds = cellsBox(b.lo, b.hi, resolution_);
   const uint64_t id = b.id;
@@ -229,12 +226,14 @@ void DroneFrontiers::regrow(Budget& budget) {
     if (!dissolve_.empty()) {
       const uint64_t id = dissolve_.front();
       Component& component = components_.at(id);
-      if (dissolve_pos_ == 0)
-        for (DroneCluster& c : component.clusters) {
-          const std::size_t hash = voxelsHash(c.voxels);
-          retired_.emplace(hash, std::move(c));
-        }
-      component.clusters.clear();
+      // Its clusters go to the id pool, one step each (hashes are cached).
+      while (retire_pos_ < component.clusters.size()) {
+        if (budget.stop()) return;
+        ++budget.since_check;
+        retired_.emplace(component.hashes[retire_pos_],
+                         std::move(component.clusters[retire_pos_]));
+        ++retire_pos_;
+      }
       while (dissolve_pos_ < component.voxels.size()) {
         if (budget.stop()) return;
         ++budget.since_check;
@@ -242,11 +241,12 @@ void DroneFrontiers::regrow(Budget& budget) {
         const auto it = frontier_.find(k);
         if (it == frontier_.end() || it->second != id) continue;
         it->second = 0;
-        addSeed(k);
+        release(k);
       }
       components_.erase(id);
       dissolving_.erase(id);
       dissolve_.pop_front();
+      retire_pos_ = 0;
       dissolve_pos_ = 0;
       continue;
     }
@@ -263,21 +263,43 @@ void DroneFrontiers::regrow(Budget& budget) {
               const auto it = frontier_.find({k.x + dx, k.y + dy, k.z + dz});
               if (it == frontier_.end() || it->second != 0) continue;
               it->second = b.id;
+              claim(it->first);
               b.voxels.push_back(it->first);
               b.lo = b.lo.cwiseMin(toVector(it->first));
               b.hi = b.hi.cwiseMax(toVector(it->first));
             }
       }
       if (!b.split_started) {
+        if (budget.stop()) return;
+        budget.since_check += b.voxels.size();
         b.split_started = true;
         b.split_stack.push_back(b.voxels);
       }
-      while (!building_->split_stack.empty()) {
+      while (!b.split_stack.empty()) {
         if (budget.stop()) return;
-        std::vector<VoxelKey> item = std::move(building_->split_stack.back());
-        building_->split_stack.pop_back();
+        std::vector<VoxelKey> item = std::move(b.split_stack.back());
+        b.split_stack.pop_back();
         budget.since_check += item.size();
         splitStep(std::move(item));
+      }
+      // Each cluster takes back the id of an identical retired one, if any.
+      while (b.named < b.clusters.size()) {
+        if (budget.stop()) return;
+        DroneCluster& c = b.clusters[b.named];
+        budget.since_check += c.voxels.size();
+        const std::size_t hash = voxelsHash(c.voxels);
+        auto [first, last] = retired_.equal_range(hash);
+        const auto same = std::find_if(first, last, [&](const auto& entry) {
+          return entry.second.voxels == c.voxels;
+        });
+        if (same != last) {
+          c.id = same->second.id;
+          retired_.erase(same);
+        } else {
+          c.id = next_cluster_id_++;
+        }
+        b.hashes.push_back(hash);
+        ++b.named;
       }
       finishBuilding();
       continue;
@@ -292,6 +314,7 @@ void DroneFrontiers::regrow(Budget& budget) {
       Building b;
       b.id = next_component_++;
       it->second = b.id;
+      claim(k);
       b.voxels.push_back(k);
       b.lo = b.hi = toVector(k);
       building_ = std::move(b);
@@ -299,10 +322,10 @@ void DroneFrontiers::regrow(Budget& budget) {
     }
     if (building_) continue;
 
-    // Nothing left: retired clusters without an identical successor are gone.
+    // Nothing left: every seed is claimed (unassigned_chunks_ is empty), and
+    // retired clusters without an identical successor are gone.
     seeds_.clear();
     seed_pos_ = 0;
-    seed_chunks_.clear();
     retired_.clear();
     return;
   }
@@ -321,10 +344,11 @@ FrontierUpdate DroneFrontiers::update(const MapInterface& map,
     queue_.clear();
     dissolve_.clear();
     dissolving_.clear();
+    retire_pos_ = 0;
     dissolve_pos_ = 0;
     seeds_.clear();
     seed_pos_ = 0;
-    seed_chunks_.clear();
+    unassigned_chunks_.clear();
     building_.reset();
     retired_.clear();
     resolution_ = res;
@@ -369,7 +393,7 @@ FrontierUpdate DroneFrontiers::update(const MapInterface& map,
           const auto it = frontier_.find(k);
           if (now && it == frontier_.end()) {
             frontier_.emplace(k, 0);
-            addSeed(k);
+            release(k);
             // A new voxel may join or bridge neighbouring components.
             for (int dx = -1; dx <= 1; ++dx)
               for (int dy = -1; dy <= 1; ++dy)
@@ -380,6 +404,7 @@ FrontierUpdate DroneFrontiers::update(const MapInterface& map,
           } else if (!now && it != frontier_.end()) {
             const uint64_t id = it->second;
             frontier_.erase(it);
+            if (id == 0) claim(k);
             markAffected(id);
           }
         }
@@ -400,8 +425,10 @@ FrontierUpdate DroneFrontiers::update(const MapInterface& map,
   if (building_)
     out.pending_regions.push_back(
         cellsBox(building_->lo, building_->hi, resolution_));
-  if (!seed_chunks_.empty()) {
-    std::vector<VoxelKey> chunks(seed_chunks_.begin(), seed_chunks_.end());
+  if (!unassigned_chunks_.empty()) {
+    std::vector<VoxelKey> chunks;
+    chunks.reserve(unassigned_chunks_.size());
+    for (const auto& entry : unassigned_chunks_) chunks.push_back(entry.first);
     std::sort(chunks.begin(), chunks.end(), lexLess);
     const Eigen::Vector3i last = Eigen::Vector3i::Constant(kChunk - 1);
     for (const VoxelKey& c : chunks)

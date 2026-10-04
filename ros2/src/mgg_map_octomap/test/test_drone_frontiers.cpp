@@ -21,6 +21,39 @@
 #include "mgg_map_octomap/drone_frontiers.h"
 #include "mgg_map_octomap/rolling_voxel_map.h"
 
+namespace mgg {
+/// Reads DroneFrontiers' work state, so tests can show an expired budget
+/// does no work.
+struct DroneFrontiersTestAccess {
+  /// Regrowth progress only: retirement, dissolution, seeds, building, ids.
+  static std::vector<std::size_t> regrowth(const DroneFrontiers& f) {
+    std::vector<std::size_t> p{f.retire_pos_,
+                               f.dissolve_pos_,
+                               f.seed_pos_,
+                               f.retired_.size(),
+                               std::size_t(f.next_cluster_id_),
+                               std::size_t(f.next_component_),
+                               std::size_t(f.building_.has_value())};
+    if (f.building_)
+      p.insert(p.end(), {std::size_t(f.building_->id),
+                         f.building_->voxels.size(), f.building_->flooded,
+                         std::size_t(f.building_->split_started),
+                         f.building_->split_stack.size(),
+                         f.building_->clusters.size(), f.building_->named});
+    return p;
+  }
+  /// All work state: classification and regrowth.
+  static std::vector<std::size_t> progress(const DroneFrontiers& f) {
+    std::vector<std::size_t> p = regrowth(f);
+    p.insert(p.end(), {f.frontier_.size(), f.components_.size(),
+                       f.queue_.size(), f.dissolve_.size(), f.seeds_.size(),
+                       f.unassigned_chunks_.size()});
+    return p;
+  }
+  static std::size_t queued(const DroneFrontiers& f) { return f.queue_.size(); }
+};
+}  // namespace mgg
+
 namespace {
 
 using mgg::DroneCluster;
@@ -362,12 +395,43 @@ TEST(DroneFrontiers, RegrowthResumes) {
     return false;
   };
 
-  // Observe f1's only unknown neighbour.
+  // Observe f1's only unknown neighbour. An expired update only queues it.
   MapChange change = map.insertScan({centre({22, -1, 12}, res)},
                                     centre({22, 5, 12}, res), robot);
+  frontiers.update(map, change, 0.0, [] { return true; });
+  change = MapChange{};
+  // A budget that lasts exactly through classification: regrowth, from
+  // retiring the dissolved component's clusters on, does nothing.
+  {
+    const std::size_t chunks = mgg::DroneFrontiersTestAccess::queued(frontiers);
+    ASSERT_GT(chunks, 0u);
+    const auto before = mgg::DroneFrontiersTestAccess::regrowth(frontiers);
+    std::size_t budget_calls = 0;
+    const FrontierUpdate classified =
+        frontiers.update(map, MapChange{}, 0.0,
+                         [&] { return budget_calls++ >= chunks; });
+    EXPECT_EQ(budget_calls, chunks + 1);
+    EXPECT_EQ(mgg::DroneFrontiersTestAccess::queued(frontiers), 0u);
+    EXPECT_EQ(mgg::DroneFrontiersTestAccess::regrowth(frontiers), before);
+    EXPECT_FALSE(classified.complete);
+    EXPECT_FALSE(contains(classified.clusters, f1));
+  }
   int incomplete_updates = 0;
   bool second_observed = false;
   for (int i = 0; i < 1000; ++i) {
+    if (change.boxes.empty()) {
+      // An already expired budget does no work in any phase, retirement and
+      // id assignment included, and is consulted at most once.
+      const auto before = mgg::DroneFrontiersTestAccess::progress(frontiers);
+      int probe_calls = 0;
+      frontiers.update(map, MapChange{}, 0.1 * i, [&] {
+        ++probe_calls;
+        return true;
+      });
+      EXPECT_LE(probe_calls, 1);
+      EXPECT_EQ(mgg::DroneFrontiersTestAccess::progress(frontiers), before)
+          << "update " << i;
+    }
     calls = 0;
     update = frontiers.update(map, change, 0.1 * i, one_check);
     change = MapChange{};
@@ -393,6 +457,77 @@ TEST(DroneFrontiers, RegrowthResumes) {
   EXPECT_GT(incomplete_updates, 16);
   EXPECT_FALSE(contains(update.clusters, f1));
   EXPECT_FALSE(contains(update.clusters, f2));
+  EXPECT_EQ(clusterSets(update), referenceClusters(map));
+}
+
+// C10: while one component is still being regrown, another that finished
+// reports its clusters outside every pending region.
+TEST(DroneFrontiers, FinishedComponentNotPending) {
+  RollingVoxelMap map(droneWindowParams());
+  const double res = map.getResolution();
+  const Eigen::Vector3d robot(0.1, 0.1, 1.1);
+  DroneFrontiers frontiers;
+  FrontierUpdate update;
+  // A: x in [0, 9], y in [0, 4], z in [5, 9]. B, 3 m away and nearly 20
+  // times larger: x in [0, 44], y in [20, 34], z in [5, 19].
+  for (int y = 0; y <= 4; ++y)
+    for (int z = 5; z <= 9; ++z)
+      update = frontiers.update(
+          map,
+          map.insertScan({centre({10, y, z}, res)}, centre({0, y, z}, res),
+                         robot),
+          0.0, never());
+  for (int y = 20; y <= 34; ++y)
+    for (int z = 5; z <= 19; ++z)
+      update = frontiers.update(
+          map,
+          map.insertScan({centre({45, y, z}, res)}, centre({0, y, z}, res),
+                         robot),
+          0.0, never());
+  const Eigen::AlignedBox3d a_box(Eigen::Vector3d(0, 0, 1),
+                                  Eigen::Vector3d(2, 1, 2));
+  const Eigen::AlignedBox3d b_box(Eigen::Vector3d(0, 4, 1),
+                                  Eigen::Vector3d(9, 7, 4));
+  const auto voxels_in = [&](const FrontierUpdate& u,
+                             const Eigen::AlignedBox3d& box) {
+    std::vector<Eigen::Vector3d> out;
+    for (const DroneCluster& c : u.clusters)
+      for (const auto& v : c.voxels)
+        if (box.contains(centre(toKey(v), res)))
+          out.push_back(centre(toKey(v), res));
+    return out;
+  };
+  ASSERT_FALSE(voxels_in(update, a_box).empty());
+  ASSERT_FALSE(voxels_in(update, b_box).empty());
+
+  // Observe one face voxel's only unknown neighbour in each block.
+  MapChange change = map.insertScan({centre({5, -1, 7}, res)},
+                                    centre({5, 3, 7}, res), robot);
+  const MapChange change_b = map.insertScan({centre({22, 19, 12}, res)},
+                                            centre({22, 25, 12}, res), robot);
+  change.boxes.insert(change.boxes.end(), change_b.boxes.begin(),
+                      change_b.boxes.end());
+  change.revision = change_b.revision;
+
+  int calls = 0;
+  const std::function<bool()> one_check = [&] { return calls++ >= 1; };
+  bool a_done_while_b_pending = false;
+  for (int i = 0; i < 1000; ++i) {
+    calls = 0;
+    update = frontiers.update(map, change, 0.1 * i, one_check);
+    change = MapChange{};
+    if (update.complete) break;
+    // A is classified first (nearer the vehicle), so once B is withdrawn for
+    // regrowth, a reported A has been rebuilt.
+    const auto a_voxels = voxels_in(update, a_box);
+    if (a_voxels.empty() || !voxels_in(update, b_box).empty()) continue;
+    a_done_while_b_pending = true;
+    for (const Eigen::Vector3d& p : a_voxels)
+      for (const auto& region : update.pending_regions)
+        ASSERT_FALSE(region.contains(p)) << "update " << i;
+  }
+  EXPECT_TRUE(a_done_while_b_pending);
+  ASSERT_TRUE(update.complete);
   EXPECT_EQ(clusterSets(update), referenceClusters(map));
 }
 
