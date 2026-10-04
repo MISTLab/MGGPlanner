@@ -207,8 +207,7 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
         {"measured_scope", "scan_integration+frontiers+candidates+selection"},
         {"pending_regions", report.pending_regions.size()}, {"complete", report.complete}};
     if (selected) payload["frontier_count"] = report.candidate_count;
-    std::string robot = node_.get_namespace();
-    robot = robot.size() > 1 ? robot.substr(1, robot.find('/', 1) - 1) : node_.get_name();
+    const std::string robot = robotIdFromNamespace(node_.get_namespace(), node_.get_name());
     RCLCPP_INFO(node_.get_logger(), "%s", explorationEventLine(
         "selector_cycle", robot, payload, now.seconds()).c_str());
   };
@@ -448,8 +447,7 @@ void DroneSelectorDriver::updateStatus(mgg::LocalStatus status,
           {"request_id", msg.request_id}, {"stamp", rclcpp::Time(msg.stamp).seconds()},
           {"coverage_available", false}, {"scouting_available", false},
           {"reachability_available", false}};
-      std::string robot = node_.get_namespace();
-      robot = robot.size() > 1 ? robot.substr(1, robot.find('/', 1) - 1) : node_.get_name();
+      const std::string robot = robotIdFromNamespace(node_.get_namespace(), node_.get_name());
       RCLCPP_INFO(node_.get_logger(), "%s", explorationEventLine(
           "selector_status", robot, payload, static_cast<double>(now_ns) / 1e9).c_str());
     }

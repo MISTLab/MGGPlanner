@@ -83,6 +83,32 @@ class ParamFixture : public ::testing::Test {
   std::shared_ptr<rclcpp::Node> node_;
 };
 
+TEST_F(ParamFixture, SelectorParamsDefaultsAndOverrides) {
+  auto params = mgg_ros::loadSelectorParams(*node_);
+  EXPECT_EQ(params.window.window_size_m, Eigen::Vector3d(20, 20, 8));
+  EXPECT_DOUBLE_EQ(params.window.resolution, 0.2);
+  EXPECT_TRUE(params.window.follow_vertical);
+  EXPECT_TRUE(std::isnan(params.selector.handover_distance_m));
+  EXPECT_TRUE(std::isnan(params.selector.v_max_mps));
+  EXPECT_TRUE(std::isnan(params.selector.yaw_rate_max_rps));
+  node_->set_parameters({
+      rclcpp::Parameter("viewpoint_selector.band_low_m", 1.2),
+      rclcpp::Parameter("viewpoint_selector.handover_distance_m", 4.9),
+      rclcpp::Parameter("viewpoint_selector.v_max_mps", 1.5),
+      rclcpp::Parameter("viewpoint_selector.yaw_rate_max_rps", 0.7),
+      rclcpp::Parameter("viewpoint_selector.window_size_m", std::vector<double>{18, 18, 10}),
+      rclcpp::Parameter("viewpoint_selector.deadline_ms", 70.0)});
+  params = mgg_ros::loadSelectorParams(*node_);
+  EXPECT_DOUBLE_EQ(params.selector.viewpoint.band_low_m, 1.2);
+  EXPECT_DOUBLE_EQ(params.selector.handover_distance_m, 4.9);
+  EXPECT_DOUBLE_EQ(params.selector.v_max_mps, 1.5);
+  EXPECT_DOUBLE_EQ(params.selector.yaw_rate_max_rps, 0.7);
+  EXPECT_DOUBLE_EQ(params.selector.deadline_ms, 70.0);
+  EXPECT_EQ(params.window.window_size_m, Eigen::Vector3d(18, 18, 10));
+  node_->set_parameter(rclcpp::Parameter("viewpoint_selector.window_size_m", std::vector<double>{18, 18}));
+  EXPECT_THROW(mgg_ros::loadSelectorParams(*node_), std::invalid_argument);
+}
+
 TEST_F(ParamFixture, RejectsHalfConfiguredPhysicalBody) {
   for (const auto& key : {"physical_size", "physical_center_offset"}) {
     rclcpp::NodeOptions opts;

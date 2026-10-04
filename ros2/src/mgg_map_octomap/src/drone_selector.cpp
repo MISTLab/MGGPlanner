@@ -10,8 +10,6 @@ namespace mgg {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-/// droneViewpoints' largest candidate radius around a cluster's centre.
-constexpr double kViewpointRadiusM = 4.5;
 /// A pose that moved farther than this factor times v_max times the elapsed
 /// time, plus the slack, jumped (teleop, odometry reset).
 constexpr double kPoseJumpSpeedFactor = 2.0;

@@ -908,9 +908,7 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
       [this]() { expandGlobalGraphTimerCallback(); }, callback_group_);
 
   if (objectiveRouteIsGuidance()) setupGuidance();
-  if (exploration_architecture_ == "v2" &&
-      robot_params_.type == mgg::RobotType::kAerialRobot)
-    setupSelectorDriver();
+  if (droneExplorationV2()) setupSelectorDriver();
 
   // The one way that choice bites: use_sim_time true with nothing publishing
   // /clock leaves ROS time pinned at zero, so the timer never fires and the
@@ -3070,45 +3068,10 @@ void PlannerNode::refreshScoutingExclusions() {
 }
 
 void PlannerNode::setupSelectorDriver() {
-  const std::string p = "viewpoint_selector.";
-  mgg::DroneSelectorParams selector;
-  mgg::DroneViewpointParams& view = selector.viewpoint;
-  view.band_low_m = declareOrGet<double>(this, p + "band_low_m", view.band_low_m);
-  view.band_high_m =
-      declareOrGet<double>(this, p + "band_high_m", view.band_high_m);
-  view.dwell_clearance_m = declareOrGet<double>(
-      this, p + "dwell_clearance_m", view.dwell_clearance_m);
-  view.vertical_fov_rad = declareOrGet<double>(
-      this, p + "vertical_fov_rad", view.vertical_fov_rad);
-  view.horizontal_fov_rad = declareOrGet<double>(
-      this, p + "horizontal_fov_rad", view.horizontal_fov_rad);
-  view.gain_range_m =
-      declareOrGet<double>(this, p + "gain_range_m", view.gain_range_m);
-  // No defaults: the deployment sets them from the drone's EGO lookahead,
-  // cruise speed and yaw rate; DroneSelector refuses them unset.
-  const double unset = std::numeric_limits<double>::quiet_NaN();
-  selector.handover_distance_m =
-      declareOrGet<double>(this, p + "handover_distance_m", unset);
-  selector.v_max_mps = declareOrGet<double>(this, p + "v_max_mps", unset);
-  selector.yaw_rate_max_rps =
-      declareOrGet<double>(this, p + "yaw_rate_max_rps", unset);
-  selector.retire_radius_m = declareOrGet<double>(
-      this, p + "retire_radius_m", selector.retire_radius_m);
-  selector.deadline_ms =
-      declareOrGet<double>(this, p + "deadline_ms", selector.deadline_ms);
-
-  // The drone's window: 20 x 20 x 8 m of 0.2 m voxels, following z.
-  mgg::RollingWindowParams window;
-  const auto size = declareOrGet<std::vector<double>>(
-      this, p + "window_size_m", std::vector<double>{20.0, 20.0, 8.0});
-  if (size.size() != 3) {
-    throw std::invalid_argument(
-        "viewpoint_selector.window_size_m must have three values");
-  }
-  window.window_size_m = Eigen::Vector3d(size[0], size[1], size[2]);
-  window.resolution = declareOrGet<double>(this, p + "resolution", 0.2);
-  window.follow_vertical =
-      declareOrGet<bool>(this, p + "follow_vertical", true);
+  const auto params = loadSelectorParams(*this);
+  const auto& selector = params.selector;
+  const auto& window = params.window;
+  const auto& size = window.window_size_m;
   try {
     selector_driver_ = std::make_unique<DroneSelectorDriver>(
         *this, world_frame_, selector, window);

@@ -31,8 +31,17 @@
 #include "mgg_core/params.h"
 #include "mgg_core/sensor_params.h"
 #include "mgg_core/tour_params.h"
+#include "mgg_map_octomap/drone_selector.h"
+#include "mgg_map_octomap/rolling_voxel_map.h"
 
 namespace mgg_ros {
+
+struct SelectorParams {
+  mgg::DroneSelectorParams selector;
+  mgg::RollingWindowParams window;
+};
+
+SelectorParams loadSelectorParams(rclcpp::Node& node);
 
 /// Declares `name` only if it is not declared already, then returns its value.
 ///

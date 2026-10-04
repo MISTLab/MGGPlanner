@@ -13,6 +13,9 @@
 
 namespace mgg {
 
+/// Largest candidate radius around a cluster's centre.
+inline constexpr double kViewpointRadiusM = 4.5;
+
 struct DroneViewpointParams {
   double band_low_m = 1.075;
   double band_high_m = 2.475;

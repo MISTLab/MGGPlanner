@@ -84,7 +84,7 @@ std::vector<DroneViewpoint> droneViewpoints(
   if (window && window->isEmpty()) return result;
   const Eigen::Vector3d centre = cluster.bounds.center();
   const double resolution = map.getResolution();
-  for (double radius : {1.5, 3.0, 4.5}) {
+  for (double radius : {1.5, 3.0, kViewpointRadiusM}) {
     for (int azimuth = 0; azimuth < 12; ++azimuth) {
       const double angle = azimuth * (2 * kPi / 12);
       const Eigen::Vector3d initial =

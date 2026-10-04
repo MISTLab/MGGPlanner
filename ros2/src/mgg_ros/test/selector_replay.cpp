@@ -245,38 +245,9 @@ inline Params loadParams(rclcpp::Node& node) {
           "--selector-params: scouting_exclusion_ttl_s must be finite and "
           "positive");
 
-  const std::string v = "viewpoint_selector.";
-  mgg::DroneSelectorParams& s = p.selector;
-  mgg::DroneViewpointParams& view = s.viewpoint;
-  view.band_low_m = declareOrGet<double>(&node, v + "band_low_m", view.band_low_m);
-  view.band_high_m =
-      declareOrGet<double>(&node, v + "band_high_m", view.band_high_m);
-  view.dwell_clearance_m = declareOrGet<double>(
-      &node, v + "dwell_clearance_m", view.dwell_clearance_m);
-  view.vertical_fov_rad = declareOrGet<double>(
-      &node, v + "vertical_fov_rad", view.vertical_fov_rad);
-  view.horizontal_fov_rad = declareOrGet<double>(
-      &node, v + "horizontal_fov_rad", view.horizontal_fov_rad);
-  view.gain_range_m =
-      declareOrGet<double>(&node, v + "gain_range_m", view.gain_range_m);
-  const double unset = std::numeric_limits<double>::quiet_NaN();
-  s.handover_distance_m =
-      declareOrGet<double>(&node, v + "handover_distance_m", unset);
-  s.v_max_mps = declareOrGet<double>(&node, v + "v_max_mps", unset);
-  s.yaw_rate_max_rps =
-      declareOrGet<double>(&node, v + "yaw_rate_max_rps", unset);
-  s.retire_radius_m =
-      declareOrGet<double>(&node, v + "retire_radius_m", s.retire_radius_m);
-  s.deadline_ms = declareOrGet<double>(&node, v + "deadline_ms", s.deadline_ms);
-  const auto size = declareOrGet<std::vector<double>>(
-      &node, v + "window_size_m", std::vector<double>{20.0, 20.0, 8.0});
-  require(size.size() == 3,
-          "--selector-params: viewpoint_selector.window_size_m must have "
-          "three values");
-  p.window.window_size_m = Eigen::Vector3d(size[0], size[1], size[2]);
-  p.window.resolution = declareOrGet<double>(&node, v + "resolution", 0.2);
-  p.window.follow_vertical =
-      declareOrGet<bool>(&node, v + "follow_vertical", true);
+  const auto selector_params = loadSelectorParams(node);
+  p.selector = selector_params.selector;
+  p.window = selector_params.window;
   return p;
 }
 

@@ -53,8 +53,7 @@ bool PlannerNode::answerDronePlanRequest(
         {"pose", {{"x", current_state_.x()}, {"y", current_state_.y()},
                   {"z", current_state_.z()}, {"yaw", current_state_[3]}}},
         {"stamp", stamp.seconds()}};
-    std::string robot = get_namespace();
-    robot = robot.size() > 1 ? robot.substr(1, robot.find('/', 1) - 1) : get_name();
+    const std::string robot = robotIdFromNamespace(get_namespace(), get_name());
     RCLCPP_INFO(get_logger(), "%s", explorationEventLine(
         "selector_request", robot, payload, stamp.seconds()).c_str());
   }
