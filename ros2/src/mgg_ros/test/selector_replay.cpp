@@ -22,10 +22,26 @@
 // request that lands between a scan's ingestion and the tick that
 // revalidates the selector is answered then, waiting if the driver says so.
 //
-// Before the planner's first request the driver runs unrecorded (its timer
-// ticks without a session emit no selector_cycle): the runner ticks it every
+// Before the planner's first request the driver's ticks emit no
+// selector_cycle (it has no session): the runner ticks it every
 // kSelectorPeriodS of bag time, aligned on the first recorded cycle, so the
-// map is built as it was. Those ticks are counted, never recorded.
+// map is built as it was. Each of those periods is measured like any other
+// and written as a C5 record with `pre_session: true`, session_id
+// "pre_session", `input_source` "bag" and `input_seq` the count of bag
+// messages delivered before its tick. Its completeness comes from the
+// driver's frontierSnapshot(): complete when no region is pending
+// (DroneSelector::report sets complete exactly when its pending_regions is
+// empty, and a driver that is not ready reports its whole window pending).
+// Every recorded cycle checks that equivalence against its native event and
+// fails the run if it does not hold. The replay node's ROS time is
+// overridden to bag time, so the snapshot judges odometry freshness as the
+// tick did.
+//
+// The end: a request answered after the last recorded cycle leaves its
+// period unfinished; it is written as an incomplete record
+// (`unfinished: true`, complete false), never dropped. Bag messages after
+// the last event are delivered but bounded by no tick, so they are billed to
+// no record; the summary counts them as `trailing_inputs`.
 //
 // Exclusions: /<robot>/mgg/scouting_exclusions, no_go_zones and no_go_discs
 // (PoseArray, latched) are rebuilt with the planner's rules (PlannerNode::
@@ -40,8 +56,10 @@
 // allocations included. Manifest checks, bag reading and deserialization,
 // event parsing and the parameter load are load_ms only.
 //
-// Output: one C5 cycle record per recorded selector_cycle and the summary
-// line, written only when the whole replay succeeded. Any missing or invalid
+// Output: the pre-session records, one C5 cycle record per recorded
+// selector_cycle (`input_source` "events", `input_seq` its events.jsonl
+// line), any unfinished final period, and the summary line, written only
+// when the whole replay succeeded. Any missing or invalid
 // input exits 1 naming it; usage errors exit 2.
 
 #include <openssl/evp.h>
@@ -75,6 +93,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rcl/time.h>
 #include <rclcpp/serialization.hpp>
 #include <rcutils/logging.h>
 #include <rosbag2_cpp/reader.hpp>
@@ -102,6 +121,8 @@ inline constexpr char kMeasuredScope[] =
 inline constexpr char kRunnerVersion[] = "mgg_selector_replay/1";
 inline constexpr char kScoutingTtlClock[] = "bag_time";
 inline constexpr char kEventPrefix[] = "SDEVT1 ";
+/// The session_id of the periods before the planner's first request.
+inline constexpr char kPreSession[] = "pre_session";
 /// The planner's default scouting_exclusion_ttl_s (planner_node.h).
 inline constexpr double kDefaultScoutingTtlS = 3.0;
 
@@ -622,8 +643,14 @@ class Exclusions {
 class Replay {
  public:
   Replay(rclcpp::Node& node, const Params& params)
-      : driver_(node, params.frame, params.selector, params.window),
-        exclusions_(params) {}
+      : node_(node),
+        driver_(node, params.frame, params.selector, params.window),
+        exclusions_(params) {
+    // The node's ROS time follows bag time (setNodeTime), never the host's.
+    require(rcl_enable_ros_time_override(node_.get_clock()->get_clock_handle()) ==
+                RCL_RET_OK,
+            "cannot override the replay node's ROS time");
+  }
 
   /// Delivers one bag message through the driver's callbacks (or the
   /// planner's exclusion rules), billed to the current period.
@@ -640,7 +667,14 @@ class Replay {
     }
     period_ms_ += milliseconds(Clock::now() - start);
     ++callbacks_;
+    ++consumed_bag_;
     ++consumed_topic_counts_[input.topic];
+  }
+
+  /// Bag messages after the last event: delivered, billed to no record.
+  void applyTrailing(const BagInput& input) {
+    apply(input);
+    ++trailing_inputs_;
   }
 
   /// Answers one recorded selector_request at its pose and stamp.
@@ -653,6 +687,7 @@ class Replay {
                                   p.at("request_id").get<std::string>(),
                                   p.at("continuation").get<bool>()};
     const double stamp = p.at("stamp").get<double>();
+    setNodeTime(event.time);
     const auto start = Clock::now();
     lapse(event.time);
     const mgg::SelectorAnswer result = driver_.answer(state, request, simTime(stamp));
@@ -675,15 +710,43 @@ class Replay {
                         {"map_revision", result.report.map_revision}});
   }
 
-  /// An unrecorded tick before the planner's first request.
-  void syntheticTick(double time) {
+  /// A tick before the planner's first request, which emits no native
+  /// event: its period's C5 record, completeness from the snapshot.
+  json preSessionTick(double time) {
+    setNodeTime(time);
+    const auto start = Clock::now();
     lapse(time);
     driver_.tick(simTime(time));
-    capture_.takeCycles();
-    ++synthetic_ticks_;
+    const double duration_ms = period_ms_ + milliseconds(Clock::now() - start);
+    require(capture_.takeCycles().empty(),
+            "a tick before the first request emitted a selector_cycle event");
+    const std::size_t pending = snapshotPending();
+    const auto status = driver_.status();
+    const json output = {{"map_revision", status.map_revision},
+                         {"status", status.status},
+                         {"reason", status.reason},
+                         {"pending_regions", pending}};
+    json record = {{"component", kComponent},
+                   {"measured_scope", kMeasuredScope},
+                   {"session_id", kPreSession},
+                   {"input_seq", consumed_bag_},
+                   {"sim_s", time},
+                   {"map_revision", status.map_revision},
+                   {"duration_ms", duration_ms},
+                   {"complete", pending == 0},
+                   {"status", status.status},
+                   {"output_digest", sha256Hex(output.dump())},
+                   {"input_source", "bag"},
+                   {"pre_session", true},
+                   {"reason", status.reason},
+                   {"pending_regions", pending},
+                   {"answers", json::array()},
+                   {"callback_count", callbacks_},
+                   {"scouting_ttl_clock", kScoutingTtlClock}};
+    ++pre_session_ticks_;
     period_ms_ = 0.0;
     callbacks_ = 0;
-    answers_ = json::array();
+    return record;
   }
 
   bool sessionStarted() const { return session_started_; }
@@ -698,6 +761,7 @@ class Replay {
                 before.request_id == request,
             where + ": selector_cycle of session " + session + " request " +
                 request + " has no matching selector_request before it");
+    setNodeTime(event.time);
     const auto start = Clock::now();
     lapse(event.time);
     driver_.tick(simTime(event.time));
@@ -707,6 +771,11 @@ class Replay {
             where + ": the replayed tick emitted " + std::to_string(cycles.size()) +
                 " selector_cycle events");
     const json& replayed = cycles.front().at("payload");
+    // The pre-session records' completeness rests on this equivalence.
+    const bool complete = replayed.value("complete", false);
+    require(complete == (snapshotPending() == 0),
+            where + ": the native cycle's completeness disagrees with the "
+                    "driver's pending regions");
     const auto status = driver_.status();
     const json output = {{"outcome", replayed.at("outcome")},
                          {"goal_id", replayed.at("goal_id")},
@@ -721,9 +790,10 @@ class Replay {
                    {"sim_s", event.time},
                    {"map_revision", replayed.at("map_revision")},
                    {"duration_ms", duration_ms},
-                   {"complete", replayed.value("complete", false)},
+                   {"complete", complete},
                    {"status", status.status},
                    {"output_digest", sha256Hex(output.dump())},
+                   {"input_source", "events"},
                    {"request_id", request},
                    {"outcome", replayed.at("outcome")},
                    {"goal_id", replayed.at("goal_id")},
@@ -741,18 +811,62 @@ class Replay {
     return record;
   }
 
+  /// The period a request after the last recorded cycle left open, as an
+  /// incomplete record; nullopt when the last event closed its period.
+  std::optional<json> unfinishedPeriod(const Event& last) {
+    if (answers_.empty()) return std::nullopt;
+    const auto status = driver_.status();
+    const json output = {{"map_revision", status.map_revision},
+                         {"status", status.status},
+                         {"reason", status.reason},
+                         {"answers", answers_}};
+    json record = {{"component", kComponent},
+                   {"measured_scope", kMeasuredScope},
+                   {"session_id", status.session_id},
+                   {"input_seq", last.line},
+                   {"sim_s", last.time},
+                   {"map_revision", status.map_revision},
+                   {"duration_ms", period_ms_},
+                   {"complete", false},
+                   {"status", status.status},
+                   {"output_digest", sha256Hex(output.dump())},
+                   {"input_source", "events"},
+                   {"unfinished", true},
+                   {"request_id", status.request_id},
+                   {"reason", status.reason},
+                   {"answers", answers_},
+                   {"callback_count", callbacks_},
+                   {"scouting_ttl_clock", kScoutingTtlClock}};
+    ++unfinished_periods_;
+    period_ms_ = 0.0;
+    callbacks_ = 0;
+    answers_ = json::array();
+    return record;
+  }
+
   json summaryFields() const {
     json counts = json::object();
     for (const auto& [topic, count] : consumed_topic_counts_) counts[topic] = count;
     return {{"answer_calls", answer_calls_},
             {"consumed_input_ids", consumed_ids_},
             {"consumed_topic_counts", counts},
-            {"synthetic_ticks", synthetic_ticks_},
+            {"pre_session_ticks", pre_session_ticks_},
+            {"unfinished_periods", unfinished_periods_},
+            {"trailing_inputs", trailing_inputs_},
             {"exclusions", exclusions_.counters()},
             {"scouting_ttl_clock", kScoutingTtlClock}};
   }
 
  private:
+  void setNodeTime(double time) {
+    require(rcl_set_ros_time_override(node_.get_clock()->get_clock_handle(),
+                                      simTime(time).nanoseconds()) == RCL_RET_OK,
+            "cannot set the replay node's ROS time");
+  }
+  /// The driver's pending regions now, outside any timed period.
+  std::size_t snapshotPending() const {
+    return driver_.frontierSnapshot().pending_regions.size();
+  }
   void lapse(double time) {
     if (exclusions_.lapse(time)) setExclusions();
   }
@@ -760,6 +874,7 @@ class Replay {
     driver_.setExclusions(exclusions_.scouting(), exclusions_.noGo());
   }
 
+  rclcpp::Node& node_;
   EventCapture capture_;
   DroneSelectorDriver driver_;
   Exclusions exclusions_;
@@ -768,7 +883,10 @@ class Replay {
   json answers_ = json::array();
   bool session_started_ = false;
   std::size_t answer_calls_ = 0;
-  std::size_t synthetic_ticks_ = 0;
+  std::size_t pre_session_ticks_ = 0;
+  std::size_t unfinished_periods_ = 0;
+  std::size_t consumed_bag_ = 0;
+  std::size_t trailing_inputs_ = 0;
   std::vector<std::size_t> consumed_ids_;
   std::map<std::string, std::size_t> consumed_topic_counts_;
 };
@@ -832,8 +950,8 @@ inline int runMain(const std::vector<std::string>& args, std::ostream& err) {
     }
     const double load_ms = milliseconds(Clock::now() - started);
 
-    // Unrecorded ticks before the first request, every kSelectorPeriodS
-    // back from the first recorded cycle.
+    // Ticks before the first request, every kSelectorPeriodS back from the
+    // first recorded cycle; each is a pre_session record.
     const auto first_cycle = std::find_if(
         bundle.events.begin(), bundle.events.end(),
         [](const Event& e) { return e.kind == "selector_cycle"; });
@@ -843,16 +961,16 @@ inline int runMain(const std::vector<std::string>& args, std::ostream& err) {
         bundle.events.front().time);
     long synthetic_k = static_cast<long>(
         std::floor((anchor - first_input) / kSelectorPeriodS));
+    std::vector<json> rows;
     const auto synthetic = [&](double before) {
       while (!replay->sessionStarted() && synthetic_k >= 1) {
         const double t = anchor - static_cast<double>(synthetic_k) * kSelectorPeriodS;
         if (!(t < before)) break;
-        replay->syntheticTick(t);
+        rows.push_back(replay->preSessionTick(t));
         --synthetic_k;
       }
     };
 
-    std::vector<json> rows;
     std::size_t bag_index = 0;
     for (const Event& event : bundle.events) {
       while (bag_index < bundle.bag.size() &&
@@ -866,8 +984,11 @@ inline int runMain(const std::vector<std::string>& args, std::ostream& err) {
       else
         rows.push_back(replay->cycle(event));
     }
-    // Trailing messages are consumed too; no cycle observes them.
-    while (bag_index < bundle.bag.size()) replay->apply(bundle.bag[bag_index++]);
+    if (auto open = replay->unfinishedPeriod(bundle.events.back()))
+      rows.push_back(std::move(*open));
+    // Trailing messages are consumed too; no tick bounds them.
+    while (bag_index < bundle.bag.size())
+      replay->applyTrailing(bundle.bag[bag_index++]);
 
     json counts = json::object();
     for (const auto& [topic, count] : bundle.recorded_topic_counts) counts[topic] = count;

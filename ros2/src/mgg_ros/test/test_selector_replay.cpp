@@ -248,9 +248,11 @@ struct Recording {
     writer.close();
   }
 
-  /// Writes events.jsonl (keeping only `keep` kinds when given) and the
-  /// manifest over the bag; returns the manifest path.
-  fs::path bundle(const fs::path& dir, const std::set<std::string>& drop = {}) {
+  /// Writes `chosen` (default: the recorded events) to events.jsonl, less
+  /// the `drop` kinds, and the manifest over the bag; returns the manifest
+  /// path.
+  fs::path bundle(const fs::path& dir, const std::set<std::string>& drop = {},
+                  const std::optional<json>& chosen = std::nullopt) {
     if (dir != root) {
       fs::create_directories(dir / "bag");
       for (const auto& file : fs::directory_iterator(root / "bag"))
@@ -258,7 +260,7 @@ struct Recording {
     }
     {
       std::ofstream out(dir / "events.jsonl", std::ios::trunc);
-      for (const json& e : events)
+      for (const json& e : chosen ? *chosen : events)
         if (!drop.count(e.at("kind").get<std::string>())) out << e.dump() << "\n";
     }
     json inputs = json::array();
@@ -381,6 +383,33 @@ class SelectorReplay : public ::testing::Test {
     return lines;
   }
 
+  /// The records of recorded selector_cycle events.
+  static std::vector<json> recordedCycles(const ReplayRun& run) {
+    std::vector<json> cycles;
+    for (const json& r : run.records)
+      if (r.at("input_source") == "events" && !r.value("unfinished", false))
+        cycles.push_back(r);
+    return cycles;
+  }
+
+  static std::vector<json> preSession(const ReplayRun& run) {
+    std::vector<json> records;
+    for (const json& r : run.records)
+      if (r.value("pre_session", false)) records.push_back(r);
+    return records;
+  }
+
+  /// Every delivered bag message is billed to exactly one record, or is
+  /// counted as trailing.
+  static void expectCallbacksAccounted(const ReplayRun& run) {
+    std::size_t billed = 0;
+    for (const json& r : run.records) billed += r.at("callback_count").get<std::size_t>();
+    std::size_t delivered = 0;
+    for (const auto& [topic, n] : run.summary.at("consumed_topic_counts").items())
+      delivered += n.get<std::size_t>();
+    EXPECT_EQ(billed + run.summary.at("trailing_inputs").get<std::size_t>(), delivered);
+  }
+
   /// The answers of all records, in order.
   static std::vector<json> answers(const ReplayRun& run) {
     std::vector<json> all;
@@ -421,7 +450,7 @@ TEST_F(SelectorReplay, RequestDrivenSelection) {
   EXPECT_NE(replied[1].at("goal"), replied[2].at("goal"));
   // The cycles after each answer replay the driver's commitment.
   for (const json& r : run1->records) {
-    if (r.at("request_id") == "2" && r.at("outcome") == "goal") {
+    if (r.value("request_id", "") == "2" && r.value("outcome", "") == "goal") {
       EXPECT_EQ(r.at("goal_id"), first_goal_id);
     }
   }
@@ -444,15 +473,18 @@ TEST_F(SelectorReplay, ProtocolAndScope) {
     EXPECT_EQ(r.at("measured_scope"),
               "scan_integration+frontiers+candidates+selection+answer");
     EXPECT_EQ(r.at("scouting_ttl_clock"), "bag_time");
-    EXPECT_EQ(r.at("session_id"), kSession);
   }
-  // One record per recorded cycle, at its line and time.
+  // One record per recorded cycle, at its line and time, after the
+  // pre-session records.
   const auto cycle_lines = recordedLines({"selector_cycle"});
-  ASSERT_EQ(run1->records.size(), cycle_lines.size());
+  const auto cycles = recordedCycles(*run1);
+  const auto before = preSession(*run1);
+  ASSERT_EQ(cycles.size(), cycle_lines.size());
+  ASSERT_EQ(run1->records.size(), before.size() + cycles.size());
   for (std::size_t i = 0; i < cycle_lines.size(); ++i) {
-    EXPECT_EQ(run1->records[i].at("input_seq"), cycle_lines[i]);
-    EXPECT_EQ(run1->records[i].at("sim_s"),
-              recording->events[cycle_lines[i]].at("sim_s"));
+    EXPECT_EQ(cycles[i].at("input_seq"), cycle_lines[i]);
+    EXPECT_EQ(cycles[i].at("sim_s"), recording->events[cycle_lines[i]].at("sim_s"));
+    EXPECT_EQ(cycles[i].at("session_id"), kSession);
   }
   const std::vector<std::size_t> consumed_input_ids =
       summary.at("consumed_input_ids").get<std::vector<std::size_t>>();
@@ -465,7 +497,10 @@ TEST_F(SelectorReplay, ProtocolAndScope) {
   EXPECT_EQ(written.size(), 6u);
   EXPECT_EQ(summary.at("consumed_topic_counts"), written);
   EXPECT_EQ(summary.at("recorded_topic_counts"), written);
-  EXPECT_GT(summary.at("synthetic_ticks").get<std::size_t>(), 0u);
+  EXPECT_EQ(summary.at("pre_session_ticks").get<std::size_t>(), before.size());
+  EXPECT_EQ(summary.at("unfinished_periods"), 0);
+  EXPECT_EQ(summary.at("trailing_inputs"), 0);
+  expectCallbacksAccounted(*run1);
   // The scouting set lapsed in bag time, once.
   EXPECT_EQ(summary.at("exclusions").at("scouting_lapsed"), 1);
   EXPECT_EQ(summary.at("exclusions").at("rejected_messages"), 0);
@@ -494,13 +529,99 @@ TEST_F(SelectorReplay, PendingIsIncomplete) {
   ASSERT_EQ(starved->exit_code, 0) << "runner error: " << starved->stderr_text;
   std::vector<json> pending;
   for (const json& r : starved->records)
-    if (r.at("pending_regions").get<std::size_t>() > 0) pending.push_back(r);
+    if (r.value("pending_regions", 0u) > 0) pending.push_back(r);
   ASSERT_FALSE(pending.empty());
   for (const json& pending_record : pending)
     EXPECT_FALSE(pending_record.at("complete").get<bool>()) << pending_record.dump();
   // With the planner's budget the same inputs settle complete.
   ASSERT_EQ(run1->exit_code, 0) << "runner error: " << run1->stderr_text;
   EXPECT_TRUE(run1->records.back().at("complete").get<bool>());
+}
+
+
+// Review r0 P1: the periods before the planner's first request are measured
+// records, never discarded: their work counts toward the component's timing
+// and completeness, so incomplete cold work cannot qualify.
+TEST_F(SelectorReplay, PreSessionWorkIsMeasured) {
+  ASSERT_EQ(run1->exit_code, 0) << "runner error: " << run1->stderr_text;
+  const auto before = preSession(*run1);
+  ASSERT_FALSE(before.empty());
+  const double first_cycle = recordedCycles(*run1).front().at("sim_s");
+  std::size_t previous_seq = 0;
+  std::size_t billed = 0;
+  for (const json& r : before) {
+    EXPECT_EQ(r.at("session_id"), "pre_session");
+    EXPECT_EQ(r.at("input_source"), "bag");
+    EXPECT_LT(r.at("sim_s").get<double>(), first_cycle);
+    EXPECT_GT(r.at("duration_ms").get<double>(), 0.0);
+    EXPECT_GE(r.at("input_seq").get<std::size_t>(), previous_seq);
+    previous_seq = r.at("input_seq");
+    billed += r.at("callback_count").get<std::size_t>();
+  }
+  // Ten scans and an odometry message per period of map building.
+  EXPECT_GE(billed, 21 * before.size());
+  // The map's first scans completed within the planner's budget.
+  EXPECT_TRUE(before.back().at("complete").get<bool>());
+
+  ASSERT_EQ(starved->exit_code, 0) << "runner error: " << starved->stderr_text;
+  const auto starved_before = preSession(*starved);
+  ASSERT_EQ(starved_before.size(), before.size());
+  for (const json& r : starved_before) {
+    EXPECT_FALSE(r.at("complete").get<bool>()) << r.dump();
+    EXPECT_GT(r.at("pending_regions").get<std::size_t>(), 0u);
+  }
+  expectCallbacksAccounted(*starved);
+}
+
+// Review r0 P1: a request answered after the last recorded cycle is an
+// incomplete record, not lost timing; bag messages after the last event
+// are counted as trailing.
+TEST_F(SelectorReplay, UnfinishedPeriodIsReported) {
+  ASSERT_EQ(run1->exit_code, 0) << "runner error: " << run1->stderr_text;
+  const fs::path params = recording->params("params.yaml", "1000.0");
+  json events = recording->events;
+  const double last = events.back().at("sim_s");
+  json late = events.back();
+  late["kind"] = "selector_request";
+  late["seq"] = late.at("seq").get<std::size_t>() + 1;
+  late["stamp"] = late["sim_s"] = last + 0.02;
+  late["payload"] = {{"request_id", "4"}, {"session_id", kSession}, {"continuation", true},
+                     {"pose", {{"x", kPose.x()}, {"y", kPose.y()}, {"z", kPose.z()},
+                               {"yaw", kPose[3]}}},
+                     {"stamp", last + 0.02}};
+  events.push_back(late);
+  const fs::path dir = recording->root / "late-request";
+  const ReplayRun run = runReplay(recording->bundle(dir, {}, events), dir / "out.jsonl", params);
+  ASSERT_EQ(run.exit_code, 0) << "runner error: " << run.stderr_text;
+  ASSERT_FALSE(run.records.empty());
+  const json& open = run.records.back();
+  EXPECT_TRUE(open.value("unfinished", false));
+  EXPECT_FALSE(open.at("complete").get<bool>());
+  EXPECT_EQ(open.at("input_seq"), events.size() - 1);
+  ASSERT_EQ(open.at("answers").size(), 1u);
+  EXPECT_EQ(open.at("answers")[0].at("request_id"), "4");
+  EXPECT_GT(open.at("duration_ms").get<double>(), 0.0);
+  EXPECT_EQ(run.summary.at("answer_calls"), 4);
+  EXPECT_EQ(run.summary.at("unfinished_periods"), 1);
+  EXPECT_TRUE(schemaValid(run));
+  // Everything before it replays as without the late request.
+  ASSERT_EQ(run.records.size(), run1->records.size() + 1);
+  for (std::size_t i = 0; i < run1->records.size(); ++i)
+    EXPECT_EQ(run.records[i].at("output_digest"), run1->records[i].at("output_digest"));
+
+  // Without the last cycle, the last period's odometry follows the last
+  // event: delivered, counted as trailing, billed to no record.
+  json shorter = recording->events;
+  shorter.erase(shorter.size() - 1);
+  const fs::path cut = recording->root / "no-last-cycle";
+  const ReplayRun trailing = runReplay(recording->bundle(cut, {}, shorter),
+                                       cut / "out.jsonl", params);
+  ASSERT_EQ(trailing.exit_code, 0) << "runner error: " << trailing.stderr_text;
+  EXPECT_EQ(trailing.summary.at("trailing_inputs"), 1);
+  EXPECT_EQ(trailing.summary.at("unfinished_periods"), 0);
+  EXPECT_EQ(trailing.summary.at("consumed_topic_counts"),
+            run1->summary.at("consumed_topic_counts"));
+  expectCallbacksAccounted(trailing);
 }
 
 }  // namespace
