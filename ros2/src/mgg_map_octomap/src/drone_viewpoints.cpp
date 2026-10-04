@@ -1,0 +1,160 @@
+#include "mgg_map_octomap/drone_viewpoints.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace mgg {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+void validate(const MapInterface& map, const DroneViewpointParams& p) {
+  if (!std::isfinite(map.getResolution()) || map.getResolution() <= 0 ||
+      !std::isfinite(p.band_low_m) || p.band_low_m <= 0 ||
+      !std::isfinite(p.band_high_m) || p.band_high_m < p.band_low_m ||
+      !std::isfinite(p.dwell_clearance_m) || p.dwell_clearance_m < 1.0 ||
+      !std::isfinite(p.vertical_fov_rad) || p.vertical_fov_rad <= 0 ||
+      p.vertical_fov_rad > kPi || !std::isfinite(p.horizontal_fov_rad) ||
+      p.horizontal_fov_rad <= 0 || p.horizontal_fov_rad > 2 * kPi ||
+      !std::isfinite(p.gain_range_m) || p.gain_range_m <= 0) {
+    throw std::invalid_argument("invalid drone viewpoint parameters");
+  }
+}
+
+Eigen::Vector3d voxelCenter(const Eigen::Vector3i& key, double resolution) {
+  return (key.cast<double>().array() + 0.5).matrix() * resolution;
+}
+
+bool visibleVoxel(const MapInterface& map, const StateVec& view,
+                  const Eigen::Vector3i& key, const DroneViewpointParams& p) {
+  if (!view.allFinite()) return false;
+  const Eigen::Vector3d target = voxelCenter(key, map.getResolution());
+  const Eigen::Vector3d delta = target - view.head<3>();
+  if (delta.squaredNorm() > p.gain_range_m * p.gain_range_m) return false;
+  if (std::abs(std::atan2(delta.z(), delta.head<2>().norm())) >
+      p.vertical_fov_rad / 2) return false;
+  if (p.horizontal_fov_rad < 2 * kPi &&
+      std::abs(std::remainder(std::atan2(delta.y(), delta.x()) - view[3],
+                              2 * kPi)) > p.horizontal_fov_rad / 2) return false;
+  // Stale occupied/unknown endpoints and unknown ray prefixes earn no gain.
+  return map.getVoxelStatus(target) == VoxelStatus::kFree &&
+         map.getRayStatus(view.head<3>(), target, true) == VoxelStatus::kFree;
+}
+
+bool dwellClear(const MapInterface& map, const Eigen::Vector3d& position,
+                double clearance) {
+  const double resolution = map.getResolution();
+  const Eigen::Vector3d margin = Eigen::Vector3d::Constant(clearance);
+  // Clearance is distance to the occupied cell volume, not its centre. A
+  // spherical check avoids refusing diagonal cells outside the dwell radius.
+  const Eigen::Vector3i lo = droneVoxelKey(map, position - margin);
+  const Eigen::Vector3i hi = droneVoxelKey(map, position + margin);
+  for (int x = lo.x(); x <= hi.x(); ++x) {
+    for (int y = lo.y(); y <= hi.y(); ++y) {
+      for (int z = lo.z(); z <= hi.z(); ++z) {
+        const Eigen::Vector3d centre = voxelCenter({x, y, z}, resolution);
+        const Eigen::Vector3d outside =
+            ((position - centre).cwiseAbs().array() - resolution / 2)
+                .max(0.0).matrix();
+        if (outside.squaredNorm() + 1e-12 < clearance * clearance &&
+            map.getVoxelStatus(centre) == VoxelStatus::kOccupied) return false;
+      }
+    }
+  }
+  // Unknown air at the sides earns no clearance evidence but need not reject
+  // an endpoint. The overhead column, unlike lateral space, must be observed.
+  return map.getRayStatus(position,
+                          position + Eigen::Vector3d(0, 0, clearance), true) ==
+         VoxelStatus::kFree;
+}
+
+}  // namespace
+
+std::vector<DroneViewpoint> droneViewpoints(
+    const MapInterface& map, const DroneCluster& cluster,
+    const DroneViewpointParams& params, const NoGoZones& scouting,
+    const NoGoZones& no_go) {
+  validate(map, params);
+  std::vector<DroneViewpoint> result;
+  if (cluster.voxels.empty() || cluster.bounds.isEmpty() ||
+      !cluster.bounds.min().allFinite() || !cluster.bounds.max().allFinite())
+    return result;
+  const auto window = map.windowBounds();
+  if (window && window->isEmpty()) return result;
+  const Eigen::Vector3d centre = cluster.bounds.center();
+  const double resolution = map.getResolution();
+  for (double radius : {1.5, 3.0, 4.5}) {
+    for (int azimuth = 0; azimuth < 12; ++azimuth) {
+      const double angle = azimuth * (2 * kPi / 12);
+      const Eigen::Vector3d initial =
+          centre + radius * Eigen::Vector3d(std::cos(angle), std::sin(angle), 0);
+      if (map.getVoxelStatus(initial) != VoxelStatus::kFree) continue;
+      Eigen::Vector3d bottom = initial;
+      // A rolling window bounds search. An unbounded backend is deliberately
+      // conservative: never infer ground beyond one flight-band height.
+      bottom.z() = window ? window->min().z() : initial.z() - params.band_high_m;
+      if (bottom.z() >= initial.z()) continue;
+      Eigen::Vector3d ground;
+      if (map.getRayStatus(initial, bottom, true, ground) !=
+          VoxelStatus::kOccupied) continue;
+      const double surface_z = ground.z() + resolution / 2;
+      if (surface_z >= initial.z()) continue;
+      Eigen::Vector3d position = initial;
+      position.z() = std::clamp(initial.z(), surface_z + params.band_low_m,
+                                surface_z + params.band_high_m);
+      // Clamping may raise the goal beyond the original observed column.
+      const Eigen::Vector3d above_ground(position.x(), position.y(),
+                                         surface_z + resolution * 1e-6);
+      if (map.getVoxelStatus(position) != VoxelStatus::kFree ||
+          map.getRayStatus(position, above_ground, true) != VoxelStatus::kFree ||
+          scouting.inside(position) || no_go.inside(position) ||
+          !dwellClear(map, position, params.dwell_clearance_m)) continue;
+
+      DroneViewpoint view;
+      view.state << position, std::atan2(centre.y() - position.y(),
+                                         centre.x() - position.x());
+      view.cluster_id = cluster.id;
+      view.dependency = cluster.bounds;
+      const Eigen::Vector3d reach = Eigen::Vector3d::Constant(
+          std::max(params.dwell_clearance_m, params.gain_range_m));
+      view.dependency.extend(position - reach);
+      view.dependency.extend(position + reach);
+      view.dependency.extend(initial);
+      // The whole ground-search column, including the surface cell, is an
+      // admission dependency even when it lies outside the gain sphere.
+      view.dependency.extend(Eigen::Vector3d(initial.x(), initial.y(),
+                                             surface_z - resolution));
+      result.push_back(std::move(view));
+    }
+  }
+  return result;
+}
+
+int visibleFrontierGain(const MapInterface& map, const StateVec& view,
+                        const DroneCluster& cluster,
+                        const DroneViewpointParams& params) {
+  validate(map, params);
+  int gain = 0;
+  for (const auto& key : cluster.voxels)
+    if (visibleVoxel(map, view, key, params)) ++gain;
+  return gain;
+}
+
+GainEvaluation::GainEvaluation(const DroneViewpoint& view,
+                               const DroneCluster& cluster)
+    : state_(view.state), voxels_(cluster.voxels) {}
+
+bool GainEvaluation::advance(const MapInterface& map,
+                             const DroneViewpointParams& params,
+                             const std::function<bool()>& expired) {
+  validate(map, params);
+  while (!complete()) {
+    if (expired && expired()) return false;
+    if (visibleVoxel(map, state_, voxels_[next_], params)) ++visible_;
+    ++next_;
+  }
+  return true;
+}
+
+}  // namespace mgg
