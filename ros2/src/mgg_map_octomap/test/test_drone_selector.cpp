@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "drone_world.h"
@@ -55,13 +56,15 @@ RollingWindowParams selectorWindow() {
 
 /// A 12 m long, 3 m tall room centred on x = y = 0, floor at z = 0. Its walls
 /// are observed occupied except for the doors, left unknown: A in the east
-/// wall (y in [-0.8, 0.8], 120 frontier voxels) and B in the west wall
-/// (y in [-0.4, 0.4], 60 frontier voxels).
+/// wall (y in [-0.8, 0.8], 120 frontier voxels), B in the west wall
+/// (y in [-0.4, 0.4], 60 frontier voxels) and, optionally, C in the west
+/// wall too (y in [-2.4, -1.6], 60 frontier voxels).
 struct Room {
   bool door_a = true;
   bool door_b = true;
   /// Half the width, in 0.2 m cells: 3 m by default.
   int half_width_cells = 15;
+  bool door_c = false;
 };
 
 constexpr int kHalfLengthCells = 30;
@@ -90,7 +93,8 @@ void observe(RollingVoxelMap& map, const Room& room) {
     for (int iy = -room.half_width_cells; iy < room.half_width_cells; ++iy) {
       if (!(room.door_a && iy >= -4 && iy < 4))
         wall({cell(kHalfLengthCells), cell(iy), cell(iz)}, {-1, 0, 0});
-      if (!(room.door_b && iy >= -2 && iy < 2))
+      if (!(room.door_b && iy >= -2 && iy < 2) &&
+          !(room.door_c && iy >= -12 && iy < -8))
         wall({cell(-kHalfLengthCells - 1), cell(iy), cell(iz)}, {1, 0, 0});
     }
     for (int ix = -kHalfLengthCells; ix < kHalfLengthCells; ++ix) {
@@ -351,12 +355,12 @@ TEST(DroneSelector, Pending) {
   EXPECT_EQ(replaced.goal_id, after.goal_id + 1);
 }
 
-/// B: the goal from `pose` without any pending work, in a room whose only
-/// door is B when A would otherwise win.
-StateVec controlB(const StateVec& pose, const Room& control_room) {
+/// The goal from `pose` without any pending work in `control_room`.
+StateVec controlBest(const StateVec& pose, const Room& control_room,
+                     const DroneSelectorParams& params = selectorParams()) {
   RollingVoxelMap control_map(selectorWindow());
   observe(control_map, control_room);
-  DroneSelector control(selectorParams());
+  DroneSelector control(params);
   TestClock control_clock;
   settle(control, control_map, pose, control_clock);
   const SelectorAnswer control_answer =
@@ -376,7 +380,7 @@ void overloadElsewhere(const StateVec& pose, const Room& control_room) {
   RollingVoxelMap map(selectorWindow());
   observe(map, Room{});
 
-  const StateVec B = controlB(pose, control_room);
+  const StateVec B = controlBest(pose, control_room);
   EXPECT_LT(B.x(), -1.0);
 
   DroneSelector selector(selectorParams());
@@ -412,6 +416,117 @@ void overloadElsewhere(const StateVec& pose, const Room& control_room) {
 /// Nearer cluster A (5.5 m) than B (6.1 m), and 1.1 m from A's best
 /// viewpoint: beyond the arrival radius.
 const StateVec kNearA(0.3, 0.1, 1.5, 0.0);
+
+// Re-dirtied every cycle: beyond door A, outside its 8^3 chunk (x < 6.4),
+// reaching every viewpoint dependency of A (they extend past x = 7.4) and
+// none of B's or C's (they end before x = 4.6).
+const Eigen::AlignedBox3d kRestartA(Eigen::Vector3d(6.6, -1.0, 1.0),
+                                    Eigen::Vector3d(7.0, 1.0, 2.0));
+// Sustained frontier overload far outside the window, beyond every
+// viewpoint dependency: more frontier work than any budget below.
+const Eigen::AlignedBox3d kFarOverload(Eigen::Vector3d(60, 60, -4),
+                                       Eigen::Vector3d(75, 75, 7.6));
+// Changed once: reaches the admission regions of B and C, so both must be
+// evaluated again.
+const Eigen::AlignedBox3d kWestFloor(Eigen::Vector3d(-5.0, -1.0, -0.2),
+                                     Eigen::Vector3d(-4.0, 1.0, 0.0));
+
+/// Cycles `count` times under kFarOverload with A restarted every cycle and
+/// `budget` checks per cycle. No cycle may report no_local_target.
+void restartAUnderOverload(DroneSelector& selector,
+                           const RollingVoxelMap& map, TestClock& clock,
+                           int count, int budget) {
+  int no_local_target = 0;
+  for (int i = 0; i < count; ++i) {
+    MapChange change = none(map);
+    change.boxes.push_back(kRestartA);
+    change.boxes.push_back(kFarOverload);
+    if (i == 0) change.boxes.push_back(kWestFloor);
+    const SelectorReport report =
+        selector.cycle(map, change, kNearA, clock.advance(0.1), checks(budget));
+    if (report.status == LocalStatus::kNoLocalTarget) ++no_local_target;
+    EXPECT_FALSE(report.complete);
+    EXPECT_FALSE(report.commitment);  // A is never certified.
+  }
+  EXPECT_EQ(no_local_target, 0);
+}
+
+/// Candidate work stays fair across clusters under sustained overload.
+void fairCandidateWork() {
+  // Three clusters needing work, A's restarted every cycle, and a budget
+  // below one 64-ray slice: an exhausted call must not spend a turn, so B
+  // and C, outside every pending region, both finish (review r1, F1). Which
+  // cluster a turn-skipping scheduler starves depends on where its cursor
+  // stands when the overload starts, so two cycles first start a varying
+  // number of turns. The budgets cover all three positions: with the
+  // fixture's cluster ids, a scheduler that spends a turn on an exhausted
+  // call starves B and C after the 160-check shift.
+  const Room room{true, true, 15, true};
+  const StateVec near_b(-3.1, 0.1, 1.5, M_PI);
+  const StateVec near_c(-3.1, -2.0, 1.5, M_PI);
+  const StateVec b = controlBest(near_b, room);
+  const StateVec c = controlBest(near_c, room);
+  EXPECT_LT(b.x(), -1.0);
+  EXPECT_LT(c.x(), -1.0);
+  EXPECT_NE(b, c);
+  RollingVoxelMap map(selectorWindow());
+  observe(map, room);
+  for (const int shift_budget : {0, 70, 100, 130, 160, 200, 230}) {
+    SCOPED_TRACE("three clusters, A restarted, shift budget " +
+                 std::to_string(shift_budget));
+    DroneSelector selector(selectorParams());
+    TestClock clock;
+    settle(selector, map, kNearA, clock);
+    for (int i = 0; i < 2; ++i) {
+      MapChange change = none(map);
+      change.boxes = {kRestartA, kFarOverload, kWestFloor};
+      selector.cycle(map, change, kNearA, clock.advance(0.1),
+                     checks(shift_budget));
+    }
+    restartAUnderOverload(selector, map, clock, 200, 60);
+    const SelectorAnswer to_b =
+        selector.answer(map, near_b, false, clock.advance(10.0));
+    EXPECT_TRUE(to_b.goal);
+    if (to_b.goal) {
+      EXPECT_EQ(to_b.goal->state, b);
+    }
+    selector.resetSession();
+    const SelectorAnswer to_c =
+        selector.answer(map, near_c, false, clock.advance(10.0));
+    EXPECT_TRUE(to_c.goal);
+    if (to_c.goal) {
+      EXPECT_EQ(to_c.goal->state, c);
+    }
+  }
+
+  // Committed to A, restarted every cycle, with A's first verified visible
+  // voxel beyond its turn: with a 10 degree sensor the first 30 of A's
+  // voxels (y = -0.7 and -0.5) are outside the committed viewpoint's view.
+  // The commitment's work takes fair turns, so B, needing evaluation,
+  // still replaces the unverified A (review r1, F2).
+  {
+    SCOPED_TRACE("committed A restarted, narrow sensor");
+    DroneSelectorParams narrow = selectorParams();
+    narrow.viewpoint.horizontal_fov_rad = 10 * M_PI / 180;
+    const StateVec narrow_b = controlBest(kNearA, Room{false, true}, narrow);
+    RollingVoxelMap map(selectorWindow());
+    observe(map, Room{});
+    DroneSelector selector(narrow);
+    TestClock clock;
+    settle(selector, map, kNearA, clock);
+    const SelectorAnswer committed =
+        selector.answer(map, kNearA, false, clock.advance(0.1));
+    ASSERT_TRUE(committed.goal);
+    EXPECT_LT((committed.goal->state - kExpectedA).norm(), 1e-9);
+    EXPECT_EQ(committed.goal->gain, 60);
+    restartAUnderOverload(selector, map, clock, 200, 20);
+    const SelectorAnswer answer =
+        selector.answer(map, kNearA, false, clock.advance(0.1));
+    ASSERT_TRUE(answer.goal);
+    EXPECT_EQ(answer.goal->state, narrow_b);
+    EXPECT_EQ(answer.goal_id, committed.goal_id + 1);
+  }
+}
 
 TEST(DroneSelector, PendingElsewhere) {
   // Nearer B: B's work comes first by any order.
@@ -452,9 +567,11 @@ TEST(DroneSelector, PendingElsewhere) {
   const SelectorAnswer replaced =
       selector.answer(map, kNearA, false, clock.advance(0.1));
   ASSERT_TRUE(replaced.goal);
-  EXPECT_EQ(replaced.goal->state, controlB(kNearA, Room{false, true}));
+  EXPECT_EQ(replaced.goal->state, controlBest(kNearA, Room{false, true}));
   EXPECT_EQ(replaced.goal_id, committed.goal_id + 1);
   EXPECT_EQ(replaced.report.status, LocalStatus::kMoving);
+
+  fairCandidateWork();
 }
 
 TEST(DroneSelector, PoseJump) {

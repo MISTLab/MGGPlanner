@@ -4,12 +4,13 @@
 // and the adapter decide trajectory feasibility.
 //
 // cycle() is the timer cycle. Its budget `expired` covers frontier,
-// candidate and gain work; the driver builds it from `deadline_ms`. The
-// commitment is revalidated first. Cycles then alternate which of frontier
-// work and candidate/gain work runs first, and candidate/gain work visits
-// the clusters round robin in bounded slices, so under sustained overload
-// no kind of work and no cluster starves another (C10). Unfinished gain
-// evaluations persist across cycles and are never ranked.
+// candidate and gain work; the driver builds it from `deadline_ms`. Cycles
+// alternate which of frontier work and candidate/gain work runs first, and
+// candidate/gain work visits the clusters round robin in bounded slices,
+// the commitment's cluster included (its committed viewpoint first). A
+// cluster's turn is spent only when it did work. So under sustained
+// overload no kind of work and no cluster starves another (C10).
+// Unfinished gain evaluations persist across cycles and are never ranked.
 //
 // answer() serves a request from cached work only. A certified commitment
 // is returned unchanged: a better score never replaces it. Certified means
@@ -132,9 +133,15 @@ class DroneSelector {
   void removeEntry(std::map<uint64_t, Entry>::iterator it);
   /// Candidate and gain work over the clusters, round robin.
   void work(const MapInterface& map, const std::function<bool()>& stop);
+  struct Turn {
+    /// Regeneration ran or at least one ray was cast.
+    bool worked = false;
+    /// The budget has expired.
+    bool out = false;
+  };
   /// One cluster's turn: regeneration, then at most kEntrySliceRays rays of
-  /// gain. False once the budget has expired.
-  bool slice(const MapInterface& map, Entry& entry,
+  /// gain, the committed viewpoint's first.
+  Turn slice(const MapInterface& map, Entry& entry,
              const std::function<bool()>& stop);
   static bool needsWork(const Entry& entry);
   void generate(const MapInterface& map, Entry& entry);
@@ -143,10 +150,6 @@ class DroneSelector {
   void pruneRetired();
   /// Drops an invalid commitment; retires one the pose has arrived at.
   void checkCommitment(const MapInterface& map, const StateVec& pose);
-  /// The commitment's own checks, first in every cycle: regeneration of its
-  /// cluster and gain until one visible voxel is verified.
-  void revalidateCommitment(const MapInterface& map,
-                            const std::function<bool()>& stop);
   const Candidate* committedCandidate() const;
   bool certified(const MapInterface& map) const;
   void commit(const DroneViewpoint& view);

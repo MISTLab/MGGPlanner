@@ -65,7 +65,6 @@ SelectorReport DroneSelector::cycle(const MapInterface& map,
 
   applyChange(change);
   checkCommitment(map, at);
-  revalidateCommitment(map, stop);
   const bool frontiers_first = frontiers_first_;
   frontiers_first_ = !frontiers_first_;
   if (!frontiers_first) work(map, stop);
@@ -249,7 +248,8 @@ void DroneSelector::work(const MapInterface& map,
                          const std::function<bool()>& stop) {
   // Rounds over the clusters needing work, from a rotating cursor, one
   // bounded slice each: a cluster whose work a change keeps restarting
-  // cannot starve the others.
+  // cannot starve the others. A turn that did no work, its budget already
+  // spent, leaves the cursor on its cluster.
   for (bool any = true; any;) {
     any = false;
     auto it = entries_.lower_bound(work_cursor_);
@@ -257,30 +257,51 @@ void DroneSelector::work(const MapInterface& map,
       if (it == entries_.end()) it = entries_.begin();
       if (!needsWork(it->second)) continue;
       any = true;
-      work_cursor_ = it->first + 1;
-      if (!slice(map, it->second, stop)) return;
+      const Turn turn = slice(map, it->second, stop);
+      if (turn.worked) work_cursor_ = it->first + 1;
+      // A turn always works unless the budget is spent; the second test
+      // only guards the loop.
+      if (turn.out || !turn.worked) return;
     }
   }
 }
 
-bool DroneSelector::slice(const MapInterface& map, Entry& entry,
-                          const std::function<bool()>& stop) {
+DroneSelector::Turn DroneSelector::slice(const MapInterface& map,
+                                         Entry& entry,
+                                         const std::function<bool()>& stop) {
+  Turn turn;
   if (entry.regenerate) {
-    if (stop()) return false;
+    if (stop()) {
+      turn.out = true;
+      return turn;
+    }
     generate(map, entry);
+    turn.worked = true;
   }
   int rays = 0;
-  bool out = false;
   const std::function<bool()> slice_stop = [&] {
-    if (stop()) out = true;
-    return out || ++rays > kEntrySliceRays;
+    if (stop()) turn.out = true;
+    if (turn.out || rays >= kEntrySliceRays) return true;
+    ++rays;
+    return false;
   };
-  for (Candidate& c : entry.candidates) {
-    if (c.gain.complete()) continue;
-    if (!c.gain.advance(map, params_.viewpoint, slice_stop)) return !out;
-    c.view.gain = c.gain.visible();
+  // The committed viewpoint first: its first verified visible voxel
+  // certifies the commitment.
+  std::vector<Candidate*> order;
+  order.reserve(entry.candidates.size());
+  for (Candidate& c : entry.candidates)
+    if (commitment_ && sameState(c.view.state, commitment_->view.state))
+      order.insert(order.begin(), &c);
+    else
+      order.push_back(&c);
+  for (Candidate* c : order) {
+    if (c->gain.complete()) continue;
+    const bool complete = c->gain.advance(map, params_.viewpoint, slice_stop);
+    if (!complete) break;
+    c->view.gain = c->gain.visible();
   }
-  return true;
+  turn.worked = turn.worked || rays > 0;
+  return turn;
 }
 
 bool DroneSelector::needsWork(const Entry& entry) {
@@ -393,34 +414,6 @@ const DroneSelector::Candidate* DroneSelector::committedCandidate() const {
   for (const Candidate& c : it->second.candidates)
     if (sameState(c.view.state, commitment_->view.state)) return &c;
   return nullptr;
-}
-
-void DroneSelector::revalidateCommitment(const MapInterface& map,
-                                         const std::function<bool()>& stop) {
-  if (!commitment_) return;
-  Entry& entry = entries_.at(commitment_->view.cluster_id);
-  if (entry.regenerate) {
-    if (stop()) return;
-    generate(map, entry);
-  }
-  const auto found = std::find_if(
-      entry.candidates.begin(), entry.candidates.end(),
-      [&](const Candidate& c) {
-        return sameState(c.view.state, commitment_->view.state);
-      });
-  if (found == entry.candidates.end()) {
-    // Regeneration no longer admits the viewpoint.
-    commitment_.reset();
-    return;
-  }
-  Candidate* c = &*found;
-  // One verified visible voxel is enough to keep the commitment; ranking
-  // still waits for the complete gain.
-  if (c->gain.visible() > 0) return;
-  const bool complete = c->gain.advance(
-      map, params_.viewpoint, [&] { return c->gain.visible() > 0 || stop(); });
-  if (complete) c->view.gain = c->gain.visible();
-  if (complete && c->gain.visible() <= 0) commitment_.reset();
 }
 
 bool DroneSelector::certified(const MapInterface& map) const {
