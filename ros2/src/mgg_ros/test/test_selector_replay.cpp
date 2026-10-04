@@ -399,15 +399,15 @@ class SelectorReplay : public ::testing::Test {
     return records;
   }
 
-  /// Every delivered bag message is billed to exactly one record, or is
-  /// counted as trailing.
+  /// Every delivered bag message, trailing ones included, is billed to
+  /// exactly one record.
   static void expectCallbacksAccounted(const ReplayRun& run) {
     std::size_t billed = 0;
     for (const json& r : run.records) billed += r.at("callback_count").get<std::size_t>();
     std::size_t delivered = 0;
     for (const auto& [topic, n] : run.summary.at("consumed_topic_counts").items())
       delivered += n.get<std::size_t>();
-    EXPECT_EQ(billed + run.summary.at("trailing_inputs").get<std::size_t>(), delivered);
+    EXPECT_EQ(billed, delivered);
   }
 
   /// The answers of all records, in order.
@@ -547,15 +547,19 @@ TEST_F(SelectorReplay, PreSessionWorkIsMeasured) {
   const auto before = preSession(*run1);
   ASSERT_FALSE(before.empty());
   const double first_cycle = recordedCycles(*run1).front().at("sim_s");
-  std::size_t previous_seq = 0;
+  // C5 provenance: input_seq is the events.jsonl line the ticks precede,
+  // the first request's; the bag position is bag_seq.
+  const std::size_t first_request = recordedLines({"selector_request"}).front();
+  std::size_t previous_bag_seq = 0;
   std::size_t billed = 0;
   for (const json& r : before) {
     EXPECT_EQ(r.at("session_id"), "pre_session");
     EXPECT_EQ(r.at("input_source"), "bag");
+    EXPECT_EQ(r.at("input_seq"), first_request);
     EXPECT_LT(r.at("sim_s").get<double>(), first_cycle);
     EXPECT_GT(r.at("duration_ms").get<double>(), 0.0);
-    EXPECT_GE(r.at("input_seq").get<std::size_t>(), previous_seq);
-    previous_seq = r.at("input_seq");
+    EXPECT_GT(r.at("bag_seq").get<std::size_t>(), previous_bag_seq);
+    previous_bag_seq = r.at("bag_seq");
     billed += r.at("callback_count").get<std::size_t>();
   }
   // Ten scans and an odometry message per period of map building.
@@ -573,9 +577,8 @@ TEST_F(SelectorReplay, PreSessionWorkIsMeasured) {
   expectCallbacksAccounted(*starved);
 }
 
-// Review r0 P1: a request answered after the last recorded cycle is an
-// incomplete record, not lost timing; bag messages after the last event
-// are counted as trailing.
+// Review r0/r1 P1: a request answered or a bag message delivered after the
+// last recorded cycle is billed to an incomplete record, never lost timing.
 TEST_F(SelectorReplay, UnfinishedPeriodIsReported) {
   ASSERT_EQ(run1->exit_code, 0) << "runner error: " << run1->stderr_text;
   const fs::path params = recording->params("params.yaml", "1000.0");
@@ -610,15 +613,26 @@ TEST_F(SelectorReplay, UnfinishedPeriodIsReported) {
     EXPECT_EQ(run.records[i].at("output_digest"), run1->records[i].at("output_digest"));
 
   // Without the last cycle, the last period's odometry follows the last
-  // event: delivered, counted as trailing, billed to no record.
+  // event: delivered and billed to an incomplete unfinished record.
   json shorter = recording->events;
   shorter.erase(shorter.size() - 1);
+  const double odometry_s = run1->records.back().at("sim_s").get<double>() - 0.05;
   const fs::path cut = recording->root / "no-last-cycle";
   const ReplayRun trailing = runReplay(recording->bundle(cut, {}, shorter),
                                        cut / "out.jsonl", params);
   ASSERT_EQ(trailing.exit_code, 0) << "runner error: " << trailing.stderr_text;
   EXPECT_EQ(trailing.summary.at("trailing_inputs"), 1);
-  EXPECT_EQ(trailing.summary.at("unfinished_periods"), 0);
+  EXPECT_EQ(trailing.summary.at("unfinished_periods"), 1);
+  ASSERT_EQ(trailing.records.size(), run1->records.size());
+  const json& tail = trailing.records.back();
+  EXPECT_TRUE(tail.value("unfinished", false));
+  EXPECT_FALSE(tail.at("complete").get<bool>());
+  EXPECT_EQ(tail.at("callback_count"), 1);
+  EXPECT_TRUE(tail.at("answers").empty());
+  EXPECT_GT(tail.at("duration_ms").get<double>(), 0.0);
+  EXPECT_EQ(tail.at("input_seq"), shorter.size() - 1);
+  EXPECT_NEAR(tail.at("sim_s").get<double>(), odometry_s, 1e-6);
+  EXPECT_TRUE(schemaValid(trailing));
   EXPECT_EQ(trailing.summary.at("consumed_topic_counts"),
             run1->summary.at("consumed_topic_counts"));
   expectCallbacksAccounted(trailing);

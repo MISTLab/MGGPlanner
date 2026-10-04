@@ -27,8 +27,10 @@
 // kSelectorPeriodS of bag time, aligned on the first recorded cycle, so the
 // map is built as it was. Each of those periods is measured like any other
 // and written as a C5 record with `pre_session: true`, session_id
-// "pre_session", `input_source` "bag" and `input_seq` the count of bag
-// messages delivered before its tick. Its completeness comes from the
+// "pre_session" and `input_source` "bag". Its `input_seq` keeps C5's
+// events.jsonl-line provenance: the line of the selector event the tick
+// precedes (the first request, or what comes before it); `bag_seq` is the
+// count of bag messages delivered before the tick. Its completeness comes from the
 // driver's frontierSnapshot(): complete when no region is pending
 // (DroneSelector::report sets complete exactly when its pending_regions is
 // empty, and a driver that is not ready reports its whole window pending).
@@ -37,11 +39,12 @@
 // overridden to bag time, so the snapshot judges odometry freshness as the
 // tick did.
 //
-// The end: a request answered after the last recorded cycle leaves its
-// period unfinished; it is written as an incomplete record
-// (`unfinished: true`, complete false), never dropped. Bag messages after
-// the last event are delivered but bounded by no tick, so they are billed to
-// no record; the summary counts them as `trailing_inputs`.
+// The end: requests answered or bag messages delivered after the last
+// recorded cycle leave its period unfinished: no recorded tick closes it.
+// Bag messages after the last event are delivered too (counted as
+// `trailing_inputs`), then the open period is written as an incomplete
+// record (`unfinished: true`, complete false, its measured duration) with
+// `input_seq` the last event's line, never dropped.
 //
 // Exclusions: /<robot>/mgg/scouting_exclusions, no_go_zones and no_go_discs
 // (PoseArray, latched) are rebuilt with the planner's rules (PlannerNode::
@@ -671,7 +674,8 @@ class Replay {
     ++consumed_topic_counts_[input.topic];
   }
 
-  /// Bag messages after the last event: delivered, billed to no record.
+  /// Bag messages after the last event: delivered, billed to the
+  /// unfinished period.
   void applyTrailing(const BagInput& input) {
     apply(input);
     ++trailing_inputs_;
@@ -712,7 +716,7 @@ class Replay {
 
   /// A tick before the planner's first request, which emits no native
   /// event: its period's C5 record, completeness from the snapshot.
-  json preSessionTick(double time) {
+  json preSessionTick(double time, std::size_t next_line) {
     setNodeTime(time);
     const auto start = Clock::now();
     lapse(time);
@@ -729,7 +733,7 @@ class Replay {
     json record = {{"component", kComponent},
                    {"measured_scope", kMeasuredScope},
                    {"session_id", kPreSession},
-                   {"input_seq", consumed_bag_},
+                   {"input_seq", next_line},
                    {"sim_s", time},
                    {"map_revision", status.map_revision},
                    {"duration_ms", duration_ms},
@@ -737,6 +741,7 @@ class Replay {
                    {"status", status.status},
                    {"output_digest", sha256Hex(output.dump())},
                    {"input_source", "bag"},
+                   {"bag_seq", consumed_bag_},
                    {"pre_session", true},
                    {"reason", status.reason},
                    {"pending_regions", pending},
@@ -811,10 +816,11 @@ class Replay {
     return record;
   }
 
-  /// The period a request after the last recorded cycle left open, as an
-  /// incomplete record; nullopt when the last event closed its period.
-  std::optional<json> unfinishedPeriod(const Event& last) {
-    if (answers_.empty()) return std::nullopt;
+  /// The period left open after the last recorded cycle (answers or
+  /// callbacks no tick closed), ending at `end_s`, as an incomplete record;
+  /// nullopt when the last cycle closed its period.
+  std::optional<json> unfinishedPeriod(const Event& last, double end_s) {
+    if (answers_.empty() && callbacks_ == 0) return std::nullopt;
     const auto status = driver_.status();
     const json output = {{"map_revision", status.map_revision},
                          {"status", status.status},
@@ -824,7 +830,7 @@ class Replay {
                    {"measured_scope", kMeasuredScope},
                    {"session_id", status.session_id},
                    {"input_seq", last.line},
-                   {"sim_s", last.time},
+                   {"sim_s", end_s},
                    {"map_revision", status.map_revision},
                    {"duration_ms", period_ms_},
                    {"complete", false},
@@ -832,6 +838,8 @@ class Replay {
                    {"output_digest", sha256Hex(output.dump())},
                    {"input_source", "events"},
                    {"unfinished", true},
+                   {"bag_seq", consumed_bag_},
+                   {"trailing_inputs", trailing_inputs_},
                    {"request_id", status.request_id},
                    {"reason", status.reason},
                    {"answers", answers_},
@@ -962,11 +970,12 @@ inline int runMain(const std::vector<std::string>& args, std::ostream& err) {
     long synthetic_k = static_cast<long>(
         std::floor((anchor - first_input) / kSelectorPeriodS));
     std::vector<json> rows;
-    const auto synthetic = [&](double before) {
+    // `next_line`: the events.jsonl line the ticks precede.
+    const auto synthetic = [&](double before, std::size_t next_line) {
       while (!replay->sessionStarted() && synthetic_k >= 1) {
         const double t = anchor - static_cast<double>(synthetic_k) * kSelectorPeriodS;
         if (!(t < before)) break;
-        rows.push_back(replay->preSessionTick(t));
+        rows.push_back(replay->preSessionTick(t, next_line));
         --synthetic_k;
       }
     };
@@ -975,20 +984,23 @@ inline int runMain(const std::vector<std::string>& args, std::ostream& err) {
     for (const Event& event : bundle.events) {
       while (bag_index < bundle.bag.size() &&
              bundle.bag[bag_index].time <= event.time) {
-        synthetic(bundle.bag[bag_index].time);
+        synthetic(bundle.bag[bag_index].time, event.line);
         replay->apply(bundle.bag[bag_index++]);
       }
-      synthetic(event.time);
+      synthetic(event.time, event.line);
       if (event.kind == "selector_request")
         replay->answer(event);
       else
         rows.push_back(replay->cycle(event));
     }
-    if (auto open = replay->unfinishedPeriod(bundle.events.back()))
-      rows.push_back(std::move(*open));
-    // Trailing messages are consumed too; no tick bounds them.
-    while (bag_index < bundle.bag.size())
+    // Trailing messages are consumed too, in the period no tick closed.
+    double end_s = bundle.events.back().time;
+    while (bag_index < bundle.bag.size()) {
+      end_s = std::max(end_s, bundle.bag[bag_index].time);
       replay->applyTrailing(bundle.bag[bag_index++]);
+    }
+    if (auto open = replay->unfinishedPeriod(bundle.events.back(), end_s))
+      rows.push_back(std::move(*open));
 
     json counts = json::object();
     for (const auto& [topic, count] : bundle.recorded_topic_counts) counts[topic] = count;
