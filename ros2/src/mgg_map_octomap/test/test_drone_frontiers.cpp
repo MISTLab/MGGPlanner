@@ -1,0 +1,313 @@
+// Incremental drone frontiers: free voxels next to unknown ones, kept up to
+// date from MapChange boxes plus a one-voxel halo, grouped into 26-connected
+// clusters split down to 4 m. The full recompute below is the reference the
+// incremental units must match after every scan and scroll.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <random>
+#include <set>
+#include <vector>
+
+#include "drone_world.h"
+#include "mgg_core/dirty_region.h"
+#include "mgg_map_octomap/drone_frontiers.h"
+#include "mgg_map_octomap/rolling_voxel_map.h"
+
+namespace {
+
+using mgg::DroneCluster;
+using mgg::DroneFrontiers;
+using mgg::FrontierUpdate;
+using mgg::MapChange;
+using mgg::RollingVoxelMap;
+using mgg::VoxelKey;
+using mgg::VoxelStatus;
+using mgg::test::droneScan;
+using mgg::test::droneWindowParams;
+
+using Key = std::array<int, 3>;
+using ClusterSets = std::vector<std::vector<Key>>;
+
+Eigen::Vector3i toVector3i(const VoxelKey& key) {
+  return Eigen::Vector3i(key.x, key.y, key.z);
+}
+
+Key toKey(const Eigen::Vector3i& v) { return {v.x(), v.y(), v.z()}; }
+
+Eigen::Vector3d centre(const Key& k, double resolution) {
+  return resolution * (Eigen::Vector3d(k[0], k[1], k[2]) +
+                       Eigen::Vector3d::Constant(0.5));
+}
+
+std::function<bool()> never() {
+  return [] { return false; };
+}
+
+/// The reference: every window voxel reclassified, 26-connected components
+/// flooded, split at the median of the longest axis down to `max_extent_m`,
+/// clusters under `min_voxels` dropped. Sorted for comparison.
+ClusterSets referenceClusters(const RollingVoxelMap& map, int min_voxels = 10,
+                              double max_extent_m = 4.0) {
+  const double res = map.getResolution();
+  const Eigen::AlignedBox3d window = map.window();
+  if (window.isEmpty()) return {};
+  Key lo, hi;
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = int(std::floor(window.min()[a] / res + 1e-6));
+    hi[a] = int(std::floor(window.max()[a] / res - 1e-6));
+  }
+  const auto status = [&](const Key& k) {
+    return map.getVoxelStatus(centre(k, res));
+  };
+  std::set<Key> frontier;
+  for (int x = lo[0]; x <= hi[0]; ++x)
+    for (int y = lo[1]; y <= hi[1]; ++y)
+      for (int z = lo[2]; z <= hi[2]; ++z) {
+        const Key k{x, y, z};
+        if (status(k) != VoxelStatus::kFree) continue;
+        static const int kFaces[6][3] = {{1, 0, 0},  {-1, 0, 0}, {0, 1, 0},
+                                         {0, -1, 0}, {0, 0, 1},  {0, 0, -1}};
+        for (const auto& f : kFaces)
+          if (status({x + f[0], y + f[1], z + f[2]}) == VoxelStatus::kUnknown) {
+            frontier.insert(k);
+            break;
+          }
+      }
+
+  ClusterSets out;
+  std::function<void(std::vector<Key>)> split = [&](std::vector<Key> voxels) {
+    Key mn = voxels.front(), mx = voxels.front();
+    for (const Key& k : voxels)
+      for (int a = 0; a < 3; ++a) {
+        mn[a] = std::min(mn[a], k[a]);
+        mx[a] = std::max(mx[a], k[a]);
+      }
+    int axis = 0;
+    for (int a = 1; a < 3; ++a)
+      if (mx[a] - mn[a] > mx[axis] - mn[axis]) axis = a;
+    if ((mx[axis] - mn[axis] + 1) * res <= max_extent_m + 1e-9) {
+      if (int(voxels.size()) >= min_voxels) {
+        std::sort(voxels.begin(), voxels.end());
+        out.push_back(voxels);
+      }
+      return;
+    }
+    std::vector<int> coords;
+    for (const Key& k : voxels) coords.push_back(k[axis]);
+    std::sort(coords.begin(), coords.end());
+    int median = coords[coords.size() / 2];
+    if (median == coords.front()) ++median;
+    std::vector<Key> left, right;
+    for (const Key& k : voxels) (k[axis] < median ? left : right).push_back(k);
+    split(left);
+    split(right);
+  };
+
+  std::set<Key> seen;
+  for (const Key& seed : frontier) {
+    if (seen.count(seed)) continue;
+    std::vector<Key> component{seed}, stack{seed};
+    seen.insert(seed);
+    while (!stack.empty()) {
+      const Key k = stack.back();
+      stack.pop_back();
+      for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy)
+          for (int dz = -1; dz <= 1; ++dz) {
+            const Key n{k[0] + dx, k[1] + dy, k[2] + dz};
+            if (!frontier.count(n) || seen.count(n)) continue;
+            seen.insert(n);
+            component.push_back(n);
+            stack.push_back(n);
+          }
+    }
+    split(component);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+ClusterSets clusterSets(const FrontierUpdate& update) {
+  ClusterSets out;
+  for (const DroneCluster& c : update.clusters) {
+    std::vector<Key> voxels;
+    for (const auto& v : c.voxels) voxels.push_back(toKey(v));
+    std::sort(voxels.begin(), voxels.end());
+    out.push_back(voxels);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+bool contains(const std::vector<DroneCluster>& clusters,
+              const Eigen::Vector3i& voxel) {
+  for (const DroneCluster& c : clusters)
+    if (std::find(c.voxels.begin(), c.voxels.end(), voxel) != c.voxels.end())
+      return true;
+  return false;
+}
+
+std::size_t voxelCount(const ClusterSets& sets) {
+  std::size_t n = 0;
+  for (const auto& s : sets) n += s.size();
+  return n;
+}
+
+TEST(DroneFrontiers, KeysMatchRollingMap) {
+  RollingVoxelMap map(droneWindowParams());
+  map.recenter({3.3, -7.7, 41.9});
+  const Eigen::AlignedBox3d window = map.window();
+  std::mt19937 rng(20261003);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  for (int i = 0; i < 1000; ++i) {
+    const Eigen::Vector3d p =
+        window.min() + (window.sizes().array() *
+                        Eigen::Array3d(u(rng), u(rng), u(rng)))
+                           .matrix();
+    EXPECT_EQ(mgg::droneVoxelKey(map, p), toVector3i(map.keyOf(p)));
+  }
+}
+
+TEST(DroneFrontiers, Halo) {
+  RollingVoxelMap map(droneWindowParams());
+  const double res = map.getResolution();
+  const Eigen::Vector3d robot(0.1, 0.1, 1.1);
+  DroneFrontiers frontiers;
+  FrontierUpdate update;
+  // A free block x in [0, 9], y in [0, 4], z in [5, 9], closed at x = 10.
+  for (int y = 0; y <= 4; ++y)
+    for (int z = 5; z <= 9; ++z) {
+      const MapChange change = map.insertScan(
+          {centre({10, y, z}, res)}, centre({0, y, z}, res), robot);
+      update = frontiers.update(map, change, 0.0, never());
+    }
+  const Key f{5, 0, 7};
+  const Key u{5, -1, 7};
+  ASSERT_EQ(map.getVoxelStatus(centre(f, res)), VoxelStatus::kFree);
+  ASSERT_EQ(map.getVoxelStatus(centre(u, res)), VoxelStatus::kUnknown);
+  const Eigen::Vector3i previous_frontier(f[0], f[1], f[2]);
+  ASSERT_TRUE(contains(update.clusters, previous_frontier));
+
+  // Observe U, f's only unknown neighbour, across the face y = 0: a ray
+  // through already-free voxels ending on U.
+  const MapChange change =
+      map.insertScan({centre(u, res)}, centre({5, 3, 7}, res), robot);
+  ASSERT_EQ(map.getVoxelStatus(centre(u, res)), VoxelStatus::kOccupied);
+  const Eigen::Vector3d half = Eigen::Vector3d::Constant(0.05);
+  const Eigen::AlignedBox3d f_probe(centre(f, res) - half,
+                                    centre(f, res) + half);
+  ASSERT_FALSE(mgg::changeReaches(change, f_probe));
+  update = frontiers.update(map, change, 0.1, never());
+  EXPECT_FALSE(contains(update.clusters, previous_frontier));
+  EXPECT_EQ(clusterSets(update), referenceClusters(map));
+}
+
+TEST(DroneFrontiers, ReferenceFlight) {
+  RollingVoxelMap map(droneWindowParams());
+  const auto tunnel = mgg::test::droneTunnel();
+  DroneFrontiers frontiers;
+  for (int step = 0; step < 60; ++step) {
+    const Eigen::Vector3d robot(0.1 + 0.6 * step, 0.1,
+                                1.1 + 0.2 * (step % 6));
+    const MapChange change = step % 4 == 3 ? map.recenter(robot)
+                                           : droneScan(map, tunnel, robot);
+    const FrontierUpdate update =
+        frontiers.update(map, change, 0.1 * step, never());
+    ASSERT_TRUE(update.complete) << "step " << step;
+    EXPECT_EQ(update.map_revision, map.revision()) << "step " << step;
+    const ClusterSets incremental_voxels = clusterSets(update);
+    const ClusterSets full_recompute_voxels = referenceClusters(map);
+    ASSERT_FALSE(full_recompute_voxels.empty()) << "step " << step;
+    ASSERT_EQ(incremental_voxels, full_recompute_voxels) << "step " << step;
+  }
+}
+
+TEST(DroneFrontiers, BudgetLeavesPending) {
+  RollingVoxelMap map(droneWindowParams());
+  const Eigen::Vector3d robot(0.1, 0.1, 1.1);
+  const MapChange change = droneScan(map, mgg::test::droneRoom(), robot);
+  DroneFrontiers frontiers;
+  int checks = 0;
+  const FrontierUpdate first =
+      frontiers.update(map, change, 0.0, [&] { return ++checks > 3; });
+  EXPECT_FALSE(first.complete);
+  EXPECT_FALSE(first.pending_regions.empty());
+  EXPECT_EQ(checks, 4);
+
+  const FrontierUpdate second =
+      frontiers.update(map, MapChange{}, 0.1, never());
+  EXPECT_TRUE(second.complete);
+  EXPECT_TRUE(second.pending_regions.empty());
+  const ClusterSets second_voxels = clusterSets(second);
+  const ClusterSets full_recompute_voxels = referenceClusters(map);
+  EXPECT_FALSE(full_recompute_voxels.empty());
+  EXPECT_EQ(second_voxels, full_recompute_voxels);
+}
+
+TEST(DroneFrontiers, ScrollNeedsObservation) {
+  RollingVoxelMap map(droneWindowParams());
+  const auto tunnel = mgg::test::droneTunnel();
+  const Eigen::Vector3d home(20.1, 0.1, 1.1);
+  DroneFrontiers frontiers;
+  FrontierUpdate update =
+      frontiers.update(map, droneScan(map, tunnel, home), 0.0, never());
+  // The window spans x in [10, 30]; the slab x in [10, 16] scrolls out.
+  const Eigen::AlignedBox3d slab(Eigen::Vector3d(10, -10, -3),
+                                 Eigen::Vector3d(16, 10, 5));
+  const auto inside_slab = [&](const FrontierUpdate& u) {
+    std::vector<uint64_t> ids;
+    for (const DroneCluster& c : u.clusters)
+      for (const auto& v : c.voxels)
+        if (slab.contains(centre(toKey(v), map.getResolution()))) {
+          ids.push_back(c.id);
+          break;
+        }
+    return ids;
+  };
+  ASSERT_FALSE(inside_slab(update).empty());
+
+  update = frontiers.update(map, map.recenter(home + Eigen::Vector3d(6, 0, 0)),
+                            0.1, never());
+  update = frontiers.update(map, map.recenter(home), 0.2, never());
+  const Eigen::Vector3d slab_centre(13.1, 0.1, 1.1);
+  for (int i = 0; i <= 20; ++i)
+    update = frontiers.update(map, MapChange{}, 0.2 + 0.1 * i, never());
+  EXPECT_EQ(map.getVoxelStatus(slab_centre), VoxelStatus::kUnknown);
+  const auto clusters_inside_slab = inside_slab(update);
+  EXPECT_TRUE(clusters_inside_slab.empty());
+  EXPECT_FALSE(update.clusters.empty());
+  EXPECT_TRUE(update.complete);
+  EXPECT_EQ(clusterSets(update), referenceClusters(map));
+}
+
+TEST(DroneFrontiers, VerticalWindow) {
+  RollingVoxelMap map(droneWindowParams());
+  const auto chamber = mgg::test::droneChamberWithPit();
+  DroneFrontiers frontiers;
+  FrontierUpdate update;
+  for (int step = 0; step <= 16; ++step) {
+    const Eigen::Vector3d robot(0.1, 0.1, 1.1 + 0.5 * step);
+    update = frontiers.update(map, droneScan(map, chamber, robot), 0.1 * step,
+                              never());
+  }
+  const mgg::MapInterface& interface = map;
+  ASSERT_TRUE(interface.windowBounds());
+  const Eigen::AlignedBox3d window = *interface.windowBounds();
+  EXPECT_FALSE(window.contains(Eigen::Vector3d(0, 0, 0.5)));
+  EXPECT_TRUE(window.contains(Eigen::Vector3d(0, 0, 12.9)));
+  ASSERT_FALSE(update.clusters.empty());
+  for (const DroneCluster& c : update.clusters) {
+    EXPECT_TRUE(window.contains(c.bounds)) << "cluster " << c.id;
+    EXPECT_LE(c.bounds.sizes().maxCoeff(), 4.0 + 1e-9);
+    EXPECT_GE(c.voxels.size(), 10u);
+  }
+  EXPECT_EQ(clusterSets(update), referenceClusters(map));
+}
+
+}  // namespace
