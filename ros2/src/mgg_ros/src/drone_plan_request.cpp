@@ -8,6 +8,7 @@
 
 #include "mgg_core/global_graph.h"
 #include "mgg_ros/conversions.h"
+#include "mgg_ros/exploration_event.h"
 
 namespace mgg_ros {
 namespace {
@@ -44,8 +45,21 @@ bool PlannerNode::answerDronePlanRequest(
   best_path_.clear();
   best_path_from_global_graph_ = false;
   refreshNoGoZones();
+  const auto stamp = now();
+  if (!request->session_id.empty() && !request->request_id.empty()) {
+    const nlohmann::json payload = {
+        {"request_id", request->request_id}, {"session_id", request->session_id},
+        {"continuation", request->continuation},
+        {"pose", {{"x", current_state_.x()}, {"y", current_state_.y()},
+                  {"z", current_state_.z()}, {"yaw", current_state_[3]}}},
+        {"stamp", stamp.seconds()}};
+    std::string robot = get_namespace();
+    robot = robot.size() > 1 ? robot.substr(1, robot.find('/', 1) - 1) : get_name();
+    RCLCPP_INFO(get_logger(), "%s", explorationEventLine(
+        "selector_request", robot, payload, stamp.seconds()).c_str());
+  }
   const auto answer = selector_driver_->answer(current_state_,
-      {request->session_id, request->request_id, request->continuation}, now());
+      {request->session_id, request->request_id, request->continuation}, stamp);
   if (answer.goal) {
     best_path_ = {current_state_, answer.goal->state};
     response->goal_id = answer.goal_id;

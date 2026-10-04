@@ -7,6 +7,8 @@
 // driver's own scan callbacks: one paired cloud and origin per ray bundle.
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <sstream>
 
 #include <chrono>
 #include <cmath>
@@ -298,6 +300,77 @@ class RosEnvironment : public ::testing::Environment {
 };
 ::testing::Environment* const kRos =
     ::testing::AddGlobalTestEnvironment(new RosEnvironment);
+
+std::vector<nlohmann::json> nativeEvents(const std::string& log) {
+  std::vector<nlohmann::json> events;
+  std::istringstream lines(log);
+  for (std::string line; std::getline(lines, line);) {
+    const auto prefix = line.find("SDEVT1 ");
+    if (prefix != std::string::npos)
+      events.push_back(nlohmann::json::parse(line.substr(prefix + 7)));
+  }
+  return events;
+}
+
+TEST(DroneSelectorDriver, NativeEvents) {
+  auto node = std::make_shared<rclcpp::Node>("native_events", "/robot_4/mgg");
+  DroneSelectorDriver driver(*node, kFrame, selectorParams(), windowParams());
+  Drive drive{driver};
+  testing::internal::CaptureStderr();
+  drive.tick();
+  EXPECT_TRUE(nativeEvents(testing::internal::GetCapturedStderr()).empty());
+  drive.answer("s1", "7");
+  testing::internal::CaptureStderr();
+  drive.tick();
+  const auto waiting = nativeEvents(testing::internal::GetCapturedStderr());
+  ASSERT_FALSE(waiting.empty());
+  const auto& empty_cycle = waiting.back().at("payload");
+  EXPECT_EQ(empty_cycle["outcome"], "waiting_for_map");
+  EXPECT_TRUE(empty_cycle["goal_id"].is_null());
+  EXPECT_FALSE(empty_cycle.contains("frontier_count"));
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  const auto answer = drive.answer("s1", "8");
+  ASSERT_TRUE(answer.goal);
+  const auto measured_revision = driver.status().map_revision;
+  testing::internal::CaptureStderr();
+  const auto start = std::chrono::steady_clock::now();
+  drive.tick();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - start).count();
+  const auto events = nativeEvents(testing::internal::GetCapturedStderr());
+  ASSERT_FALSE(events.empty());
+  const auto& cycle = events.back().at("payload");
+  EXPECT_EQ(events.back()["kind"], "selector_cycle");
+  EXPECT_EQ(events.back()["robot_id"], "robot_4");
+  EXPECT_EQ(cycle["outcome"], "goal");
+  EXPECT_EQ(cycle["goal_id"], answer.goal_id);
+  EXPECT_EQ(cycle["map_revision"], measured_revision);
+  EXPECT_GT(cycle["duration_ms"].get<double>(), 0.0);
+  EXPECT_LE(cycle["duration_ms"].get<double>(), elapsed_ms);
+  EXPECT_EQ(cycle["session_id"], "s1");
+  EXPECT_EQ(cycle["request_id"], "8");
+  EXPECT_EQ(cycle["measured_scope"], "scan_integration+frontiers+candidates+selection");
+  EXPECT_TRUE(cycle.contains("complete"));
+  EXPECT_TRUE(cycle.contains("pending_regions"));
+
+  testing::internal::CaptureStderr();
+  driver.setExclusions(mgg::NoGoZones(), mgg::NoGoZones());
+  drive.answer("s1", "9");  // Identity change publishes status immediately.
+  const auto statuses = nativeEvents(testing::internal::GetCapturedStderr());
+  ASSERT_EQ(statuses.size(), 1u);
+  EXPECT_EQ(statuses[0]["kind"], "selector_status");
+  const auto& status = statuses[0].at("payload");
+  EXPECT_EQ(status["status"], driver.status().status);
+  EXPECT_EQ(status["reason"], driver.status().reason);
+  EXPECT_EQ(status["map_revision"], measured_revision);
+  EXPECT_EQ(status["request_id"], "9");
+  EXPECT_EQ(status["session_id"], "s1");
+  EXPECT_DOUBLE_EQ(status["stamp"], rclcpp::Time(driver.status().stamp).seconds());
+  for (const auto* field : {"coverage_available", "scouting_available", "reachability_available"})
+    EXPECT_EQ(status[field], false);
+  EXPECT_FALSE(status.contains("reachable_frontiers"));
+}
 
 TEST(DroneSelectorDriver, ScanPairing) {
   auto node = std::make_shared<rclcpp::Node>("scan_pairing");

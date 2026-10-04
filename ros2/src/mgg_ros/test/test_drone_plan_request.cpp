@@ -1,6 +1,8 @@
 #define MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY
 #include "test_planner_node.cpp"
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <nlohmann/json.hpp>
+#include <sstream>
 
 namespace mgg_ros {
 namespace {
@@ -428,5 +430,38 @@ TEST_F(DronePlanRequest, PendingExportKeepsMergeRadius) {
   snapshot.pending_regions.clear();
   PlannerNodeTestPeer::exportSelectorSnapshot(*node, snapshot);
   EXPECT_EQ(PlannerNodeTestPeer::selectorFrontiers(*node).size(), before);
+}
+}  // namespace mgg_ros
+
+namespace mgg_ros {
+TEST_F(DronePlanRequest, SelectorRequestEvent) {
+  auto node = droneNode(true);
+  pose(*node);
+  auto req = std::make_shared<mgg_msgs::srv::PlannerSrv::Request>();
+  req->session_id = "s1";
+  req->request_id = "7";
+  req->continuation = true;
+  auto res = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
+  testing::internal::CaptureStderr();
+  PlannerNodeTestPeer::dronePlan(*node, req, res);
+  std::istringstream lines(testing::internal::GetCapturedStderr());
+  std::vector<nlohmann::json> events;
+  for (std::string line; std::getline(lines, line);) {
+    const auto prefix = line.find("SDEVT1 ");
+    if (prefix != std::string::npos)
+      events.push_back(nlohmann::json::parse(line.substr(prefix + 7)));
+  }
+  ASSERT_GE(events.size(), 2u);
+  ASSERT_EQ(events.front()["kind"], "selector_request");
+  EXPECT_EQ(events[1]["kind"], "selector_status");
+  const auto& event = events.front().at("payload");
+  EXPECT_EQ(event["request_id"], req->request_id);
+  EXPECT_EQ(event["session_id"], req->session_id);
+  EXPECT_EQ(event["continuation"], req->continuation);
+  EXPECT_DOUBLE_EQ(event["pose"]["x"], kPose.x());
+  EXPECT_DOUBLE_EQ(event["pose"]["y"], kPose.y());
+  EXPECT_DOUBLE_EQ(event["pose"]["z"], kPose.z());
+  EXPECT_DOUBLE_EQ(event["pose"]["yaw"], kPose[3]);
+  EXPECT_EQ(event["stamp"], events.front()["stamp"]);
 }
 }  // namespace mgg_ros

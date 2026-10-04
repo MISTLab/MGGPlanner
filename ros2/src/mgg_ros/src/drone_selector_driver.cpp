@@ -9,6 +9,7 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include "mgg_ros/conversions.h"
+#include "mgg_ros/exploration_event.h"
 #include "mgg_ros/local_path_conversions.h"
 
 namespace mgg_ros {
@@ -185,6 +186,27 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   const std::lock_guard<std::mutex> lock(mutex_);
   // The cycle's budget starts here: scan integration counts against it.
   const auto start = Clock::now();
+  // Capture the actual cycle before formatting/logging, including readiness
+  // and scan integration even when no selector work can run.
+  const auto emit_cycle = [&](const mgg::SelectorReport& report, bool selected) {
+    const double duration_ms = std::chrono::duration<double, std::milli>(
+        Clock::now() - start).count();
+    if (session_id_.empty() || request_id_.empty()) return;
+    nlohmann::json payload = {
+        {"duration_ms", duration_ms},
+        {"outcome", report.commitment ? "goal" :
+            (report.status == mgg::LocalStatus::kWaitingForMap ? "waiting_for_map" : "no_goal")},
+        {"goal_id", report.commitment ? nlohmann::json(report.goal_id) : nlohmann::json(nullptr)},
+        {"map_revision", report.map_revision}, {"session_id", session_id_},
+        {"request_id", request_id_},
+        {"measured_scope", "scan_integration+frontiers+candidates+selection"},
+        {"pending_regions", report.pending_regions.size()}, {"complete", report.complete}};
+    if (selected) payload["frontier_count"] = report.candidate_count;
+    std::string robot = node_.get_namespace();
+    robot = robot.size() > 1 ? robot.substr(1, robot.find('/', 1) - 1) : node_.get_name();
+    RCLCPP_INFO(node_.get_logger(), "%s", explorationEventLine(
+        "selector_cycle", robot, payload, now.seconds()).c_str());
+  };
   const std::int64_t now_ns = now.nanoseconds();
   observeTime(now_ns);
   dropExpiredScans(now_ns);
@@ -192,6 +214,9 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   if (!odometry.empty()) {
     updateStatus(mgg::LocalStatus::kWaitingForMap, odometry, map_.revision(),
                  false);
+    mgg::SelectorReport report;
+    report.map_revision = map_.revision();
+    emit_cycle(report, false);
     return;
   }
   followOdometry();
@@ -199,6 +224,9 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   if (!map_.getStatus()) {
     updateStatus(mgg::LocalStatus::kWaitingForMap, scanProblem(),
                  map_.revision(), false);
+    mgg::SelectorReport report;
+    report.map_revision = map_.revision();
+    emit_cycle(report, false);
     return;
   }
   const auto budget = std::chrono::duration_cast<Clock::duration>(
@@ -210,6 +238,7 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   pending_regions_ = report.pending_regions;
   checkHanded(report);
   updateStatus(report.status, report.reason, report.map_revision, false);
+  emit_cycle(report, true);
 }
 
 void DroneSelectorDriver::setExclusions(const mgg::NoGoZones& scouting,
@@ -404,6 +433,18 @@ void DroneSelectorDriver::updateStatus(mgg::LocalStatus status,
   if (force || changed || !published_ns_ ||
       now_ns - *published_ns_ >= toNs(kSelectorHeartbeatS)) {
     status_pub_->publish(msg);
+    if (!msg.session_id.empty() && !msg.request_id.empty()) {
+      const nlohmann::json payload = {
+          {"status", msg.status}, {"reason", msg.reason},
+          {"map_revision", msg.map_revision}, {"session_id", msg.session_id},
+          {"request_id", msg.request_id}, {"stamp", rclcpp::Time(msg.stamp).seconds()},
+          {"coverage_available", false}, {"scouting_available", false},
+          {"reachability_available", false}};
+      std::string robot = node_.get_namespace();
+      robot = robot.size() > 1 ? robot.substr(1, robot.find('/', 1) - 1) : node_.get_name();
+      RCLCPP_INFO(node_.get_logger(), "%s", explorationEventLine(
+          "selector_status", robot, payload, static_cast<double>(now_ns) / 1e9).c_str());
+    }
     published_ns_ = now_ns;
   }
 }

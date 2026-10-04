@@ -502,6 +502,7 @@ SelectorReport DroneSelector::report(const MapInterface& map,
   bool work_left = false;
   bool frontier_left = false;
   for (const auto& [id, entry] : entries_) {
+    r.candidate_count += entry.candidates.size();
     if (!entry.counted.voxels.empty()) frontier_left = true;
     if (entry.regenerate) {
       r.pending_regions.push_back(entry.cluster.bounds);

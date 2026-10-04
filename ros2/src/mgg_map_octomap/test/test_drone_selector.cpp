@@ -232,6 +232,7 @@ TEST(DroneSelector, CommitmentHolds) {
   const SelectorAnswer committed =
       selector.answer(map, kStart, false, clock.advance(0.1));
   ASSERT_TRUE(committed.goal);
+  EXPECT_GT(committed.report.candidate_count, 0u);
   EXPECT_LT((committed.goal->state - kExpectedA).norm(), 1e-9);
 
   // Turned west, 1.4 m from B's best viewpoint: B now scores far better.

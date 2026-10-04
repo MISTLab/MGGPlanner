@@ -71,6 +71,8 @@ struct SelectorReport {
   LocalStatus status = LocalStatus::kWaitingForMap;
   std::string reason;
   uint64_t map_revision = 0;
+  /// Cached candidates considered when reporting selection/pending work.
+  std::size_t candidate_count = 0;
   /// Frontier work still pending, plus clusters and viewpoints whose
   /// candidate or gain work is unfinished.
   std::vector<Eigen::AlignedBox3d> pending_regions;
