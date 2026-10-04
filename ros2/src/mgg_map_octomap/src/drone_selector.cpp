@@ -1,0 +1,474 @@
+#include "mgg_map_octomap/drone_selector.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <stdexcept>
+#include <utility>
+
+namespace mgg {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+/// droneViewpoints' largest candidate radius around a cluster's centre.
+constexpr double kViewpointRadiusM = 4.5;
+/// A pose that moved farther than this factor times v_max times the elapsed
+/// time, plus the slack, jumped (teleop, odometry reset).
+constexpr double kPoseJumpSpeedFactor = 2.0;
+constexpr double kPoseJumpSlackM = 1.0;
+
+VoxelKey toKey(const Eigen::Vector3i& v) { return {v.x(), v.y(), v.z()}; }
+
+/// droneViewpoints is deterministic: the same cluster and map inputs give
+/// bit-identical states.
+bool sameState(const StateVec& a, const StateVec& b) {
+  return (a - b).cwiseAbs().maxCoeff() <= 1e-9;
+}
+
+bool finitePositive(double v) { return std::isfinite(v) && v > 0; }
+bool finiteNonNegative(double v) { return std::isfinite(v) && v >= 0; }
+
+bool sameZones(const NoGoZones& a, const NoGoZones& b) {
+  return a.centres() == b.centres() && a.reaches() == b.reaches();
+}
+
+}  // namespace
+
+DroneSelector::DroneSelector(const DroneSelectorParams& params)
+    : params_(params) {
+  if (!finiteNonNegative(params.handover_distance_m) ||
+      !finiteNonNegative(params.retire_radius_m) ||
+      !finitePositive(params.v_max_mps) ||
+      !finitePositive(params.yaw_rate_max_rps) ||
+      !finitePositive(params.deadline_ms))
+    throw std::invalid_argument("DroneSelector: invalid parameters");
+}
+
+SelectorReport DroneSelector::cycle(const MapInterface& map,
+                                    const MapChange& change,
+                                    const StateVec& pose, double now_s,
+                                    const std::function<bool()>& expired) {
+  // One budget for the whole cycle: once expired, it stays expired.
+  bool out = false;
+  const std::function<bool()> stop = [&out, &expired] {
+    if (!out && expired && expired()) out = true;
+    return out;
+  };
+  const bool valid_pose = pose.allFinite() && std::isfinite(now_s);
+  if (!valid_pose || poseJumped(pose, now_s)) commitment_.reset();
+  pose_hold_ = valid_pose ? "" : "invalid_pose";
+  const StateVec at = valid_pose ? pose : StateVec::Zero();
+  resolution_ = map.getResolution();
+
+  applyChange(change);
+  checkCommitment(map, at);
+  const bool frontiers_first = frontiers_first_;
+  frontiers_first_ = !frontiers_first_;
+  if (!frontiers_first) work(map, at, stop);
+  const FrontierUpdate update = frontiers_.update(map, change, now_s, stop);
+  frontier_pending_ = update.pending_regions;
+  frontier_complete_ = update.complete;
+  map_revision_ = update.map_revision;
+  syncClusters(update);
+  // Leftover budget goes to the clusters this update reported.
+  work(map, at, stop);
+  pruneRetired();
+  checkCommitment(map, at);
+
+  SelectorReport report_out = report(map, at);
+  if (report_out.complete)
+    empty_cycles_ = report_out.status == LocalStatus::kNoLocalTarget
+                        ? empty_cycles_ + 1
+                        : 0;
+  report_out.empty_cycles = empty_cycles_;
+  return report_out;
+}
+
+SelectorAnswer DroneSelector::answer(const MapInterface& map,
+                                     const StateVec& pose, bool continuation,
+                                     double now_s) {
+  if (!pose.allFinite() || !std::isfinite(now_s)) {
+    commitment_.reset();
+    pose_hold_ = "invalid_pose";
+  } else if (poseJumped(pose, now_s)) {
+    commitment_.reset();
+    pose_hold_ = "pose_jump";
+  }
+  const StateVec at = pose.allFinite() ? pose : StateVec::Zero();
+  if (pose_hold_.empty()) {
+    checkCommitment(map, pose);
+    if (commitment_ && continuation &&
+        (pose.head<3>() - commitment_->view.state.head<3>()).norm() <=
+            params_.handover_distance_m) {
+      const DroneViewpoint outgoing = commitment_->view;
+      retire(entries_.at(outgoing.cluster_id));
+      commitment_.reset();
+      const Eigen::Vector3d endpoint = outgoing.state.head<3>();
+      if (const Candidate* next = best(map, outgoing.state, &endpoint))
+        commit(next->view);
+    } else if (!commitment_) {
+      if (const Candidate* next = best(map, pose, nullptr)) commit(next->view);
+    }
+  }
+  SelectorAnswer result;
+  if (commitment_) {
+    result.goal = commitment_->view;
+    result.goal_id = commitment_->goal_id;
+  }
+  result.report = report(map, at);
+  return result;
+}
+
+void DroneSelector::setExclusions(const NoGoZones& scouting,
+                                  const NoGoZones& no_go) {
+  if (sameZones(scouting, scouting_) && sameZones(no_go, no_go_)) return;
+  scouting_ = scouting;
+  no_go_ = no_go;
+  if (commitment_ && excluded(commitment_->view.state.head<3>()))
+    commitment_.reset();
+  // Viewpoints now excluded go at once; regeneration finds the ones a
+  // removed or smaller zone admits again.
+  for (auto& [id, entry] : entries_) {
+    auto& candidates = entry.candidates;
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                    [&](const Candidate& c) {
+                                      return excluded(c.view.state.head<3>());
+                                    }),
+                     candidates.end());
+    entry.regenerate = true;
+  }
+}
+
+void DroneSelector::resetSession() {
+  commitment_.reset();
+  if (retired_.empty()) return;
+  retired_.clear();
+  for (auto& [id, entry] : entries_) recount(entry);
+}
+
+bool DroneSelector::poseJumped(const StateVec& pose, double now_s) {
+  bool jumped = false;
+  if (last_pose_) {
+    const double dt = now_s - last_time_s_;
+    const double moved = (pose.head<3>() - last_pose_->head<3>()).norm();
+    jumped = dt < 0 ||
+             moved > kPoseJumpSpeedFactor * params_.v_max_mps * dt +
+                         kPoseJumpSlackM;
+  }
+  last_pose_ = pose;
+  last_time_s_ = now_s;
+  return jumped;
+}
+
+void DroneSelector::applyChange(const MapChange& change) {
+  if (!change.everything && change.boxes.empty()) return;
+  for (auto& [id, entry] : entries_) {
+    // A viewpoint's dependency holds every query its admission and gain
+    // made: a change reaching it withdraws the viewpoint. A change reaching
+    // the cluster's admission region may admit new viewpoints.
+    bool reached = changeReaches(change, entry.admission);
+    auto& candidates = entry.candidates;
+    const auto kept = std::remove_if(
+        candidates.begin(), candidates.end(), [&](const Candidate& c) {
+          return changeReaches(change, c.view.dependency);
+        });
+    if (kept != candidates.end()) {
+      candidates.erase(kept, candidates.end());
+      reached = true;
+    }
+    if (reached) entry.regenerate = true;
+  }
+}
+
+void DroneSelector::syncClusters(const FrontierUpdate& update) {
+  std::unordered_set<uint64_t> live;
+  live.reserve(update.clusters.size());
+  for (const DroneCluster& cluster : update.clusters) {
+    live.insert(cluster.id);
+    const auto it = entries_.find(cluster.id);
+    if (it != entries_.end()) {
+      const DroneCluster& known = it->second.cluster;
+      if (known.voxels.size() == cluster.voxels.size() &&
+          known.bounds.min() == cluster.bounds.min() &&
+          known.bounds.max() == cluster.bounds.max())
+        continue;
+      removeEntry(it);
+    }
+    addEntry(cluster);
+  }
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    if (live.count(it->first)) {
+      ++it;
+      continue;
+    }
+    const auto next = std::next(it);
+    removeEntry(it);
+    it = next;
+  }
+}
+
+void DroneSelector::addEntry(const DroneCluster& cluster) {
+  Entry entry;
+  entry.cluster = cluster;
+  for (const Eigen::Vector3i& v : cluster.voxels)
+    owner_[toKey(v)] = cluster.id;
+  // Viewpoints start within kViewpointRadiusM of the bounds' centre at its
+  // height, search for ground down from there, and end at most band_low_m
+  // higher; their dwell clearance and overhead reach clearance further.
+  const double inf = std::numeric_limits<double>::infinity();
+  const double side =
+      kViewpointRadiusM + params_.viewpoint.dwell_clearance_m + resolution_;
+  const Eigen::Vector3d lo = cluster.bounds.min();
+  const Eigen::Vector3d hi = cluster.bounds.max();
+  entry.admission = Eigen::AlignedBox3d(
+      Eigen::Vector3d(lo.x() - side, lo.y() - side, -inf),
+      Eigen::Vector3d(hi.x() + side, hi.y() + side,
+                      cluster.bounds.center().z() +
+                          params_.viewpoint.band_low_m +
+                          params_.viewpoint.dwell_clearance_m + resolution_));
+  recount(entry);
+  entries_.emplace(cluster.id, std::move(entry));
+}
+
+void DroneSelector::removeEntry(std::map<uint64_t, Entry>::iterator it) {
+  for (const Eigen::Vector3i& v : it->second.cluster.voxels) {
+    const auto owner = owner_.find(toKey(v));
+    if (owner != owner_.end() && owner->second == it->first)
+      owner_.erase(owner);
+  }
+  entries_.erase(it);
+}
+
+void DroneSelector::work(const MapInterface& map, const StateVec& pose,
+                         const std::function<bool()>& stop) {
+  std::vector<std::pair<double, Entry*>> order;
+  for (auto& [id, entry] : entries_) {
+    bool pending = entry.regenerate;
+    for (const Candidate& c : entry.candidates)
+      pending = pending || !c.gain.complete();
+    if (!pending) continue;
+    const bool committed = commitment_ && commitment_->view.cluster_id == id;
+    order.emplace_back(committed ? -1.0
+                                 : entry.cluster.bounds.squaredExteriorDistance(
+                                       Eigen::Vector3d(pose.head<3>())),
+                       &entry);
+  }
+  std::stable_sort(
+      order.begin(), order.end(),
+      [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (auto& [priority, entry] : order) {
+    if (entry->regenerate) {
+      if (stop()) return;
+      generate(map, *entry);
+    }
+    for (Candidate& c : entry->candidates) {
+      if (c.gain.complete()) continue;
+      if (!c.gain.advance(map, params_.viewpoint, stop)) return;
+      c.view.gain = c.gain.visible();
+    }
+  }
+}
+
+void DroneSelector::generate(const MapInterface& map, Entry& entry) {
+  std::vector<DroneViewpoint> views = droneViewpoints(
+      map, entry.cluster, params_.viewpoint, scouting_, no_go_);
+  std::vector<Candidate> next;
+  next.reserve(views.size());
+  for (DroneViewpoint& view : views) {
+    // A surviving viewpoint's dependency was not reached: its evaluation,
+    // finished or not, still holds.
+    const auto kept = std::find_if(
+        entry.candidates.begin(), entry.candidates.end(),
+        [&](const Candidate& c) {
+          return sameState(c.view.state, view.state);
+        });
+    if (kept != entry.candidates.end()) {
+      view.gain = kept->view.gain;
+      next.push_back(Candidate{view, std::move(kept->gain)});
+    } else {
+      next.push_back(Candidate{view, GainEvaluation(view, entry.counted)});
+    }
+  }
+  entry.candidates = std::move(next);
+  entry.regenerate = false;
+}
+
+void DroneSelector::recount(Entry& entry) {
+  DroneCluster counted = entry.cluster;
+  if (!retired_.empty()) {
+    counted.voxels.clear();
+    for (const Eigen::Vector3i& v : entry.cluster.voxels)
+      if (!retired_.count(toKey(v))) counted.voxels.push_back(v);
+  }
+  // The retired set changes in one direction per call, so the count tells
+  // whether the targets changed.
+  const bool changed = counted.voxels.size() != entry.counted.voxels.size();
+  entry.counted = std::move(counted);
+  if (!changed) return;
+  for (Candidate& c : entry.candidates) {
+    c.view.gain = -1;
+    c.gain = GainEvaluation(c.view, entry.counted);
+  }
+}
+
+void DroneSelector::retire(Entry& entry) {
+  for (const Eigen::Vector3i& v : entry.cluster.voxels)
+    retired_.insert(toKey(v));
+  recount(entry);
+}
+
+void DroneSelector::pruneRetired() {
+  // A retired voxel that is no longer a frontier voxel of any cluster, and
+  // not where frontier work is pending, has vanished.
+  for (auto it = retired_.begin(); it != retired_.end();) {
+    bool keep = owner_.count(*it) > 0;
+    if (!keep) {
+      const Eigen::Vector3d centre = centerOf(*it, resolution_);
+      for (const Eigen::AlignedBox3d& box : frontier_pending_)
+        if (box.contains(centre)) {
+          keep = true;
+          break;
+        }
+    }
+    it = keep ? std::next(it) : retired_.erase(it);
+  }
+}
+
+void DroneSelector::checkCommitment(const MapInterface& map,
+                                    const StateVec& pose) {
+  if (!commitment_) return;
+  const DroneViewpoint& view = commitment_->view;
+  const Eigen::Vector3d position = view.state.head<3>();
+  const auto it = entries_.find(view.cluster_id);
+  bool valid = it != entries_.end() && !excluded(position) &&
+               map.getVoxelStatus(position) == VoxelStatus::kFree;
+  if (valid) {
+    const Entry& entry = it->second;
+    const auto c = std::find_if(
+        entry.candidates.begin(), entry.candidates.end(),
+        [&](const Candidate& c) {
+          return sameState(c.view.state, view.state);
+        });
+    // Withdrawn by a change: held until regeneration decides.
+    if (c == entry.candidates.end())
+      valid = entry.regenerate;
+    else if (c->gain.complete() && c->gain.visible() <= 0)
+      valid = false;
+  }
+  if (!valid) {
+    commitment_.reset();
+    return;
+  }
+  if ((pose.head<3>() - position).norm() <= params_.retire_radius_m) {
+    retire(it->second);
+    commitment_.reset();
+  }
+}
+
+void DroneSelector::commit(const DroneViewpoint& view) {
+  commitment_ = Commitment{view, ++last_goal_id_};
+}
+
+const DroneSelector::Candidate* DroneSelector::best(
+    const MapInterface& map, const StateVec& from,
+    const Eigen::Vector3d* outgoing) const {
+  const Candidate* top = nullptr;
+  double top_score = 0.0;
+  for (const auto& [id, entry] : entries_) {
+    for (const Candidate& c : entry.candidates) {
+      if (!c.gain.complete() || c.gain.visible() <= 0) continue;
+      const Eigen::Vector3d position = c.view.state.head<3>();
+      if (outgoing && (position - *outgoing).norm() <= params_.retire_radius_m)
+        continue;
+      if (dependsOnPending(c.view.dependency)) continue;
+      if (map.getVoxelStatus(position) != VoxelStatus::kFree) continue;
+      const double distance = (position - from.head<3>()).norm();
+      const double yaw =
+          std::abs(std::remainder(c.view.state[3] - from[3], 2 * kPi));
+      const double score =
+          c.gain.visible() / std::max(0.1, distance / params_.v_max_mps +
+                                               yaw / params_.yaw_rate_max_rps);
+      if (!top || score > top_score) {
+        top = &c;
+        top_score = score;
+      }
+    }
+  }
+  return top;
+}
+
+bool DroneSelector::dependsOnPending(
+    const Eigen::AlignedBox3d& dependency) const {
+  for (const Eigen::AlignedBox3d& box : frontier_pending_)
+    if (box.intersects(dependency)) return true;
+  return false;
+}
+
+bool DroneSelector::excluded(const Eigen::Vector3d& position) const {
+  return scouting_.inside(position) || no_go_.inside(position);
+}
+
+bool DroneSelector::workPending() const {
+  for (const auto& [id, entry] : entries_) {
+    if (entry.regenerate) return true;
+    for (const Candidate& c : entry.candidates)
+      if (!c.gain.complete()) return true;
+  }
+  return false;
+}
+
+SelectorReport DroneSelector::report(const MapInterface& map,
+                                     const StateVec& pose) const {
+  SelectorReport r;
+  r.map_revision = map_revision_;
+  r.pending_regions = frontier_pending_;
+  bool work_left = false;
+  bool frontier_left = false;
+  for (const auto& [id, entry] : entries_) {
+    if (!entry.counted.voxels.empty()) frontier_left = true;
+    if (entry.regenerate) {
+      r.pending_regions.push_back(entry.cluster.bounds);
+      work_left = true;
+    }
+    for (const Candidate& c : entry.candidates)
+      if (!c.gain.complete()) {
+        r.pending_regions.push_back(c.view.dependency);
+        work_left = true;
+      }
+  }
+  r.complete = frontier_complete_ && !work_left;
+  r.empty_cycles = empty_cycles_;
+  if (commitment_) {
+    r.goal_id = commitment_->goal_id;
+    r.commitment = commitment_->view;
+  }
+  if (!pose_hold_.empty()) {
+    r.status = LocalStatus::kWaitingForMap;
+    r.reason = pose_hold_;
+  } else if (commitment_) {
+    r.status = LocalStatus::kMoving;
+    r.reason = "committed";
+  } else if (best(map, pose, nullptr)) {
+    r.status = LocalStatus::kMoving;
+    r.reason = "candidate";
+  } else if (!r.complete) {
+    r.status = LocalStatus::kWaitingForMap;
+    r.reason = "pending";
+  } else if (frontier_left) {
+    r.status = LocalStatus::kBlocked;
+    r.reason = "no_admissible_viewpoint";
+  } else {
+    // D5: exhaustion is no_local_target, never done by itself.
+    r.status = LocalStatus::kNoLocalTarget;
+    r.reason = "no_frontier";
+  }
+  return r;
+}
+
+bool droneDone(std::optional<int> aerial, std::optional<int> scouting,
+               int empty_cycles, bool pending) {
+  return aerial && *aerial == 0 && scouting && *scouting == 0 &&
+         empty_cycles >= kDroneDoneEmptyCycles && !pending;
+}
+
+}  // namespace mgg

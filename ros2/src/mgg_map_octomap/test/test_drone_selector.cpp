@@ -1,0 +1,466 @@
+// The drone viewpoint selector: one state machine over incremental frontiers
+// and sliced viewpoint gain. Rooms are observed densely through
+// RollingVoxelMap::insertScan, so their only frontiers are the doors left
+// unknown in their walls.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include "drone_world.h"
+#include "mgg_map_octomap/drone_selector.h"
+
+namespace mgg {
+namespace {
+
+const Eigen::Vector3d kWindowCentre(0.1, 0.1, 1.7);
+
+/// The controllable clock: the test sets every call's time, and a cycle's
+/// budget expires after a fixed number of checks.
+struct TestClock {
+  double now_s = 0.0;
+  double advance(double dt_s) { return now_s += dt_s; }
+};
+
+std::function<bool()> unlimited() {
+  return [] { return false; };
+}
+
+/// A budget that expires once it has been checked `n` times.
+std::function<bool()> checks(int n) {
+  auto calls = std::make_shared<int>(0);
+  return [calls, n] { return ++*calls > n; };
+}
+
+DroneSelectorParams selectorParams() {
+  DroneSelectorParams p;
+  p.viewpoint.band_low_m = 1.075;
+  p.viewpoint.band_high_m = 2.475;
+  p.viewpoint.vertical_fov_rad = M_PI / 2;
+  p.handover_distance_m = 4.9;
+  p.v_max_mps = 1.0;
+  p.yaw_rate_max_rps = 1.0;
+  return p;
+}
+
+RollingWindowParams selectorWindow() {
+  auto p = test::droneWindowParams();
+  p.window_size_m = {20, 20, 12};
+  return p;
+}
+
+/// A 12 m long, 3 m tall room centred on x = y = 0, floor at z = 0. Its walls
+/// are observed occupied except for the doors, left unknown: A in the east
+/// wall (y in [-0.8, 0.8], 120 frontier voxels) and B in the west wall
+/// (y in [-0.4, 0.4], 60 frontier voxels).
+struct Room {
+  bool door_a = true;
+  bool door_b = true;
+  /// Half the width, in 0.2 m cells: 3 m by default.
+  int half_width_cells = 15;
+};
+
+constexpr int kHalfLengthCells = 30;
+constexpr int kHeightCells = 15;
+
+double cell(int i) { return 0.2 * i + 0.1; }
+
+void observe(RollingVoxelMap& map, const Room& room) {
+  for (int ix = -kHalfLengthCells; ix < kHalfLengthCells; ++ix) {
+    for (int iy = -room.half_width_cells; iy < room.half_width_cells; ++iy) {
+      const Eigen::Vector3d origin(cell(ix), cell(iy), 1.5);
+      std::vector<Eigen::Vector3d> ends;
+      ends.emplace_back(origin.x(), origin.y(), -0.1);
+      ends.emplace_back(origin.x(), origin.y(), 3.1);
+      map.insertScan(ends, origin, kWindowCentre);
+    }
+  }
+  // One axis-parallel ray per wall cell, from 1 m inside: no ray crosses a
+  // door.
+  const auto wall = [&](const Eigen::Vector3d& at,
+                        const Eigen::Vector3d& inward) {
+    map.insertScan(std::vector<Eigen::Vector3d>{at}, at + inward,
+                   kWindowCentre);
+  };
+  for (int iz = 0; iz < kHeightCells; ++iz) {
+    for (int iy = -room.half_width_cells; iy < room.half_width_cells; ++iy) {
+      if (!(room.door_a && iy >= -4 && iy < 4))
+        wall({cell(kHalfLengthCells), cell(iy), cell(iz)}, {-1, 0, 0});
+      if (!(room.door_b && iy >= -2 && iy < 2))
+        wall({cell(-kHalfLengthCells - 1), cell(iy), cell(iz)}, {1, 0, 0});
+    }
+    for (int ix = -kHalfLengthCells; ix < kHalfLengthCells; ++ix) {
+      wall({cell(ix), cell(room.half_width_cells), cell(iz)}, {0, -1, 0});
+      wall({cell(ix), cell(-room.half_width_cells - 1), cell(iz)}, {0, 1, 0});
+    }
+  }
+}
+
+MapChange whole(const RollingVoxelMap& map) {
+  return MapChange{map.revision(), {}, true};
+}
+
+MapChange none(const RollingVoxelMap& map) {
+  return MapChange{map.revision(), {}, false};
+}
+
+/// Cycles with an unlimited budget until no work is pending.
+SelectorReport settle(DroneSelector& selector, const RollingVoxelMap& map,
+                      const StateVec& pose, TestClock& clock) {
+  SelectorReport report =
+      selector.cycle(map, whole(map), pose, clock.advance(0.1), unlimited());
+  for (int i = 0; i < 4 && !report.complete; ++i)
+    report = selector.cycle(map, none(map), pose, clock.advance(0.1),
+                            unlimited());
+  EXPECT_TRUE(report.complete);
+  return report;
+}
+
+/// The start: west in the room, facing east. A's best viewpoint is the one
+/// 4.5 m in front of door A, facing it.
+const StateVec kStart(-4.1, 0.1, 1.5, 0.0);
+const StateVec kExpectedA(1.4, 0.0, 1.5, 0.0);
+
+double distance(const StateVec& a, const StateVec& b) {
+  return (a.head<3>() - b.head<3>()).norm();
+}
+
+TEST(DroneSelector, Retirement) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+
+  const SelectorAnswer first =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(first.goal);
+  EXPECT_LT((first.goal->state - kExpectedA).norm(), 1e-9);
+  const StateVec A = first.goal->state;
+  EXPECT_EQ(first.goal->gain, 120);
+  EXPECT_EQ(first.report.status, LocalStatus::kMoving);
+  EXPECT_EQ(first.goal_id, 1u);
+
+  // 5.5 m out, beyond the 4.9 m handover distance: the goal stays.
+  const SelectorAnswer early =
+      selector.answer(map, kStart, true, clock.advance(0.1));
+  ASSERT_TRUE(early.goal);
+  EXPECT_EQ(early.goal->state, A);
+  EXPECT_EQ(early.goal_id, first.goal_id);
+
+  // Unchanged scans; the continuation pose is 4.0 m from A.
+  for (int i = 0; i < 3; ++i)
+    selector.cycle(map, none(map), kStart, clock.advance(0.1), unlimited());
+  const StateVec near_a(A.x() - 4.0, A.y(), A.z(), 0.0);
+  const SelectorAnswer continuation =
+      selector.answer(map, near_a, true, clock.advance(2.0));
+  ASSERT_TRUE(continuation.goal);
+  EXPECT_NE(continuation.goal->state, A);
+  EXPECT_LT(continuation.goal->state.x(), -1.0);  // Door B's side.
+  EXPECT_GT(distance(continuation.goal->state, A), 1.0);
+  EXPECT_EQ(continuation.goal->gain, 60);
+  EXPECT_EQ(continuation.goal_id, first.goal_id + 1);
+  ASSERT_TRUE(continuation.report.commitment);
+  EXPECT_EQ(continuation.report.commitment->state,
+            continuation.goal->state);
+
+  // A new session forgets the retirement and the commitment, never the
+  // goal counter.
+  selector.resetSession();
+  selector.cycle(map, none(map), near_a, clock.advance(0.1), unlimited());
+  const SelectorAnswer new_session =
+      selector.answer(map, near_a, false, clock.advance(0.1));
+  ASSERT_TRUE(new_session.goal);
+  EXPECT_EQ(new_session.goal->state, A);
+  EXPECT_EQ(new_session.goal_id, continuation.goal_id + 1);
+
+  // Only door A: the continuation has nothing left to hand over.
+  RollingVoxelMap only_a_map(selectorWindow());
+  observe(only_a_map, Room{true, false});
+  DroneSelector only_a(selectorParams());
+  TestClock only_a_clock;
+  settle(only_a, only_a_map, kStart, only_a_clock);
+  const SelectorAnswer only_a_first =
+      only_a.answer(only_a_map, kStart, false, only_a_clock.advance(0.1));
+  ASSERT_TRUE(only_a_first.goal);
+  EXPECT_EQ(only_a_first.goal->state, A);
+  const SelectorAnswer only_A_continuation =
+      only_a.answer(only_a_map, near_a, true, only_a_clock.advance(2.0));
+  EXPECT_FALSE(only_A_continuation.goal);
+  EXPECT_FALSE(only_A_continuation.report.commitment);
+  EXPECT_EQ(only_A_continuation.report.status, LocalStatus::kNoLocalTarget);
+
+  // The retirement holds over unchanged scans...
+  for (int i = 0; i < 3; ++i)
+    only_a.cycle(only_a_map, none(only_a_map), near_a,
+                 only_a_clock.advance(0.1), unlimited());
+  EXPECT_FALSE(
+      only_a.answer(only_a_map, near_a, false, only_a_clock.advance(0.1))
+          .goal);
+
+  // ...until new frontier voxels appear and are seen: a ray through the
+  // door observes two voxels beyond it. Cluster A takes a new id, and only
+  // the two new voxels count.
+  const MapChange through_door = only_a_map.insertScan(
+      std::vector<Eigen::Vector3d>{Eigen::Vector3d(6.5, 0.1, 1.5)},
+      Eigen::Vector3d(5.9, 0.1, 1.5), kWindowCentre);
+  only_a.cycle(only_a_map, through_door, near_a, only_a_clock.advance(0.1),
+               unlimited());
+  only_a.cycle(only_a_map, none(only_a_map), near_a,
+               only_a_clock.advance(0.1), unlimited());
+  const SelectorAnswer lifted =
+      only_a.answer(only_a_map, near_a, false, only_a_clock.advance(0.1));
+  ASSERT_TRUE(lifted.goal);
+  EXPECT_GT(lifted.goal->state.x(), 0.0);
+  EXPECT_EQ(lifted.goal->gain, 2);
+}
+
+TEST(DroneSelector, CommitmentHolds) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const SelectorAnswer committed =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(committed.goal);
+  EXPECT_LT((committed.goal->state - kExpectedA).norm(), 1e-9);
+
+  // Turned west, 1.4 m from B's best viewpoint: B now scores far better.
+  const StateVec west(-3.0, 0.1, 1.5, M_PI);
+  DroneSelector fresh(selectorParams());
+  TestClock fresh_clock;
+  settle(fresh, map, west, fresh_clock);
+  const SelectorAnswer better =
+      fresh.answer(map, west, false, fresh_clock.advance(0.1));
+  ASSERT_TRUE(better.goal);
+  EXPECT_LT(better.goal->state.x(), -1.0);
+
+  const SelectorReport moved =
+      selector.cycle(map, none(map), west, clock.advance(2.0), unlimited());
+  ASSERT_TRUE(moved.commitment);
+  EXPECT_EQ(moved.goal_id, committed.goal_id);
+  const SelectorAnswer after_better_candidate =
+      selector.answer(map, west, false, clock.advance(0.1));
+  ASSERT_TRUE(after_better_candidate.goal);
+  EXPECT_EQ(after_better_candidate.goal_id, committed.goal_id);
+  EXPECT_EQ(after_better_candidate.goal->state, committed.goal->state);
+
+  // A live exclusion over the committed goal drops it at once.
+  NoGoZones no_go;
+  no_go.set({committed.goal->state.head<2>()}, 0.5);
+  selector.setExclusions({}, no_go);
+  const SelectorAnswer excluded =
+      selector.answer(map, west, false, clock.advance(0.1));
+  ASSERT_TRUE(excluded.goal);
+  EXPECT_EQ(excluded.goal->state, better.goal->state);
+  EXPECT_EQ(excluded.goal_id, committed.goal_id + 1);
+}
+
+TEST(DroneSelector, Pending) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{true, false});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+
+  // Every viewpoint of A depends on the box up to 6 m above it.
+  DroneSelector probe(selectorParams());
+  TestClock probe_clock;
+  settle(probe, map, kStart, probe_clock);
+  const SelectorAnswer probed =
+      probe.answer(map, kStart, false, probe_clock.advance(0.1));
+  ASSERT_TRUE(probed.goal);
+  const double top = probed.goal->dependency.max().z();
+
+  // A change just above that box: it does not reach A's viewpoints, but
+  // its one-voxel halo, left pending by an exhausted budget, does.
+  MapChange above = none(map);
+  above.boxes.emplace_back(Eigen::Vector3d(-9, -9, top + 0.1),
+                           Eigen::Vector3d(9, 9, top + 0.3));
+  const SelectorReport waiting =
+      selector.cycle(map, above, kStart, clock.advance(0.1), checks(0));
+  EXPECT_FALSE(waiting.complete);
+  EXPECT_FALSE(waiting.pending_regions.empty());
+  EXPECT_EQ(waiting.status, LocalStatus::kWaitingForMap);
+  const SelectorAnswer answer =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  EXPECT_FALSE(answer.goal);
+  EXPECT_EQ(answer.report.status, LocalStatus::kWaitingForMap);
+  EXPECT_EQ(answer.goal_id, 0u);
+
+  // Once the pending work is done, A is selectable again unchanged.
+  const SelectorReport done =
+      selector.cycle(map, none(map), kStart, clock.advance(0.1), unlimited());
+  EXPECT_TRUE(done.complete);
+  const SelectorAnswer after =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(after.goal);
+  EXPECT_EQ(after.goal->state, probed.goal->state);
+  EXPECT_EQ(after.report.status, LocalStatus::kMoving);
+}
+
+TEST(DroneSelector, PendingElsewhere) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  const StateVec near_b(-3.1, 0.1, 1.5, M_PI);
+
+  // B: the goal without any pending work.
+  DroneSelector control(selectorParams());
+  TestClock control_clock;
+  settle(control, map, near_b, control_clock);
+  const SelectorAnswer control_answer =
+      control.answer(map, near_b, false, control_clock.advance(0.1));
+  ASSERT_TRUE(control_answer.goal);
+  const StateVec B = control_answer.goal->state;
+  EXPECT_LT(B.x(), -1.0);
+
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, near_b, clock);
+  // R holds door A and is re-dirtied every cycle beyond the budget; B's
+  // viewpoint dependencies end before x = 4.8, R's halo. B's floor changes
+  // once, so B must be re-evaluated under the same overload.
+  const Eigen::AlignedBox3d region_r(Eigen::Vector3d(5.0, -9.8, -4.2),
+                                     Eigen::Vector3d(9.8, 9.8, 7.6));
+  const Eigen::AlignedBox3d b_floor(Eigen::Vector3d(-5.0, -1.0, -0.2),
+                                    Eigen::Vector3d(-4.0, 1.0, 0.0));
+  int no_local_target_count_over_20_cycles = 0;
+  bool waited = false;
+  for (int i = 0; i < 20; ++i) {
+    MapChange change = none(map);
+    change.boxes.push_back(region_r);
+    if (i == 0) change.boxes.push_back(b_floor);
+    const SelectorReport report =
+        selector.cycle(map, change, near_b, clock.advance(0.1), checks(150));
+    if (report.status == LocalStatus::kNoLocalTarget)
+      ++no_local_target_count_over_20_cycles;
+    if (report.status == LocalStatus::kWaitingForMap) waited = true;
+    EXPECT_FALSE(report.complete);
+  }
+  EXPECT_TRUE(waited);  // B was unavailable while being re-evaluated.
+  const SelectorAnswer answer =
+      selector.answer(map, near_b, false, clock.advance(0.1));
+  ASSERT_TRUE(answer.goal);
+  EXPECT_EQ(answer.goal->state, B);
+  EXPECT_EQ(answer.report.status, LocalStatus::kMoving);
+  EXPECT_FALSE(answer.report.complete);
+  EXPECT_EQ(no_local_target_count_over_20_cycles, 0);
+}
+
+TEST(DroneSelector, PoseJump) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  const StateVec jumped = kStart + StateVec(15, 0, 0, 0);
+
+  // Detected by a request: no goal until a cycle has seen the new pose.
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const SelectorAnswer committed =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(committed.goal);
+  const SelectorAnswer after_jump =
+      selector.answer(map, jumped, false, clock.advance(0.1));
+  EXPECT_FALSE(after_jump.goal);
+  EXPECT_FALSE(after_jump.report.commitment);
+  EXPECT_EQ(after_jump.report.status, LocalStatus::kWaitingForMap);
+  const SelectorReport seen =
+      selector.cycle(map, none(map), jumped, clock.advance(0.1), unlimited());
+  EXPECT_FALSE(seen.commitment);
+  const SelectorAnswer recommitted =
+      selector.answer(map, jumped, false, clock.advance(0.1));
+  ASSERT_TRUE(recommitted.goal);
+  EXPECT_EQ(recommitted.goal_id, committed.goal_id + 1);
+
+  // Detected by a cycle.
+  DroneSelector timer(selectorParams());
+  TestClock timer_clock;
+  settle(timer, map, kStart, timer_clock);
+  ASSERT_TRUE(timer.answer(map, kStart, false, timer_clock.advance(0.1)).goal);
+  const SelectorReport jump_cycle = timer.cycle(
+      map, none(map), jumped, timer_clock.advance(0.1), unlimited());
+  EXPECT_FALSE(jump_cycle.commitment);
+  EXPECT_EQ(jump_cycle.goal_id, 0u);
+
+  // Flying at v_max is not a jump.
+  DroneSelector flying(selectorParams());
+  TestClock flying_clock;
+  settle(flying, map, kStart, flying_clock);
+  const SelectorAnswer flying_goal =
+      flying.answer(map, kStart, false, flying_clock.advance(0.1));
+  ASSERT_TRUE(flying_goal.goal);
+  const SelectorReport flown =
+      flying.cycle(map, none(map), kStart + StateVec(1, 0, 0, 0),
+                   flying_clock.advance(1.0), unlimited());
+  ASSERT_TRUE(flown.commitment);
+  EXPECT_EQ(flown.goal_id, flying_goal.goal_id);
+}
+
+TEST(DroneSelector, Done) {
+  EXPECT_FALSE(droneDone(std::nullopt, 0, 3, false));
+  EXPECT_FALSE(droneDone(0, std::nullopt, 3, false));
+  EXPECT_FALSE(droneDone(0, 0, 2, false));
+  EXPECT_FALSE(droneDone(0, 0, 3, true));
+  EXPECT_TRUE(droneDone(0, 0, 3, false));
+  EXPECT_FALSE(droneDone(1, 0, 3, false));
+
+  // A closed room: exhaustion is no_local_target, counted per complete
+  // timer cycle only.
+  RollingVoxelMap closed_map(selectorWindow());
+  observe(closed_map, Room{false, false});
+  DroneSelector closed(selectorParams());
+  TestClock clock;
+  const SelectorReport settled = settle(closed, closed_map, kStart, clock);
+  EXPECT_EQ(settled.status, LocalStatus::kNoLocalTarget);
+  const int base = settled.empty_cycles;
+  EXPECT_GE(base, 1);
+  MapChange somewhere = none(closed_map);
+  somewhere.boxes.emplace_back(Eigen::Vector3d(-1, -1, 0.5),
+                               Eigen::Vector3d(1, 1, 1.5));
+  const SelectorReport incomplete = closed.cycle(
+      closed_map, somewhere, kStart, clock.advance(0.1), checks(0));
+  EXPECT_FALSE(incomplete.complete);
+  EXPECT_EQ(incomplete.status, LocalStatus::kWaitingForMap);
+  EXPECT_EQ(incomplete.empty_cycles, base);
+  EXPECT_FALSE(droneDone(0, 0, incomplete.empty_cycles + 3,
+                         !incomplete.complete));
+  SelectorReport report;
+  for (int i = 0; i < 3; ++i)
+    report = closed.cycle(closed_map, none(closed_map), kStart,
+                          clock.advance(0.1), unlimited());
+  EXPECT_TRUE(report.complete);
+  EXPECT_EQ(report.status, LocalStatus::kNoLocalTarget);
+  EXPECT_EQ(report.empty_cycles, base + 3);
+  EXPECT_TRUE(droneDone(0, 0, report.empty_cycles, !report.complete));
+  // D5: coverage and scouting counts are unavailable in phase 1b.
+  EXPECT_FALSE(droneDone(std::nullopt, std::nullopt, report.empty_cycles,
+                         !report.complete));
+
+  // A corridor too narrow for the dwell clearance: frontiers without an
+  // admissible viewpoint are blocked, which is not exhaustion.
+  RollingVoxelMap narrow_map(selectorWindow());
+  observe(narrow_map, Room{true, false, 4});
+  DroneSelector narrow(selectorParams());
+  TestClock narrow_clock;
+  settle(narrow, narrow_map, kStart, narrow_clock);
+  const SelectorReport blocked = narrow.cycle(
+      narrow_map, none(narrow_map), kStart, narrow_clock.advance(0.1),
+      unlimited());
+  EXPECT_TRUE(blocked.complete);
+  EXPECT_EQ(blocked.status, LocalStatus::kBlocked);
+  EXPECT_EQ(blocked.empty_cycles, 0);
+  EXPECT_FALSE(
+      narrow.answer(narrow_map, kStart, false, narrow_clock.advance(0.1))
+          .goal);
+
+  DroneSelectorParams unset;
+  EXPECT_THROW(DroneSelector{unset}, std::invalid_argument);
+}
+
+}  // namespace
+}  // namespace mgg

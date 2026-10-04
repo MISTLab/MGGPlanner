@@ -1,0 +1,175 @@
+// The drone viewpoint selector: one state machine over incremental frontier
+// clusters (DroneFrontiers) and their admissible viewpoints with sliced,
+// visible-only gain (droneViewpoints, GainEvaluation). No path search: EGO
+// and the adapter decide trajectory feasibility.
+//
+// cycle() is the timer cycle. Its budget `expired` covers frontier,
+// candidate and gain work; the driver builds it from `deadline_ms`. Cycles
+// alternate which of frontier work and candidate/gain work runs first, so
+// neither starves the other under sustained overload (C10). Unfinished gain
+// evaluations persist across cycles and are never ranked.
+//
+// answer() serves a request from cached work only. A valid commitment is
+// returned unchanged: a better score never replaces it. A continuation
+// within `handover_distance_m` of the committed goal retires it and scores
+// from its endpoint and yaw, excluding its cluster and endpoints within
+// `retire_radius_m` (EGO_NO_REPLAN_M, adapters/ego_route.py). Arrival within
+// `retire_radius_m` retires the commitment as well.
+//
+// A retirement covers its cluster's frontier voxels: they earn no gain until
+// they stop being frontier voxels. New frontier voxels count as usual, and a
+// new cluster id alone changes nothing.
+//
+// C10: map work pending in a region skips only the candidates whose
+// dependency intersects it, and withholds exhaustion.
+
+#ifndef MGG_MAP_OCTOMAP_DRONE_SELECTOR_H_
+#define MGG_MAP_OCTOMAP_DRONE_SELECTOR_H_
+
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "mgg_core/dirty_region.h"
+#include "mgg_core/local_planner_status.h"
+#include "mgg_core/map_interface.h"
+#include "mgg_core/no_go_zones.h"
+#include "mgg_map_octomap/drone_frontiers.h"
+#include "mgg_map_octomap/drone_viewpoints.h"
+
+namespace mgg {
+
+/// Consecutive complete cycles without a local target before done (§5.5).
+constexpr int kDroneDoneEmptyCycles = 3;
+
+struct DroneSelectorParams {
+  DroneViewpointParams viewpoint;
+  /// Fields without a default must be set: construction throws otherwise.
+  double handover_distance_m = std::numeric_limits<double>::quiet_NaN();
+  double retire_radius_m = 1.0;
+  double v_max_mps = std::numeric_limits<double>::quiet_NaN();
+  double yaw_rate_max_rps = std::numeric_limits<double>::quiet_NaN();
+  /// The cycle budget the driver turns into cycle()'s `expired`.
+  double deadline_ms = 80;
+};
+
+struct SelectorReport {
+  LocalStatus status = LocalStatus::kWaitingForMap;
+  std::string reason;
+  uint64_t map_revision = 0;
+  /// Frontier work still pending, plus clusters and viewpoints whose
+  /// candidate or gain work is unfinished.
+  std::vector<Eigen::AlignedBox3d> pending_regions;
+  /// Consecutive complete timer cycles that ended with no_local_target.
+  int empty_cycles = 0;
+  /// No frontier, candidate or gain work is pending.
+  bool complete = false;
+  /// The commitment's goal id; 0 without one.
+  uint64_t goal_id = 0;
+  std::optional<DroneViewpoint> commitment;
+};
+
+struct SelectorAnswer {
+  std::optional<DroneViewpoint> goal;
+  /// The goal's id; 0 without a goal.
+  uint64_t goal_id = 0;
+  SelectorReport report;
+};
+
+class DroneSelector {
+ public:
+  /// Throws std::invalid_argument for an unset or invalid parameter.
+  explicit DroneSelector(const DroneSelectorParams& params);
+
+  SelectorReport cycle(const MapInterface& map, const MapChange& change,
+                       const StateVec& pose, double now_s,
+                       const std::function<bool()>& expired);
+  SelectorAnswer answer(const MapInterface& map, const StateVec& pose,
+                        bool continuation, double now_s);
+  /// Live exclusions: a commitment inside either set is dropped at once.
+  void setExclusions(const NoGoZones& scouting, const NoGoZones& no_go);
+  /// Clears the commitment and the retirements; goal ids keep counting.
+  void resetSession();
+
+ private:
+  struct Candidate {
+    DroneViewpoint view;
+    GainEvaluation gain;
+  };
+  struct Entry {
+    DroneCluster cluster;
+    /// The cluster's voxels that are not retired: the gain's targets.
+    DroneCluster counted;
+    /// Where a change can alter which viewpoints are admissible.
+    Eigen::AlignedBox3d admission;
+    bool regenerate = true;
+    std::vector<Candidate> candidates;
+  };
+  struct Commitment {
+    DroneViewpoint view;
+    uint64_t goal_id = 0;
+  };
+
+  /// Records the pose; true when it moved faster than flight allows.
+  bool poseJumped(const StateVec& pose, double now_s);
+  void applyChange(const MapChange& change);
+  void syncClusters(const FrontierUpdate& update);
+  void addEntry(const DroneCluster& cluster);
+  void removeEntry(std::map<uint64_t, Entry>::iterator it);
+  /// Candidate and gain work, the commitment's cluster first, then nearest.
+  void work(const MapInterface& map, const StateVec& pose,
+            const std::function<bool()>& stop);
+  void generate(const MapInterface& map, Entry& entry);
+  void recount(Entry& entry);
+  void retire(Entry& entry);
+  void pruneRetired();
+  /// Drops an invalid commitment; retires one the pose has arrived at.
+  void checkCommitment(const MapInterface& map, const StateVec& pose);
+  void commit(const DroneViewpoint& view);
+  /// The best ranked viewpoint scored from `from`, or null. A continuation
+  /// passes the `outgoing` endpoint, whose surroundings are excluded.
+  const Candidate* best(const MapInterface& map, const StateVec& from,
+                        const Eigen::Vector3d* outgoing) const;
+  bool dependsOnPending(const Eigen::AlignedBox3d& dependency) const;
+  bool excluded(const Eigen::Vector3d& position) const;
+  bool workPending() const;
+  SelectorReport report(const MapInterface& map, const StateVec& pose) const;
+
+  DroneSelectorParams params_;
+  DroneFrontiers frontiers_;
+  NoGoZones scouting_;
+  NoGoZones no_go_;
+  std::map<uint64_t, Entry> entries_;
+  /// Frontier voxel -> the id of the reported cluster holding it.
+  std::unordered_map<VoxelKey, uint64_t, VoxelKeyHash> owner_;
+  std::unordered_set<VoxelKey, VoxelKeyHash> retired_;
+  std::vector<Eigen::AlignedBox3d> frontier_pending_;
+  bool frontier_complete_ = false;
+  /// The map's resolution at the last cycle.
+  double resolution_ = 0.0;
+  uint64_t map_revision_ = 0;
+  std::optional<Commitment> commitment_;
+  uint64_t last_goal_id_ = 0;
+  int empty_cycles_ = 0;
+  bool frontiers_first_ = true;
+  std::optional<StateVec> last_pose_;
+  double last_time_s_ = 0.0;
+  /// Set when a request saw a pose jump or an invalid pose: no goal until
+  /// a cycle has run at a valid pose.
+  std::string pose_hold_;
+};
+
+/// Done needs zero aerial and scouting counts, both available (D5), at
+/// least kDroneDoneEmptyCycles empty cycles, and no pending work.
+bool droneDone(std::optional<int> aerial, std::optional<int> scouting,
+               int empty_cycles, bool pending);
+
+}  // namespace mgg
+
+#endif  // MGG_MAP_OCTOMAP_DRONE_SELECTOR_H_
