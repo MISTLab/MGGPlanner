@@ -115,10 +115,11 @@ geometry_msgs::msg::PointStamped::ConstSharedPtr origin(
   return msg;
 }
 
-nav_msgs::msg::Odometry::ConstSharedPtr odometry(const mgg::StateVec& pose,
-                                                 const rclcpp::Time& stamp) {
+nav_msgs::msg::Odometry::ConstSharedPtr odometry(
+    const mgg::StateVec& pose, const rclcpp::Time& stamp,
+    const std::string& frame = kFrame) {
   auto msg = std::make_shared<nav_msgs::msg::Odometry>();
-  msg->header.frame_id = kFrame;
+  msg->header.frame_id = frame;
   msg->header.stamp = stamp;
   msg->pose.pose.position.x = pose.x();
   msg->pose.pose.position.y = pose.y();
@@ -375,6 +376,116 @@ TEST(DroneSelectorDriver, ScanPairing) {
   stale.tick(at(10.6));
   EXPECT_EQ(stale.status().status, "waiting_for_map");
   EXPECT_EQ(stale.status().reason, "stale_odometry");
+  // A request on stale odometry is waiting too, never answered from the map.
+  const mgg::SelectorAnswer stale_answer =
+      stale.answer(kPose, SelectorRequest{"s1", "1", false}, at(10.65));
+  EXPECT_FALSE(stale_answer.goal);
+  EXPECT_EQ(stale_answer.report.status, mgg::LocalStatus::kWaitingForMap);
+  EXPECT_EQ(stale.status().reason, "stale_odometry");
+
+  // Valid, then wrong-frame odometry: the rejection holds over the earlier
+  // valid pose until a valid message arrives.
+  DroneSelectorDriver rejected(*node, kFrame, selectorParams(),
+                               windowParams());
+  rejected.onOdometry(odometry(kPose, at(10.0)));
+  rejected.onScanOrigin(origin(sensor, kFrame, at(10.0)));
+  rejected.onScanPoints(cloud(points, kFrame, at(10.0)));
+  rejected.tick(at(10.05));
+  ASSERT_GT(rejected.status().map_revision, 0u);
+  rejected.onOdometry(odometry(kPose, at(10.1), "robot_4/base_link"));
+  rejected.tick(at(10.15));
+  EXPECT_EQ(rejected.status().status, "waiting_for_map");
+  EXPECT_EQ(rejected.status().reason, "odometry_frame:robot_4/base_link");
+  const mgg::SelectorAnswer rejected_answer =
+      rejected.answer(kPose, SelectorRequest{"s1", "1", false}, at(10.2));
+  EXPECT_FALSE(rejected_answer.goal);
+  EXPECT_EQ(rejected_answer.report.reason, "odometry_frame:robot_4/base_link");
+  rejected.onOdometry(odometry(kPose, at(10.25)));
+  rejected.tick(at(10.3));
+  EXPECT_EQ(rejected.status().reason.find("odometry"), std::string::npos);
+}
+
+TEST(DroneSelectorDriver, UnusableOdometryHoldsRequests) {
+  auto node = std::make_shared<rclcpp::Node>("unusable_odometry");
+  DroneSelectorDriver driver(*node, kFrame, selectorParams(), windowParams());
+  Drive drive{driver};
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  const mgg::SelectorAnswer first = drive.answer("s1", "1");
+  ASSERT_TRUE(first.goal);
+
+  // No odometry for 1 s: the tick waits, and so does the request, with the
+  // same pose that was just answered.
+  drive.t += 1.0;
+  driver.tick(at(drive.t));
+  EXPECT_EQ(driver.status().status, "waiting_for_map");
+  EXPECT_EQ(driver.status().reason, "stale_odometry");
+  const mgg::SelectorAnswer stale = drive.answer("s1", "2");
+  EXPECT_FALSE(stale.goal);
+  EXPECT_EQ(stale.report.status, mgg::LocalStatus::kWaitingForMap);
+  EXPECT_EQ(driver.status().status, "waiting_for_map");
+  EXPECT_EQ(driver.status().reason, "stale_odometry");
+
+  // Fresh but in the wrong frame: still waiting.
+  drive.t += kSelectorPeriodS;
+  driver.onOdometry(odometry(kPose, at(drive.t), "robot_4/base_link"));
+  driver.tick(at(drive.t + 0.01));
+  const mgg::SelectorAnswer wrong_frame = drive.answer("s1", "3");
+  EXPECT_FALSE(wrong_frame.goal);
+  EXPECT_EQ(driver.status().reason, "odometry_frame:robot_4/base_link");
+
+  // Valid again: the commitment was kept, not dropped.
+  drive.tick();
+  const mgg::SelectorAnswer recovered = drive.answer("s1", "4");
+  ASSERT_TRUE(recovered.goal);
+  EXPECT_EQ(recovered.goal_id, first.goal_id);
+  EXPECT_EQ(driver.status().status, "moving");
+}
+
+TEST(DroneSelectorDriver, WindowFollowsOdometry) {
+  auto node = std::make_shared<rclcpp::Node>("window_follows");
+  DroneSelectorDriver driver(*node, kFrame, selectorParams(), windowParams());
+  Drive drive{driver};
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  const mgg::SelectorAnswer first = drive.answer("s1", "1");
+  ASSERT_TRUE(first.goal);
+
+  // 40 m east with fresh odometry and no scans: the window follows, nothing
+  // observed is left in it, and the handed goal is invalidated.
+  const mgg::StateVec far(kPose.x() + 40.0, kPose.y(), kPose.z(), 0.0);
+  for (int i = 0; i < 3; ++i) {
+    drive.t += kSelectorPeriodS;
+    driver.onOdometry(odometry(far, at(drive.t)));
+    driver.tick(at(drive.t + 0.01));
+  }
+  EXPECT_EQ(driver.status().status, "waiting_for_map");
+  EXPECT_EQ(driver.status().reason, "commitment_invalidated");
+  drive.t += kSelectorPeriodS;
+  const mgg::SelectorAnswer away =
+      driver.answer(far, SelectorRequest{"s1", "2", false}, at(drive.t));
+  EXPECT_FALSE(away.goal);
+  EXPECT_EQ(driver.status().reason, "no_scan");
+
+  // Back without scans: the room is not resurrected.
+  for (int i = 0; i < 3; ++i) drive.tick();
+  const mgg::SelectorAnswer back = drive.answer("s1", "3");
+  EXPECT_FALSE(back.goal);
+  EXPECT_EQ(driver.status().status, "waiting_for_map");
+  EXPECT_EQ(driver.status().reason, "no_scan");
+
+  // One new scan: the selector runs on it alone, and the old room's
+  // candidates are gone.
+  drive.t += kSelectorPeriodS;
+  driver.onOdometry(odometry(kPose, at(drive.t)));
+  driver.onScanOrigin(origin({0.1, 0.1, 1.5}, kFrame, at(drive.t)));
+  driver.onScanPoints(
+      cloud({{0.1, 0.1, -0.1}, {0.1, 0.1, 3.1}}, kFrame, at(drive.t)));
+  driver.tick(at(drive.t + 0.01));
+  for (int i = 0; i < 5; ++i) drive.tick();
+  const mgg::SelectorAnswer rescanned = drive.answer("s1", "4");
+  EXPECT_FALSE(rescanned.goal);
+  EXPECT_NE(driver.status().status, "moving");
 }
 
 TEST(DroneSelectorDriver, LiveExclusions) {

@@ -25,6 +25,21 @@ std::int64_t stampNs(const builtin_interfaces::msg::Time& stamp) {
   return static_cast<std::int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
 }
 
+/// Appends `more` to `change`; the revision is the later one.
+void merge(mgg::MapChange& change, const mgg::MapChange& more) {
+  change.revision = std::max(change.revision, more.revision);
+  change.everything = change.everything || more.everything;
+  change.boxes.insert(change.boxes.end(), more.boxes.begin(), more.boxes.end());
+}
+
+/// Whether two closed windows share interior volume.
+bool overlap(const Eigen::AlignedBox3d& a, const Eigen::AlignedBox3d& b) {
+  for (int axis = 0; axis < 3; ++axis)
+    if (a.min()[axis] >= b.max()[axis] || b.min()[axis] >= a.max()[axis])
+      return false;
+  return true;
+}
+
 bool hasFloatField(const sensor_msgs::msg::PointCloud2& cloud,
                    const std::string& name) {
   for (const auto& field : cloud.fields)
@@ -155,7 +170,8 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
                  false);
     return;
   }
-  const mgg::MapChange change = integrateScans();
+  followOdometry();
+  merge(undelivered_, integrateScans());
   if (!map_.getStatus()) {
     updateStatus(mgg::LocalStatus::kWaitingForMap, scanProblem(),
                  map_.revision(), false);
@@ -164,6 +180,7 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   const auto budget = std::chrono::duration_cast<Clock::duration>(
       std::chrono::duration<double, std::milli>(params_.deadline_ms));
   const auto expired = [start, budget] { return Clock::now() - start >= budget; };
+  const mgg::MapChange change = std::exchange(undelivered_, mgg::MapChange{});
   const mgg::SelectorReport report =
       selector_.cycle(map_, change, *pose_, now.seconds(), expired);
   checkHanded(report);
@@ -196,6 +213,16 @@ mgg::SelectorAnswer DroneSelectorDriver::answer(const mgg::StateVec& state,
   request_id_ = request.request_id;
   // This request answers any invalidation reported before it.
   invalidated_ns_.reset();
+  // Unusable odometry or no map: waiting, the commitment kept for later.
+  const std::string problem = readiness(now.nanoseconds());
+  if (!problem.empty()) {
+    mgg::SelectorAnswer waiting;
+    waiting.report.status = mgg::LocalStatus::kWaitingForMap;
+    waiting.report.reason = problem;
+    waiting.report.map_revision = map_.revision();
+    updateStatus(waiting.report.status, problem, map_.revision(), false);
+    return waiting;
+  }
   mgg::SelectorAnswer result =
       selector_.answer(map_, state, request.continuation, now.seconds());
   if (result.goal) {
@@ -215,11 +242,42 @@ mgg_msgs::msg::LocalPlannerStatus DroneSelectorDriver::status() const {
 }
 
 std::string DroneSelectorDriver::odometryProblem(std::int64_t now_ns) const {
-  if (!pose_)
-    return odometry_rejected_.empty() ? "no_odometry" : odometry_rejected_;
+  // A rejected message holds until a valid one replaces it.
+  if (!odometry_rejected_.empty()) return odometry_rejected_;
+  if (!pose_) return "no_odometry";
   if (now_ns - pose_stamp_ns_ > toNs(kSelectorOdometryStaleS))
     return "stale_odometry";
   return "";
+}
+
+std::string DroneSelectorDriver::readiness(std::int64_t now_ns) const {
+  const std::string odometry = odometryProblem(now_ns);
+  if (!odometry.empty()) return odometry;
+  // Changes the selector has not seen yet (a scroll or reset without a
+  // cycle since) would make its cached goals stale.
+  if (!map_.getStatus() || !undelivered_.boxes.empty() ||
+      undelivered_.everything)
+    return map_.getStatus() ? "map_update_pending" : scanProblem();
+  return "";
+}
+
+void DroneSelectorDriver::followOdometry() {
+  // Placement waits for the first paired scan, so an empty map stays at
+  // revision 0.
+  if (!map_.getStatus()) return;
+  const Eigen::AlignedBox3d before = map_.window();
+  const Eigen::Vector3d robot = pose_->head<3>();
+  mgg::MapChange change = map_.recenter(robot);
+  if (!overlap(before, map_.window())) {
+    // Nothing observed is left in the window: it is unobserved space, so
+    // the map waits for a scan again rather than reporting exhaustion.
+    merge(change, map_.reset(robot));
+    if (handed_) {
+      handed_.reset();
+      markInvalidated();
+    }
+  }
+  merge(undelivered_, change);
 }
 
 std::string DroneSelectorDriver::scanProblem() const {

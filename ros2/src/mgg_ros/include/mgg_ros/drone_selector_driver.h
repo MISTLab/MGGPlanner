@@ -15,7 +15,13 @@
 // wrong-frame scan never builds a hits-only map or certifies exhaustion.
 //
 // Odometry missing, in another frame or older than kSelectorOdometryStaleS
-// gives waiting_for_map; the tick then neither integrates nor selects.
+// gives waiting_for_map: the tick then neither integrates nor selects, and
+// answer() returns no goal (keeping the commitment). A rejected odometry
+// message holds until a valid one arrives.
+//
+// The window follows fresh odometry on every tick, scans or not. A move that
+// leaves nothing of the old window resets the map: it waits for a scan
+// again rather than reporting unobserved space as exhausted.
 //
 // Sessions: a request with a new session_id resets the selector's session
 // (commitment and retirements). The status carries the latest accepted
@@ -107,6 +113,13 @@ class DroneSelectorDriver {
 
   /// Why odometry is unusable at `now_ns`; empty when it is fresh.
   std::string odometryProblem(std::int64_t now_ns) const;
+  /// Why a request cannot be answered from the map now: odometry, then no
+  /// map data or a map change the selector has not cycled over; empty when
+  /// ready.
+  std::string readiness(std::int64_t now_ns) const;
+  /// Recentres the window on fresh odometry, scans or not. A move leaving
+  /// nothing of the old window resets the map, which then waits for a scan.
+  void followOdometry();
   /// Why no scan has been integrated: a rejected frame, then an unpaired
   /// scan, else no_scan.
   std::string scanProblem() const;
@@ -129,6 +142,8 @@ class DroneSelectorDriver {
   mutable std::mutex mutex_;
   mgg::RollingVoxelMap map_;
   mgg::DroneSelector selector_;
+  /// Map changes made since the selector's last cycle.
+  mgg::MapChange undelivered_;
 
   std::deque<QueuedPoints> points_;
   std::deque<QueuedOrigin> origins_;
