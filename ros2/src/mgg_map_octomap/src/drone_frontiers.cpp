@@ -9,11 +9,11 @@ namespace mgg {
 namespace {
 
 /// Queued work is merged into aligned chunks of this many voxels per axis,
-/// so overlapping grown boxes are reclassified once and `expired()` is
-/// checked at least every 512 voxels of reclassification.
+/// so overlapping grown boxes are reclassified once; reclassifying one chunk
+/// (at most 512 voxels) is the classification's atomic item.
 constexpr int kChunk = 8;
-/// Regrowth checks `expired()` at least every this many voxel operations.
-constexpr std::size_t kRegrowCheck = 512;
+/// The budget consults `expired()` once this many work units have run.
+constexpr std::size_t kCheckUnits = 512;
 /// Slack when converting box faces to voxel keys: faces computed from keys
 /// may be off by rounding.
 constexpr double kFaceTolerance = 1e-6;
@@ -93,42 +93,101 @@ DroneFrontiers::DroneFrontiers(int min_cluster_voxels, double max_extent_m)
 
 bool DroneFrontiers::Budget::stop() {
   if (out) return true;
-  if (since_check >= kRegrowCheck) {
+  if (since_check >= kCheckUnits) {
     since_check = 0;
     out = expired && expired();
   }
   return out;
 }
 
-void DroneFrontiers::enqueue(const MapInterface& map,
-                             const Eigen::AlignedBox3d& box) {
-  if (box.isEmpty() || !box.min().allFinite() || !box.max().allFinite())
-    return;
-  const double res = map.getResolution();
-  Eigen::Vector3i lo, hi;
-  for (int a = 0; a < 3; ++a) {
-    lo[a] = keyBelow(box.min()[a] / res + kFaceTolerance);
-    hi[a] = std::max(lo[a], keyBelow(box.max()[a] / res - kFaceTolerance));
-  }
-  // The one-voxel halo: a voxel across a face of the box may have lost or
-  // gained its only unknown neighbour.
-  lo.array() -= 1;
-  hi.array() += 1;
-  const VoxelKey c_lo = chunkOf(toKey(lo)), c_hi = chunkOf(toKey(hi));
-  for (int cx = c_lo.x; cx <= c_hi.x; ++cx)
-    for (int cy = c_lo.y; cy <= c_hi.y; ++cy)
-      for (int cz = c_lo.z; cz <= c_hi.z; ++cz) {
-        const Eigen::Vector3i chunk(cx, cy, cz);
-        const Eigen::Vector3i part_lo = lo.cwiseMax(chunk * kChunk);
-        const Eigen::Vector3i part_hi =
-            hi.cwiseMin(chunk * kChunk + Eigen::Vector3i::Constant(kChunk - 1));
-        auto [it, inserted] =
-            queue_.emplace(toKey(chunk), KeyBox{part_lo, part_hi});
-        if (!inserted) {
-          it->second.lo = it->second.lo.cwiseMin(part_lo);
-          it->second.hi = it->second.hi.cwiseMax(part_hi);
-        }
+bool DroneFrontiers::OrderLess::operator()(
+    const std::pair<double, VoxelKey>& a,
+    const std::pair<double, VoxelKey>& b) const {
+  if (a.first != b.first) return a.first < b.first;
+  return lexLess(a.second, b.second);
+}
+
+void DroneFrontiers::expandIntake(const MapInterface& map, Budget& budget) {
+  const std::optional<Eigen::AlignedBox3d> window = map.windowBounds();
+  const bool has_vehicle = window && !window->isEmpty();
+  const Eigen::Vector3d vehicle =
+      has_vehicle ? Eigen::Vector3d(window->center()) : Eigen::Vector3d::Zero();
+  while (!intake_.empty()) {
+    const KeyBox box = intake_.front();
+    const VoxelKey c_lo = chunkOf(toKey(box.lo)), c_hi = chunkOf(toKey(box.hi));
+    const std::int64_t nx = std::int64_t(c_hi.x) - c_lo.x + 1;
+    const std::int64_t ny = std::int64_t(c_hi.y) - c_lo.y + 1;
+    const std::int64_t nz = std::int64_t(c_hi.z) - c_lo.z + 1;
+    const std::size_t chunks = std::size_t(nx * ny * nz);
+    while (intake_pos_ < chunks) {
+      if (budget.stop()) return;
+      ++budget.since_check;
+      const std::int64_t i = std::int64_t(intake_pos_++);
+      const Eigen::Vector3i chunk(int(c_lo.x + i / (ny * nz)),
+                                  int(c_lo.y + (i / nz) % ny),
+                                  int(c_lo.z + i % nz));
+      const Eigen::Vector3i part_lo = box.lo.cwiseMax(chunk * kChunk);
+      const Eigen::Vector3i part_hi = box.hi.cwiseMin(
+          chunk * kChunk + Eigen::Vector3i::Constant(kChunk - 1));
+      const double priority =
+          has_vehicle ? cellsBox(part_lo, part_hi, resolution_)
+                            .squaredExteriorDistance(vehicle)
+                      : 0.0;
+      const VoxelKey key = toKey(chunk);
+      auto [it, inserted] =
+          queue_.emplace(key, Queued{KeyBox{part_lo, part_hi}, priority});
+      if (inserted) {
+        order_.emplace(priority, key);
+        continue;
       }
+      Queued& queued = it->second;
+      queued.box.lo = queued.box.lo.cwiseMin(part_lo);
+      queued.box.hi = queued.box.hi.cwiseMax(part_hi);
+      if (priority < queued.priority) {
+        order_.erase({queued.priority, key});
+        queued.priority = priority;
+        order_.emplace(priority, key);
+      }
+    }
+    intake_.pop_front();
+    intake_pos_ = 0;
+  }
+}
+
+void DroneFrontiers::classify(const MapInterface& map, Budget& budget) {
+  while (!order_.empty()) {
+    if (budget.stop()) return;
+    const VoxelKey chunk = order_.begin()->second;
+    order_.erase(order_.begin());
+    const auto queued = queue_.find(chunk);
+    const KeyBox box = queued->second.box;
+    queue_.erase(queued);
+    const Eigen::Vector3i size = box.hi - box.lo + Eigen::Vector3i::Ones();
+    budget.since_check += std::size_t(size.prod());
+    for (int x = box.lo.x(); x <= box.hi.x(); ++x)
+      for (int y = box.lo.y(); y <= box.hi.y(); ++y)
+        for (int z = box.lo.z(); z <= box.hi.z(); ++z) {
+          const VoxelKey k{x, y, z};
+          const bool now = isFrontier(map, k, resolution_);
+          const auto it = frontier_.find(k);
+          if (now && it == frontier_.end()) {
+            frontier_.emplace(k, 0);
+            release(k);
+            // A new voxel may join or bridge neighbouring components.
+            for (int dx = -1; dx <= 1; ++dx)
+              for (int dy = -1; dy <= 1; ++dy)
+                for (int dz = -1; dz <= 1; ++dz) {
+                  const auto n = frontier_.find({x + dx, y + dy, z + dz});
+                  if (n != frontier_.end()) markAffected(n->second);
+                }
+          } else if (!now && it != frontier_.end()) {
+            const uint64_t id = it->second;
+            frontier_.erase(it);
+            if (id == 0) claim(k);
+            markAffected(id);
+          }
+        }
+  }
 }
 
 void DroneFrontiers::release(const VoxelKey& key) {
@@ -154,14 +213,17 @@ void DroneFrontiers::markAffected(uint64_t id) {
 }
 
 void DroneFrontiers::abortBuilding() {
-  // Ids already matched go back to the pool for the rebuilt clusters.
-  for (std::size_t i = 0; i < building_->named; ++i)
-    retired_.emplace(building_->hashes[i], std::move(building_->clusters[i]));
-  // The partial component dissolves like any other: its voxels carry its id.
+  // Every member moves, so this is O(1). The partial component dissolves
+  // like any other: its voxels carry its id, and its named clusters (the
+  // prefix `hashes` covers) return their ids to the pool in budgeted steps.
+  Building& b = *building_;
   Component partial;
-  partial.voxels = std::move(building_->voxels);
-  partial.bounds = cellsBox(building_->lo, building_->hi, resolution_);
-  const uint64_t id = building_->id;
+  partial.clusters = std::move(b.clusters);
+  partial.hashes = std::move(b.hashes);
+  partial.parts = std::move(b.split_stack);
+  partial.voxels = std::move(b.voxels);
+  partial.bounds = cellsBox(b.lo, b.hi, resolution_);
+  const uint64_t id = b.id;
   building_.reset();
   components_[id] = std::move(partial);
   dissolving_.insert(id);
@@ -226,12 +288,22 @@ void DroneFrontiers::regrow(Budget& budget) {
     if (!dissolve_.empty()) {
       const uint64_t id = dissolve_.front();
       Component& component = components_.at(id);
-      // Its clusters go to the id pool, one step each (hashes are cached).
-      while (retire_pos_ < component.clusters.size()) {
+      // One step per leftover part (dropped), then per cluster: named ones
+      // return their ids to the pool (hashes are cached), the rest drop.
+      const std::size_t parts = component.parts.size();
+      while (retire_pos_ < parts + component.clusters.size()) {
         if (budget.stop()) return;
         ++budget.since_check;
-        retired_.emplace(component.hashes[retire_pos_],
-                         std::move(component.clusters[retire_pos_]));
+        if (retire_pos_ < parts) {
+          std::vector<VoxelKey>().swap(component.parts[retire_pos_]);
+        } else {
+          const std::size_t c = retire_pos_ - parts;
+          if (c < component.hashes.size())
+            retired_.emplace(component.hashes[c],
+                             std::move(component.clusters[c]));
+          else
+            component.clusters[c] = DroneCluster();
+        }
         ++retire_pos_;
       }
       while (dissolve_pos_ < component.voxels.size()) {
@@ -243,6 +315,7 @@ void DroneFrontiers::regrow(Budget& budget) {
         it->second = 0;
         release(k);
       }
+      // What is left to destroy is empty: O(1) per retired step above.
       components_.erase(id);
       dissolving_.erase(id);
       dissolve_.pop_front();
@@ -289,9 +362,15 @@ void DroneFrontiers::regrow(Budget& budget) {
         budget.since_check += c.voxels.size();
         const std::size_t hash = voxelsHash(c.voxels);
         auto [first, last] = retired_.equal_range(hash);
-        const auto same = std::find_if(first, last, [&](const auto& entry) {
-          return entry.second.voxels == c.voxels;
-        });
+        auto same = last;
+        for (auto it = first; it != last; ++it) {
+          if (it->second.voxels.size() != c.voxels.size()) continue;
+          budget.since_check += c.voxels.size();
+          if (it->second.voxels == c.voxels) {
+            same = it;
+            break;
+          }
+        }
         if (same != last) {
           c.id = same->second.id;
           retired_.erase(same);
@@ -322,11 +401,15 @@ void DroneFrontiers::regrow(Budget& budget) {
     }
     if (building_) continue;
 
-    // Nothing left: every seed is claimed (unassigned_chunks_ is empty), and
-    // retired clusters without an identical successor are gone.
+    // Every seed is claimed (unassigned_chunks_ is empty). Retired clusters
+    // without an identical successor are dropped, one step each.
     seeds_.clear();
     seed_pos_ = 0;
-    retired_.clear();
+    while (!retired_.empty()) {
+      if (budget.stop()) return;
+      ++budget.since_check;
+      retired_.erase(retired_.begin());
+    }
     return;
   }
 }
@@ -337,11 +420,29 @@ FrontierUpdate DroneFrontiers::update(const MapInterface& map,
                                       std::function<bool()> expired) {
   const double res = map.getResolution();
   const std::optional<Eigen::AlignedBox3d> window = map.windowBounds();
+  const auto grown = [&](const Eigen::AlignedBox3d& box) {
+    std::optional<KeyBox> out;
+    if (box.isEmpty() || !box.min().allFinite() || !box.max().allFinite())
+      return out;
+    Eigen::Vector3i lo, hi;
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = keyBelow(box.min()[a] / res + kFaceTolerance);
+      hi[a] = std::max(lo[a], keyBelow(box.max()[a] / res - kFaceTolerance));
+    }
+    // The one-voxel halo: a voxel across a face of the box may have lost
+    // or gained its only unknown neighbour.
+    out = KeyBox{lo - Eigen::Vector3i::Ones(), hi + Eigen::Vector3i::Ones()};
+    return out;
+  };
   if (change.everything || res != resolution_) {
     // Every voxel may have changed: start over from the window, if any.
+    // The one atomic O(state) item, as the map's own reset is O(window).
     frontier_.clear();
     components_.clear();
+    intake_.clear();
+    intake_pos_ = 0;
     queue_.clear();
+    order_.clear();
     dissolve_.clear();
     dissolving_.clear();
     retire_pos_ = 0;
@@ -352,72 +453,32 @@ FrontierUpdate DroneFrontiers::update(const MapInterface& map,
     building_.reset();
     retired_.clear();
     resolution_ = res;
-    if (window) enqueue(map, *window);
+    if (window)
+      if (const auto box = grown(*window)) intake_.push_back(*box);
   }
+  // The change is consumed now: one O(1) record per box, split into chunks
+  // later under the budget.
   if (!change.everything)
-    for (const Eigen::AlignedBox3d& box : change.boxes) enqueue(map, box);
+    for (const Eigen::AlignedBox3d& box : change.boxes)
+      if (const auto grown_box = grown(box)) intake_.push_back(*grown_box);
   map_revision_ = std::max(map_revision_, change.revision);
 
-  // Nearest to the vehicle first: the rolling window is centred on it.
-  std::vector<std::pair<VoxelKey, KeyBox>> work(queue_.begin(), queue_.end());
-  const bool has_vehicle = window && !window->isEmpty();
-  const Eigen::Vector3d vehicle =
-      has_vehicle ? Eigen::Vector3d(window->center()) : Eigen::Vector3d::Zero();
-  std::vector<std::pair<double, std::size_t>> order;
-  order.reserve(work.size());
-  for (std::size_t i = 0; i < work.size(); ++i) {
-    const double distance =
-        has_vehicle ? cellsBox(work[i].second.lo, work[i].second.hi, res)
-                          .squaredExteriorDistance(vehicle)
-                    : 0.0;
-    order.emplace_back(distance, i);
+  Budget budget{expired, false, kCheckUnits};
+  expandIntake(map, budget);
+  if (intake_.empty()) classify(map, budget);
+  if (intake_.empty() && order_.empty()) {
+    // Check once more before regrowth starts.
+    budget.since_check = std::max(budget.since_check, kCheckUnits);
+    regrow(budget);
   }
-  std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
-    if (a.first != b.first) return a.first < b.first;
-    return lexLess(work[a.second].first, work[b.second].first);
-  });
 
-  Budget budget{expired};
-  std::size_t done = 0;
-  for (; done < order.size(); ++done) {
-    if (expired && expired()) {
-      budget.out = true;
-      break;
-    }
-    const auto& [chunk, box] = work[order[done].second];
-    for (int x = box.lo.x(); x <= box.hi.x(); ++x)
-      for (int y = box.lo.y(); y <= box.hi.y(); ++y)
-        for (int z = box.lo.z(); z <= box.hi.z(); ++z) {
-          const VoxelKey k{x, y, z};
-          const bool now = isFrontier(map, k, res);
-          const auto it = frontier_.find(k);
-          if (now && it == frontier_.end()) {
-            frontier_.emplace(k, 0);
-            release(k);
-            // A new voxel may join or bridge neighbouring components.
-            for (int dx = -1; dx <= 1; ++dx)
-              for (int dy = -1; dy <= 1; ++dy)
-                for (int dz = -1; dz <= 1; ++dz) {
-                  const auto n = frontier_.find({x + dx, y + dy, z + dz});
-                  if (n != frontier_.end()) markAffected(n->second);
-                }
-          } else if (!now && it != frontier_.end()) {
-            const uint64_t id = it->second;
-            frontier_.erase(it);
-            if (id == 0) claim(k);
-            markAffected(id);
-          }
-        }
-    queue_.erase(chunk);
-  }
-  // Force a check before regrowth starts.
-  budget.since_check = kRegrowCheck;
-  regrow(budget);
-
+  // Result assembly: proportional to the FrontierUpdate returned.
   FrontierUpdate out;
   out.map_revision = map_revision_;
-  for (std::size_t i = done; i < order.size(); ++i) {
-    const KeyBox& box = work[order[i].second].second;
+  for (const KeyBox& box : intake_)
+    out.pending_regions.push_back(cellsBox(box.lo, box.hi, res));
+  for (const auto& entry : order_) {
+    const KeyBox& box = queue_.at(entry.second).box;
     out.pending_regions.push_back(cellsBox(box.lo, box.hi, res));
   }
   for (const uint64_t id : dissolve_)

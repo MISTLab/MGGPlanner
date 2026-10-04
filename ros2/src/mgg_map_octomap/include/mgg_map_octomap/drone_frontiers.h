@@ -10,17 +10,24 @@
 // `min_cluster_voxels` are dropped. Clusters whose voxels did not change keep
 // their ids.
 //
-// All work is sliced by `expired()`: it is checked before each reclassified
-// chunk of the grown boxes, nearest to the vehicle (the window centre) first,
-// and during regrowth before each step (retiring or naming one cluster,
-// splitting one part) and at least every 512 voxels. An expired budget does
-// no further work. Unfinished work stays queued for the next update. Its
-// regions are reported in `pending_regions`: the chunks still to classify,
-// the components being dissolved or built, and the chunks holding frontier
-// voxels not yet in any component. A component awaiting regrowth reports no
-// clusters until it is rebuilt, so a reported cluster is never stale outside
-// a pending region, and a finished component is never inside one because of
-// work elsewhere (C10).
+// All work is sliced by one budget per update. `expired()` is consulted
+// whenever 512 work units have run since the last check, and before any work
+// in an update. Each unit is one O(1) step (queueing one chunk, retiring or
+// dropping one cluster or part, dissolving, flooding or seeding one voxel),
+// or the voxel count of an atomic item. The atomic items are reclassifying
+// one 8^3-voxel chunk, splitting one part of a component (linear in that
+// part), and naming one cluster (at most (max_extent_m / resolution)^3
+// voxels). An expired budget does no further work. Unfinished work stays
+// queued for the next update, and chunks are reclassified nearest to the
+// vehicle (the window centre when they are queued) first.
+//
+// Pending work is reported in `pending_regions`:
+//   - boxes and chunks still to classify;
+//   - components being dissolved or built;
+//   - chunks holding frontier voxels not yet in any component.
+// A component awaiting regrowth reports no clusters until it is rebuilt.
+// So a reported cluster is never stale outside a pending region, and a
+// finished component is never inside one because of work elsewhere (C10).
 //
 // Frontier state changes only with observations. Space that scrolls back
 // into the window is unknown until a scan observes it; time alone never
@@ -37,8 +44,10 @@
 #include <deque>
 #include <functional>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -92,8 +101,11 @@ class DroneFrontiers {
   };
   struct Component {
     std::vector<DroneCluster> clusters;
-    /// voxelsHash of each cluster, cached for retirement.
+    /// voxelsHash of the clusters that have ids, a prefix of `clusters`.
+    /// Retirement returns these to the id pool and drops the rest.
     std::vector<std::size_t> hashes;
+    /// Split parts left over by a cancelled build, dropped at retirement.
+    std::vector<std::vector<VoxelKey>> parts;
     std::vector<VoxelKey> voxels;
     Eigen::AlignedBox3d bounds;
   };
@@ -114,13 +126,29 @@ class DroneFrontiers {
   struct Budget {
     const std::function<bool()>& expired;
     bool out = false;
-    std::size_t since_check = 0;
+    /// Work units since the last check; starts due, so an update checks
+    /// before its first unit.
+    std::size_t since_check;
     bool stop();
   };
+  /// A chunk awaiting reclassification: the box to do in it, and its
+  /// priority (squared distance to the vehicle when it was queued).
+  struct Queued {
+    KeyBox box;
+    double priority = 0.0;
+  };
+  struct OrderLess {
+    bool operator()(const std::pair<double, VoxelKey>& a,
+                    const std::pair<double, VoxelKey>& b) const;
+  };
 
-  void enqueue(const MapInterface& map, const Eigen::AlignedBox3d& box);
+  /// Queues the chunks of the front intake boxes, one unit per chunk.
+  void expandIntake(const MapInterface& map, Budget& budget);
+  /// Reclassifies queued chunks, nearest first, one atomic item per chunk.
+  void classify(const MapInterface& map, Budget& budget);
   /// The component `id` lost a voxel or touches a new one: it is regrown.
   void markAffected(uint64_t id);
+  /// O(1): the build in progress becomes a component to dissolve.
   void abortBuilding();
   /// Runs queued regrowth until done or out of budget.
   void regrow(Budget& budget);
@@ -143,12 +171,19 @@ class DroneFrontiers {
   /// Frontier voxel -> its component (0 while awaiting regrowth).
   std::unordered_map<VoxelKey, uint64_t, VoxelKeyHash> frontier_;
   std::unordered_map<uint64_t, Component> components_;
-  /// Pending reclassification: aligned chunk -> the box still to do in it.
-  std::unordered_map<VoxelKey, KeyBox, VoxelKeyHash> queue_;
+  /// Grown change boxes not yet split into chunks; `intake_pos_` chunks of
+  /// the front box are queued.
+  std::deque<KeyBox> intake_;
+  std::size_t intake_pos_ = 0;
+  /// Pending reclassification: aligned chunk -> its box and priority, and
+  /// the same chunks ordered by priority.
+  std::unordered_map<VoxelKey, Queued, VoxelKeyHash> queue_;
+  std::set<std::pair<double, VoxelKey>, OrderLess> order_;
   /// Components whose voxels are being returned to the seeds, in order.
   std::deque<uint64_t> dissolve_;
   std::unordered_set<uint64_t> dissolving_;
-  /// Progress through the front component: clusters retired, then voxels.
+  /// Progress through the front component: parts dropped and clusters
+  /// retired (one index over both), then voxels dissolved.
   std::size_t retire_pos_ = 0;
   std::size_t dissolve_pos_ = 0;
   /// Voxels that were unassigned when queued; entries may be stale.

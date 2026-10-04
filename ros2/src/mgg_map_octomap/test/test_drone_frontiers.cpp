@@ -12,6 +12,7 @@
 #include <functional>
 #include <random>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -46,11 +47,32 @@ struct DroneFrontiersTestAccess {
   static std::vector<std::size_t> progress(const DroneFrontiers& f) {
     std::vector<std::size_t> p = regrowth(f);
     p.insert(p.end(), {f.frontier_.size(), f.components_.size(),
-                       f.queue_.size(), f.dissolve_.size(), f.seeds_.size(),
+                       f.intake_.size(), f.intake_pos_, f.queue_.size(),
+                       f.order_.size(), f.dissolve_.size(), f.seeds_.size(),
                        f.unassigned_chunks_.size()});
     return p;
   }
-  static std::size_t queued(const DroneFrontiers& f) { return f.queue_.size(); }
+  /// No change box or chunk is left to classify.
+  static bool classificationDone(const DroneFrontiers& f) {
+    return f.intake_.empty() && f.order_.empty();
+  }
+  /// A build has named some, not all, of its clusters.
+  static bool midNaming(const DroneFrontiers& f) {
+    return f.building_ && f.building_->named > 0 &&
+           f.building_->named < f.building_->clusters.size();
+  }
+  static bool building(const DroneFrontiers& f) {
+    return f.building_.has_value();
+  }
+  static std::size_t named(const DroneFrontiers& f) {
+    return f.building_ ? f.building_->named : 0;
+  }
+  static std::size_t retired(const DroneFrontiers& f) {
+    return f.retired_.size();
+  }
+  static std::size_t dissolving(const DroneFrontiers& f) {
+    return f.dissolve_.size();
+  }
 };
 }  // namespace mgg
 
@@ -395,27 +417,26 @@ TEST(DroneFrontiers, RegrowthResumes) {
     return false;
   };
 
-  // Observe f1's only unknown neighbour. An expired update only queues it.
+  // Observe f1's only unknown neighbour, with a budget that lasts exactly
+  // through classification: regrowth, from retiring the dissolved
+  // component's clusters on, does nothing.
   MapChange change = map.insertScan({centre({22, -1, 12}, res)},
                                     centre({22, 5, 12}, res), robot);
-  frontiers.update(map, change, 0.0, [] { return true; });
-  change = MapChange{};
-  // A budget that lasts exactly through classification: regrowth, from
-  // retiring the dissolved component's clusters on, does nothing.
   {
-    const std::size_t chunks = mgg::DroneFrontiersTestAccess::queued(frontiers);
-    ASSERT_GT(chunks, 0u);
     const auto before = mgg::DroneFrontiersTestAccess::regrowth(frontiers);
     std::size_t budget_calls = 0;
     const FrontierUpdate classified =
-        frontiers.update(map, MapChange{}, 0.0,
-                         [&] { return budget_calls++ >= chunks; });
-    EXPECT_EQ(budget_calls, chunks + 1);
-    EXPECT_EQ(mgg::DroneFrontiersTestAccess::queued(frontiers), 0u);
+        frontiers.update(map, change, 0.0, [&] {
+          ++budget_calls;
+          return mgg::DroneFrontiersTestAccess::classificationDone(frontiers);
+        });
+    EXPECT_GE(budget_calls, 2u);
+    EXPECT_TRUE(mgg::DroneFrontiersTestAccess::classificationDone(frontiers));
     EXPECT_EQ(mgg::DroneFrontiersTestAccess::regrowth(frontiers), before);
     EXPECT_FALSE(classified.complete);
     EXPECT_FALSE(contains(classified.clusters, f1));
   }
+  change = MapChange{};
   int incomplete_updates = 0;
   bool second_observed = false;
   for (int i = 0; i < 1000; ++i) {
@@ -529,6 +550,73 @@ TEST(DroneFrontiers, FinishedComponentNotPending) {
   EXPECT_TRUE(a_done_while_b_pending);
   ASSERT_TRUE(update.complete);
   EXPECT_EQ(clusterSets(update), referenceClusters(map));
+}
+
+// A scan that changes the component being built while it is naming its
+// clusters cancels the build in O(1): the clusters it already named return
+// their ids to the pool later, through the budgeted retirement steps, and
+// the rebuilt clusters keep their ids.
+TEST(DroneFrontiers, CancelledBuildRetiresUnderBudget) {
+  using Access = mgg::DroneFrontiersTestAccess;
+  RollingVoxelMap map(droneWindowParams());
+  const double res = map.getResolution();
+  const Eigen::Vector3d robot(0.1, 0.1, 1.1);
+  DroneFrontiers frontiers;
+  FrontierUpdate update;
+  for (int y = 0; y <= 14; ++y)
+    for (int z = 5; z <= 19; ++z)
+      update = frontiers.update(
+          map,
+          map.insertScan({centre({45, y, z}, res)}, centre({0, y, z}, res),
+                         robot),
+          0.0, never());
+  ASSERT_TRUE(update.complete);
+  std::map<std::vector<Key>, uint64_t> original_ids;
+  for (const DroneCluster& c : update.clusters) {
+    std::vector<Key> voxels;
+    for (const auto& v : c.voxels) voxels.push_back(toKey(v));
+    original_ids.emplace(voxels, c.id);
+  }
+  ASSERT_GE(original_ids.size(), 2u);
+
+  // Observe f1's only unknown neighbour, and pause the rebuild of the
+  // block's component once it has named some, not all, of its clusters.
+  update = frontiers.update(
+      map,
+      map.insertScan({centre({22, -1, 12}, res)}, centre({22, 5, 12}, res),
+                     robot),
+      0.1, [&] { return Access::midNaming(frontiers); });
+  ASSERT_TRUE(Access::midNaming(frontiers));
+  const std::size_t retired_before = Access::retired(frontiers);
+  ASSERT_GT(Access::named(frontiers), 0u);
+
+  // Observe f2's only unknown neighbour: classification changes the
+  // component being built, and the budget expires before regrowth.
+  const MapChange change = map.insertScan(
+      {centre({10, 15, 12}, res)}, centre({10, 8, 12}, res), robot);
+  update = frontiers.update(map, change, 0.2, [&] {
+    return Access::classificationDone(frontiers);
+  });
+  EXPECT_TRUE(Access::classificationDone(frontiers));
+  EXPECT_FALSE(Access::building(frontiers));
+  EXPECT_GE(Access::dissolving(frontiers), 1u);
+  // Deferred: the named clusters are not back in the pool yet.
+  EXPECT_EQ(Access::retired(frontiers), retired_before);
+  EXPECT_FALSE(update.complete);
+
+  update = frontiers.update(map, MapChange{}, 0.3, never());
+  ASSERT_TRUE(update.complete);
+  EXPECT_EQ(clusterSets(update), referenceClusters(map));
+  std::size_t unchanged = 0;
+  for (const DroneCluster& c : update.clusters) {
+    std::vector<Key> voxels;
+    for (const auto& v : c.voxels) voxels.push_back(toKey(v));
+    const auto found = original_ids.find(voxels);
+    if (found == original_ids.end()) continue;
+    ++unchanged;
+    EXPECT_EQ(c.id, found->second);
+  }
+  EXPECT_GT(unchanged, 0u);
 }
 
 }  // namespace
