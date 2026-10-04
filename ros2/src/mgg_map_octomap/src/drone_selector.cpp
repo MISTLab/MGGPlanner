@@ -16,6 +16,9 @@ constexpr double kViewpointRadiusM = 4.5;
 /// time, plus the slack, jumped (teleop, odometry reset).
 constexpr double kPoseJumpSpeedFactor = 2.0;
 constexpr double kPoseJumpSlackM = 1.0;
+/// Rays one cluster's gain work may take per turn before the next cluster
+/// needing work gets its turn.
+constexpr int kEntrySliceRays = 64;
 
 VoxelKey toKey(const Eigen::Vector3i& v) { return {v.x(), v.y(), v.z()}; }
 
@@ -62,16 +65,17 @@ SelectorReport DroneSelector::cycle(const MapInterface& map,
 
   applyChange(change);
   checkCommitment(map, at);
+  revalidateCommitment(map, stop);
   const bool frontiers_first = frontiers_first_;
   frontiers_first_ = !frontiers_first_;
-  if (!frontiers_first) work(map, at, stop);
+  if (!frontiers_first) work(map, stop);
   const FrontierUpdate update = frontiers_.update(map, change, now_s, stop);
   frontier_pending_ = update.pending_regions;
   frontier_complete_ = update.complete;
   map_revision_ = update.map_revision;
   syncClusters(update);
   // Leftover budget goes to the clusters this update reported.
-  work(map, at, stop);
+  work(map, stop);
   pruneRetired();
   checkCommitment(map, at);
 
@@ -106,12 +110,14 @@ SelectorAnswer DroneSelector::answer(const MapInterface& map,
       const Eigen::Vector3d endpoint = outgoing.state.head<3>();
       if (const Candidate* next = best(map, outgoing.state, &endpoint))
         commit(next->view);
-    } else if (!commitment_) {
+    } else if (!commitment_ || !certified(map)) {
+      // An unverified commitment is withheld, and never blocks a verified
+      // goal elsewhere (C10): that goal replaces it.
       if (const Candidate* next = best(map, pose, nullptr)) commit(next->view);
     }
   }
   SelectorAnswer result;
-  if (commitment_) {
+  if (commitment_ && certified(map)) {
     result.goal = commitment_->view;
     result.goal_id = commitment_->goal_id;
   }
@@ -239,34 +245,49 @@ void DroneSelector::removeEntry(std::map<uint64_t, Entry>::iterator it) {
   entries_.erase(it);
 }
 
-void DroneSelector::work(const MapInterface& map, const StateVec& pose,
+void DroneSelector::work(const MapInterface& map,
                          const std::function<bool()>& stop) {
-  std::vector<std::pair<double, Entry*>> order;
-  for (auto& [id, entry] : entries_) {
-    bool pending = entry.regenerate;
-    for (const Candidate& c : entry.candidates)
-      pending = pending || !c.gain.complete();
-    if (!pending) continue;
-    const bool committed = commitment_ && commitment_->view.cluster_id == id;
-    order.emplace_back(committed ? -1.0
-                                 : entry.cluster.bounds.squaredExteriorDistance(
-                                       Eigen::Vector3d(pose.head<3>())),
-                       &entry);
-  }
-  std::stable_sort(
-      order.begin(), order.end(),
-      [](const auto& a, const auto& b) { return a.first < b.first; });
-  for (auto& [priority, entry] : order) {
-    if (entry->regenerate) {
-      if (stop()) return;
-      generate(map, *entry);
-    }
-    for (Candidate& c : entry->candidates) {
-      if (c.gain.complete()) continue;
-      if (!c.gain.advance(map, params_.viewpoint, stop)) return;
-      c.view.gain = c.gain.visible();
+  // Rounds over the clusters needing work, from a rotating cursor, one
+  // bounded slice each: a cluster whose work a change keeps restarting
+  // cannot starve the others.
+  for (bool any = true; any;) {
+    any = false;
+    auto it = entries_.lower_bound(work_cursor_);
+    for (std::size_t n = 0; n < entries_.size(); ++n, ++it) {
+      if (it == entries_.end()) it = entries_.begin();
+      if (!needsWork(it->second)) continue;
+      any = true;
+      work_cursor_ = it->first + 1;
+      if (!slice(map, it->second, stop)) return;
     }
   }
+}
+
+bool DroneSelector::slice(const MapInterface& map, Entry& entry,
+                          const std::function<bool()>& stop) {
+  if (entry.regenerate) {
+    if (stop()) return false;
+    generate(map, entry);
+  }
+  int rays = 0;
+  bool out = false;
+  const std::function<bool()> slice_stop = [&] {
+    if (stop()) out = true;
+    return out || ++rays > kEntrySliceRays;
+  };
+  for (Candidate& c : entry.candidates) {
+    if (c.gain.complete()) continue;
+    if (!c.gain.advance(map, params_.viewpoint, slice_stop)) return !out;
+    c.view.gain = c.gain.visible();
+  }
+  return true;
+}
+
+bool DroneSelector::needsWork(const Entry& entry) {
+  if (entry.regenerate) return true;
+  for (const Candidate& c : entry.candidates)
+    if (!c.gain.complete()) return true;
+  return false;
 }
 
 void DroneSelector::generate(const MapInterface& map, Entry& entry) {
@@ -365,6 +386,50 @@ void DroneSelector::checkCommitment(const MapInterface& map,
   }
 }
 
+const DroneSelector::Candidate* DroneSelector::committedCandidate() const {
+  if (!commitment_) return nullptr;
+  const auto it = entries_.find(commitment_->view.cluster_id);
+  if (it == entries_.end()) return nullptr;
+  for (const Candidate& c : it->second.candidates)
+    if (sameState(c.view.state, commitment_->view.state)) return &c;
+  return nullptr;
+}
+
+void DroneSelector::revalidateCommitment(const MapInterface& map,
+                                         const std::function<bool()>& stop) {
+  if (!commitment_) return;
+  Entry& entry = entries_.at(commitment_->view.cluster_id);
+  if (entry.regenerate) {
+    if (stop()) return;
+    generate(map, entry);
+  }
+  const auto found = std::find_if(
+      entry.candidates.begin(), entry.candidates.end(),
+      [&](const Candidate& c) {
+        return sameState(c.view.state, commitment_->view.state);
+      });
+  if (found == entry.candidates.end()) {
+    // Regeneration no longer admits the viewpoint.
+    commitment_.reset();
+    return;
+  }
+  Candidate* c = &*found;
+  // One verified visible voxel is enough to keep the commitment; ranking
+  // still waits for the complete gain.
+  if (c->gain.visible() > 0) return;
+  const bool complete = c->gain.advance(
+      map, params_.viewpoint, [&] { return c->gain.visible() > 0 || stop(); });
+  if (complete) c->view.gain = c->gain.visible();
+  if (complete && c->gain.visible() <= 0) commitment_.reset();
+}
+
+bool DroneSelector::certified(const MapInterface& map) const {
+  const Candidate* c = committedCandidate();
+  return c && c->gain.visible() > 0 && !dependsOnPending(c->view.dependency) &&
+         !excluded(c->view.state.head<3>()) &&
+         map.getVoxelStatus(c->view.state.head<3>()) == VoxelStatus::kFree;
+}
+
 void DroneSelector::commit(const DroneViewpoint& view) {
   commitment_ = Commitment{view, ++last_goal_id_};
 }
@@ -438,19 +503,23 @@ SelectorReport DroneSelector::report(const MapInterface& map,
   }
   r.complete = frontier_complete_ && !work_left;
   r.empty_cycles = empty_cycles_;
-  if (commitment_) {
+  const bool committed = commitment_ && certified(map);
+  if (committed) {
     r.goal_id = commitment_->goal_id;
     r.commitment = commitment_->view;
   }
   if (!pose_hold_.empty()) {
     r.status = LocalStatus::kWaitingForMap;
     r.reason = pose_hold_;
-  } else if (commitment_) {
+  } else if (committed) {
     r.status = LocalStatus::kMoving;
     r.reason = "committed";
   } else if (best(map, pose, nullptr)) {
     r.status = LocalStatus::kMoving;
     r.reason = "candidate";
+  } else if (commitment_) {
+    r.status = LocalStatus::kWaitingForMap;
+    r.reason = "commitment_unverified";
   } else if (!r.complete) {
     r.status = LocalStatus::kWaitingForMap;
     r.reason = "pending";

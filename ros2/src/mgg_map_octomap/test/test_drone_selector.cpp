@@ -302,31 +302,88 @@ TEST(DroneSelector, Pending) {
   ASSERT_TRUE(after.goal);
   EXPECT_EQ(after.goal->state, probed.goal->state);
   EXPECT_EQ(after.report.status, LocalStatus::kMoving);
+  const StateVec A = after.goal->state;
+
+  // The committed goal is withheld while its own dependency is pending,
+  // and comes back unchanged once the work is done.
+  const SelectorReport held =
+      selector.cycle(map, above, kStart, clock.advance(0.1), checks(0));
+  EXPECT_FALSE(held.commitment);
+  EXPECT_EQ(held.goal_id, 0u);
+  EXPECT_EQ(held.status, LocalStatus::kWaitingForMap);
+  const SelectorAnswer withheld =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  EXPECT_FALSE(withheld.goal);
+  EXPECT_EQ(withheld.goal_id, 0u);
+  EXPECT_EQ(withheld.report.status, LocalStatus::kWaitingForMap);
+  selector.cycle(map, none(map), kStart, clock.advance(0.1), unlimited());
+  const SelectorAnswer resumed =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(resumed.goal);
+  EXPECT_EQ(resumed.goal->state, A);
+  EXPECT_EQ(resumed.goal_id, after.goal_id);
+
+  // A new obstacle 0.4 m from the committed goal, inside its 1 m dwell
+  // clearance, with the goal voxel still free: the goal is withheld while
+  // unchecked and dropped as soon as its admission is checked again.
+  const Eigen::Vector3d goal = A.head<3>();
+  const Eigen::Vector3d obstacle_at = goal + Eigen::Vector3d(0.5, 0.1, 0.0);
+  const MapChange obstacle = map.insertScan(
+      std::vector<Eigen::Vector3d>{obstacle_at},
+      obstacle_at - Eigen::Vector3d(0, 0, 1.0), kWindowCentre);
+  ASSERT_EQ(map.getVoxelStatus(obstacle_at), VoxelStatus::kOccupied);
+  ASSERT_EQ(map.getVoxelStatus(goal), VoxelStatus::kFree);
+  const SelectorReport unchecked =
+      selector.cycle(map, obstacle, kStart, clock.advance(0.1), checks(0));
+  EXPECT_FALSE(unchecked.commitment);
+  EXPECT_NE(unchecked.status, LocalStatus::kMoving);
+  const SelectorAnswer unchecked_answer =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  EXPECT_FALSE(unchecked_answer.goal);
+  EXPECT_EQ(unchecked_answer.report.status, LocalStatus::kWaitingForMap);
+  const SelectorReport checked =
+      selector.cycle(map, none(map), kStart, clock.advance(0.1), unlimited());
+  EXPECT_FALSE(checked.commitment);
+  const SelectorAnswer replaced =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(replaced.goal);
+  EXPECT_NE(replaced.goal->state, A);
+  EXPECT_EQ(replaced.goal_id, after.goal_id + 1);
 }
 
-TEST(DroneSelector, PendingElsewhere) {
-  RollingVoxelMap map(selectorWindow());
-  observe(map, Room{});
-  const StateVec near_b(-3.1, 0.1, 1.5, M_PI);
-
-  // B: the goal without any pending work.
+/// B: the goal from `pose` without any pending work, in a room whose only
+/// door is B when A would otherwise win.
+StateVec controlB(const StateVec& pose, const Room& control_room) {
+  RollingVoxelMap control_map(selectorWindow());
+  observe(control_map, control_room);
   DroneSelector control(selectorParams());
   TestClock control_clock;
-  settle(control, map, near_b, control_clock);
+  settle(control, control_map, pose, control_clock);
   const SelectorAnswer control_answer =
-      control.answer(map, near_b, false, control_clock.advance(0.1));
-  ASSERT_TRUE(control_answer.goal);
-  const StateVec B = control_answer.goal->state;
+      control.answer(control_map, pose, false, control_clock.advance(0.1));
+  EXPECT_TRUE(control_answer.goal);
+  return control_answer.goal ? control_answer.goal->state
+                             : StateVec::Constant(NAN);
+}
+
+/// R, beyond door A, is re-dirtied every cycle beyond the budget. It
+/// reaches every viewpoint dependency of A (they extend past x = 7.4), so
+/// A's evaluations restart every cycle and are skipped, but not A's 8^3
+/// chunk (x < 6.4), so cluster A stays reported. B's viewpoint
+/// dependencies end before x = 4.8. B's floor changes once, so B must be
+/// re-evaluated under the same overload.
+void overloadElsewhere(const StateVec& pose, const Room& control_room) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+
+  const StateVec B = controlB(pose, control_room);
   EXPECT_LT(B.x(), -1.0);
 
   DroneSelector selector(selectorParams());
   TestClock clock;
-  settle(selector, map, near_b, clock);
-  // R holds door A and is re-dirtied every cycle beyond the budget; B's
-  // viewpoint dependencies end before x = 4.8, R's halo. B's floor changes
-  // once, so B must be re-evaluated under the same overload.
-  const Eigen::AlignedBox3d region_r(Eigen::Vector3d(5.0, -9.8, -4.2),
-                                     Eigen::Vector3d(9.8, 9.8, 7.6));
+  settle(selector, map, pose, clock);
+  const Eigen::AlignedBox3d region_r(Eigen::Vector3d(6.6, -9.8, -4.2),
+                                     Eigen::Vector3d(14.0, 9.8, 7.6));
   const Eigen::AlignedBox3d b_floor(Eigen::Vector3d(-5.0, -1.0, -0.2),
                                     Eigen::Vector3d(-4.0, 1.0, 0.0));
   int no_local_target_count_over_20_cycles = 0;
@@ -336,7 +393,7 @@ TEST(DroneSelector, PendingElsewhere) {
     change.boxes.push_back(region_r);
     if (i == 0) change.boxes.push_back(b_floor);
     const SelectorReport report =
-        selector.cycle(map, change, near_b, clock.advance(0.1), checks(150));
+        selector.cycle(map, change, pose, clock.advance(0.1), checks(300));
     if (report.status == LocalStatus::kNoLocalTarget)
       ++no_local_target_count_over_20_cycles;
     if (report.status == LocalStatus::kWaitingForMap) waited = true;
@@ -344,12 +401,60 @@ TEST(DroneSelector, PendingElsewhere) {
   }
   EXPECT_TRUE(waited);  // B was unavailable while being re-evaluated.
   const SelectorAnswer answer =
-      selector.answer(map, near_b, false, clock.advance(0.1));
+      selector.answer(map, pose, false, clock.advance(0.1));
   ASSERT_TRUE(answer.goal);
   EXPECT_EQ(answer.goal->state, B);
   EXPECT_EQ(answer.report.status, LocalStatus::kMoving);
   EXPECT_FALSE(answer.report.complete);
   EXPECT_EQ(no_local_target_count_over_20_cycles, 0);
+}
+
+/// Nearer cluster A (5.5 m) than B (6.1 m), and 1.1 m from A's best
+/// viewpoint: beyond the arrival radius.
+const StateVec kNearA(0.3, 0.1, 1.5, 0.0);
+
+TEST(DroneSelector, PendingElsewhere) {
+  // Nearer B: B's work comes first by any order.
+  {
+    SCOPED_TRACE("near B");
+    overloadElsewhere(StateVec(-3.1, 0.1, 1.5, M_PI), Room{});
+  }
+  // Nearer A: A's work, restarted by R every cycle and larger than the
+  // budget, must not starve B's.
+  {
+    SCOPED_TRACE("near A");
+    overloadElsewhere(kNearA, Room{false, true});
+  }
+
+  // Committed to A, whose own dependency is left pending: the unverified
+  // commitment is withheld and B, clear of the pending region, replaces it.
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kNearA, clock);
+  const SelectorAnswer committed =
+      selector.answer(map, kNearA, false, clock.advance(0.1));
+  ASSERT_TRUE(committed.goal);
+  EXPECT_LT((committed.goal->state - kExpectedA).norm(), 1e-9);
+  EXPECT_GT(distance(committed.goal->state, kNearA), 1.0);
+  // Just above A's dependencies (top z = 7.5) and east of B's (x < 4.6):
+  // only the one-voxel halo, left pending, reaches A's.
+  const double top = committed.goal->dependency.max().z();
+  MapChange above = none(map);
+  above.boxes.emplace_back(Eigen::Vector3d(4.8, -9, top + 0.1),
+                           Eigen::Vector3d(9, 9, top + 0.3));
+  const SelectorReport pending_a =
+      selector.cycle(map, above, kNearA, clock.advance(0.1), checks(0));
+  EXPECT_FALSE(pending_a.complete);
+  EXPECT_FALSE(pending_a.commitment);
+  EXPECT_EQ(pending_a.status, LocalStatus::kMoving);
+  const SelectorAnswer replaced =
+      selector.answer(map, kNearA, false, clock.advance(0.1));
+  ASSERT_TRUE(replaced.goal);
+  EXPECT_EQ(replaced.goal->state, controlB(kNearA, Room{false, true}));
+  EXPECT_EQ(replaced.goal_id, committed.goal_id + 1);
+  EXPECT_EQ(replaced.report.status, LocalStatus::kMoving);
 }
 
 TEST(DroneSelector, PoseJump) {

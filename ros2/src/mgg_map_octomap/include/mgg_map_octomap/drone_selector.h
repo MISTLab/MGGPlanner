@@ -4,13 +4,20 @@
 // and the adapter decide trajectory feasibility.
 //
 // cycle() is the timer cycle. Its budget `expired` covers frontier,
-// candidate and gain work; the driver builds it from `deadline_ms`. Cycles
-// alternate which of frontier work and candidate/gain work runs first, so
-// neither starves the other under sustained overload (C10). Unfinished gain
+// candidate and gain work; the driver builds it from `deadline_ms`. The
+// commitment is revalidated first. Cycles then alternate which of frontier
+// work and candidate/gain work runs first, and candidate/gain work visits
+// the clusters round robin in bounded slices, so under sustained overload
+// no kind of work and no cluster starves another (C10). Unfinished gain
 // evaluations persist across cycles and are never ranked.
 //
-// answer() serves a request from cached work only. A valid commitment is
-// returned unchanged: a better score never replaces it. A continuation
+// answer() serves a request from cached work only. A certified commitment
+// is returned unchanged: a better score never replaces it. Certified means
+// its viewpoint is still admitted, sees at least one verified frontier
+// voxel, and its dependency has no pending map work. An uncertified
+// commitment is withheld (no goal) while its checks are pending, is
+// dropped as soon as they fail, and is replaced when a certified goal
+// exists elsewhere (C10). A continuation
 // within `handover_distance_m` of the committed goal retires it and scores
 // from its endpoint and yaw, excluding its cluster and endpoints within
 // `retire_radius_m` (EGO_NO_REPLAN_M, adapters/ego_route.py). Arrival within
@@ -70,8 +77,9 @@ struct SelectorReport {
   int empty_cycles = 0;
   /// No frontier, candidate or gain work is pending.
   bool complete = false;
-  /// The commitment's goal id; 0 without one.
+  /// The certified commitment's goal id; 0 without one.
   uint64_t goal_id = 0;
+  /// Set only while the commitment is certified.
   std::optional<DroneViewpoint> commitment;
 };
 
@@ -122,15 +130,25 @@ class DroneSelector {
   void syncClusters(const FrontierUpdate& update);
   void addEntry(const DroneCluster& cluster);
   void removeEntry(std::map<uint64_t, Entry>::iterator it);
-  /// Candidate and gain work, the commitment's cluster first, then nearest.
-  void work(const MapInterface& map, const StateVec& pose,
-            const std::function<bool()>& stop);
+  /// Candidate and gain work over the clusters, round robin.
+  void work(const MapInterface& map, const std::function<bool()>& stop);
+  /// One cluster's turn: regeneration, then at most kEntrySliceRays rays of
+  /// gain. False once the budget has expired.
+  bool slice(const MapInterface& map, Entry& entry,
+             const std::function<bool()>& stop);
+  static bool needsWork(const Entry& entry);
   void generate(const MapInterface& map, Entry& entry);
   void recount(Entry& entry);
   void retire(Entry& entry);
   void pruneRetired();
   /// Drops an invalid commitment; retires one the pose has arrived at.
   void checkCommitment(const MapInterface& map, const StateVec& pose);
+  /// The commitment's own checks, first in every cycle: regeneration of its
+  /// cluster and gain until one visible voxel is verified.
+  void revalidateCommitment(const MapInterface& map,
+                            const std::function<bool()>& stop);
+  const Candidate* committedCandidate() const;
+  bool certified(const MapInterface& map) const;
   void commit(const DroneViewpoint& view);
   /// The best ranked viewpoint scored from `from`, or null. A continuation
   /// passes the `outgoing` endpoint, whose surroundings are excluded.
@@ -158,6 +176,8 @@ class DroneSelector {
   uint64_t last_goal_id_ = 0;
   int empty_cycles_ = 0;
   bool frontiers_first_ = true;
+  /// The cluster id the next round of candidate/gain work starts from.
+  uint64_t work_cursor_ = 0;
   std::optional<StateVec> last_pose_;
   double last_time_s_ = 0.0;
   /// Set when a request saw a pose jump or an invalid pose: no goal until
