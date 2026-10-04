@@ -42,7 +42,8 @@ class PciIdentity : public testing::Test {
           res->status = Planner::Response::FORWARD;
           if (!empty_first || requests.size() != 1) {
             geometry_msgs::msg::Pose pose;
-            pose.position.x = 3.0;
+            pose.position.x = vertical_goal ? 0.0 : 3.0;
+            pose.position.z = vertical_goal ? goal_height : 0.0;
             pose.orientation.w = 1.0;
             res->path.push_back(pose);
           }
@@ -100,6 +101,16 @@ class PciIdentity : public testing::Test {
     return req;
   }
 
+  void publishOdometry() {
+    auto publisher = peer->create_publisher<nav_msgs::msg::Odometry>("odometry", 10);
+    nav_msgs::msg::Odometry odom;
+    odom.pose.pose.orientation.w = 1.0;
+    for (int n = 0; n < 10; ++n) {
+      publisher->publish(odom);
+      std::this_thread::sleep_for(20ms);
+    }
+  }
+
   bool wait(const std::function<bool()>& predicate) {
     std::unique_lock<std::mutex> lock(mutex);
     return changed.wait_for(lock, 4s, predicate);
@@ -118,12 +129,56 @@ class PciIdentity : public testing::Test {
   std::thread spinner;
   std::mutex mutex;
   std::condition_variable changed;
+  bool vertical_goal = false;
+  double goal_height = 2.0;
   bool delay_first = false, release = false, empty_first = false, wrong_session = false;
   std::vector<Planner::Request> requests;
   std::vector<mgg_msgs::msg::IdentifiedPath> identified;
   std::vector<nav_msgs::msg::Path> paths;
   std::vector<nlohmann::json> statuses;
 };
+
+TEST_F(PciIdentity, VerticalProgress) {
+  publishOdometry();
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    vertical_goal = true;
+  }
+  auto reply = trigger->async_send_request(request());
+  ASSERT_EQ(reply.wait_for(4s), std::future_status::ready);
+  ASSERT_TRUE(wait([&] { return !identified.empty() && !paths.empty(); }));
+  std::lock_guard<std::mutex> lock(mutex);
+  EXPECT_DOUBLE_EQ(identified.back().poses.back().pose.position.z, 2.0);
+}
+
+TEST_F(PciIdentity, SmallVerticalGoalDoesNotMakeProgress) {
+  publishOdometry();
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    vertical_goal = true;
+    goal_height = 0.1;
+  }
+  auto reply = trigger->async_send_request(request());
+  ASSERT_EQ(reply.wait_for(4s), std::future_status::ready);
+  ASSERT_TRUE(wait([&] { return requests.size() >= 2; }));
+  std::lock_guard<std::mutex> lock(mutex);
+  EXPECT_TRUE(identified.empty());
+  EXPECT_TRUE(paths.empty());
+}
+
+TEST_F(PciIdentity, LegacyVerticalGoalDoesNotMakeProgress) {
+  publishOdometry();
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    vertical_goal = true;
+  }
+  auto reply = legacy->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+  ASSERT_EQ(reply.wait_for(4s), std::future_status::ready);
+  ASSERT_TRUE(wait([&] { return requests.size() >= 2; }));
+  std::lock_guard<std::mutex> lock(mutex);
+  EXPECT_TRUE(identified.empty());
+  EXPECT_TRUE(paths.empty());
+}
 
 TEST_F(PciIdentity, ForwardsIdentityToPlanner) {
   auto reply = trigger->async_send_request(request());
@@ -168,7 +223,7 @@ TEST_F(PciIdentity, DropsSupersededResponse) {
     changed.notify_all();
   }
   ASSERT_EQ(old.wait_for(4s), std::future_status::ready);
-  ASSERT_TRUE(wait([&] { return !identified.empty(); }));
+  ASSERT_TRUE(wait([&] { return !identified.empty() && !paths.empty(); }));
   std::lock_guard<std::mutex> lock(mutex);
   EXPECT_EQ(paths.size(), 1u);
   for (const auto& path : identified) EXPECT_EQ(path.session_id, "s2");

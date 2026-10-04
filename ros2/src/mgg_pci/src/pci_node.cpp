@@ -314,7 +314,9 @@ bool PciNode::pathEndpointMakesExternalProgress(
   const auto& endpoint = path.back();
   const double dx = endpoint.position.x - current_pose_.position.x;
   const double dy = endpoint.position.y - current_pose_.position.y;
-  return std::hypot(dx, dy) > reach_distance_;
+  const double dz = endpoint.position.z - current_pose_.position.z;
+  return (identity_.session_id.empty() ? std::hypot(dx, dy) : std::hypot(dx, dy, dz))
+      > reach_distance_;
 }
 
 void PciNode::deferExternalRetry(const std::string& reason) {
