@@ -748,6 +748,31 @@ TEST(DroneSelectorDriver, LiveExclusions) {
             rclcpp::Time(status.stamp, RCL_ROS_TIME));
 }
 
+TEST(DroneSelectorDriver, WallRefusalExclusionSelectsDifferentGoal) {
+  auto planner = makePlanner("wall_refusal", "v2", "kAerialRobot");
+  auto* driver = PlannerNodeTestPeer::driver(*planner);
+  ASSERT_NE(driver, nullptr);
+  Drive drive{*driver};
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  const auto refused = drive.answer("s1", "1");
+  ASSERT_TRUE(refused.goal);
+  const auto endpoint = refused.goal->state.head<3>().eval();
+  // Adapter UNFLOWN_WALL_REASON publishes the ORIGINAL MGG endpoint as
+  // a scouting disc, with FAILED_SITE_REACH_M (0.75), not the cut point.
+  PlannerNodeTestPeer::scoutingExclusions(*planner,
+      discs(endpoint.x(), endpoint.y(), 0.75));
+  EXPECT_EQ(driver->status().reason, "commitment_invalidated");
+  EXPECT_EQ(driver->status().session_id, "s1");
+  EXPECT_EQ(driver->status().request_id, "1");
+  ASSERT_TRUE(drive.settle());
+  const auto next = drive.answer("s1", "2");
+  ASSERT_TRUE(next.goal);
+  EXPECT_GT(next.goal_id, refused.goal_id);
+  EXPECT_GT((next.goal->state.head<2>() - endpoint.head<2>()).norm(), 0.75);
+  EXPECT_EQ(driver->status().status, "moving");
+}
+
 TEST(DroneSelectorDriver, SessionReset) {
   auto node = std::make_shared<rclcpp::Node>("session_reset");
   DroneSelectorDriver driver(*node, kFrame, selectorParams(), windowParams());
