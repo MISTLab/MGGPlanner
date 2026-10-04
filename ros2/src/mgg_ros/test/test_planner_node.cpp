@@ -433,6 +433,12 @@ class PlannerNodeTestPeer {
   static void refreshSelectorExports(PlannerNode& node, const SelectorFrontierSnapshot& snapshot) {
     node.refreshSelectorFrontiers(snapshot);
   }
+  static void exportSelectorSnapshot(PlannerNode& node, const SelectorFrontierSnapshot& snapshot) {
+    node.exportSelectorFrontiers(snapshot);
+  }
+  static mgg::Vertex& selectorVertex(PlannerNode& node, int id) {
+    return *node.findGlobalVertex(id);
+  }
   static void ageDroneOdometry(PlannerNode& node) {
     node.last_odometry_received_ -= std::chrono::seconds(60);
   }

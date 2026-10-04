@@ -4,11 +4,25 @@
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 
 #include "mgg_core/global_graph.h"
 #include "mgg_ros/conversions.h"
 
 namespace mgg_ros {
+namespace {
+
+bool sameGain(const mgg::VolumetricGain& a, const mgg::VolumetricGain& b) {
+  const auto fields = [](const mgg::VolumetricGain& gain) {
+    return std::tie(gain.gain, gain.accumulative_gain, gain.num_unknown_voxels,
+        gain.num_total_unknown_voxels, gain.gain_rays_cast, gain.gain_voxel_visits,
+        gain.num_free_voxels, gain.num_occupied_voxels, gain.num_unknown_surf_voxels,
+        gain.is_frontier, gain.unseen_voxel_hash_keys);
+  };
+  return fields(a) == fields(b);
+}
+
+}  // namespace
 
 bool PlannerNode::droneExplorationV2() const {
   return exploration_architecture_ == "v2" &&
@@ -101,6 +115,15 @@ void PlannerNode::refreshSelectorFrontiers(const SelectorFrontierSnapshot& snaps
       it = selector_exports_.erase(it);
       continue;
     }
+    // Only our pending demotions may be restored. Fleet coverage and visits
+    // belong to other lifecycle owners; retain the merge slot without
+    // overwriting their evidence, even while our dependency is pending.
+    if (vertex->fleet_covered || vertex->type == mgg::VertexType::kVisited) {
+      ++it;
+      continue;
+    }
+    const auto previous_type = vertex->type;
+    const auto previous_gain = vertex->vol_gain;
     const bool pending = std::any_of(snapshot.pending_regions.begin(),
         snapshot.pending_regions.end(), [&](const auto& region) {
           return region.intersects(view.dependency);
@@ -122,7 +145,8 @@ void PlannerNode::refreshSelectorFrontiers(const SelectorFrontierSnapshot& snaps
       vertex->vol_gain.gain = std::max(it->second.gain * planning_params_.unknown_voxel_gain,
                                       tour_params_.min_cluster_gain);
     }
-    ++graph_revision_;
+    if (vertex->type != previous_type || !sameGain(vertex->vol_gain, previous_gain))
+      ++graph_revision_;
     // Retired or invalidated evidence cannot resurrect after leaving the
     // window. Pending evidence, unlike invalid evidence, remains cached.
     it = invalid ? selector_exports_.erase(it) : std::next(it);
@@ -137,7 +161,10 @@ void PlannerNode::exportSelectorFrontiersTick() {
   auto map_read = mapReadLease();
   if (!have_odometry_ || home_state_wait_started_ || !map_->getStatus()) return;
   refreshMapRevision();
-  const auto snapshot = selector_driver_->frontierSnapshot();
+  exportSelectorFrontiers(selector_driver_->frontierSnapshot());
+}
+
+void PlannerNode::exportSelectorFrontiers(const SelectorFrontierSnapshot& snapshot) {
   refreshSelectorFrontiers(snapshot);
   for (const auto& view : snapshot.viewpoints) {
     if (std::any_of(snapshot.pending_regions.begin(), snapshot.pending_regions.end(),
@@ -146,7 +173,8 @@ void PlannerNode::exportSelectorFrontiersTick() {
     double nearest = 3.0;
     for (const auto& [id, candidate] : global_graph_->vertices_map_) {
       if (!candidate || candidate->robot_id != static_cast<int>(planning_params_.robot_id) ||
-          candidate->type != mgg::VertexType::kFrontier) continue;
+          (candidate->type != mgg::VertexType::kFrontier &&
+           selector_exports_.count(id) == 0)) continue;
       const double distance = (candidate->state - view.state).head<3>().norm();
       if (distance <= nearest) { nearest = distance; vertex = candidate; }
     }
@@ -156,6 +184,7 @@ void PlannerNode::exportSelectorFrontiersTick() {
     // Unlinkable cached candidates are retried on the next 2 s tick; never
     // turn an unlinked viewpoint into an apparently reachable frontier.
     if (!vertex || global_graph_->edge_map_[vertex->id].empty() ||
+        vertex->fleet_covered || vertex->type == mgg::VertexType::kVisited ||
         vertex->robot_id != static_cast<int>(planning_params_.robot_id) ||
         (vertex->state - view.state).norm() > 1e-6) continue;
     selector_exports_[vertex->id] = view;

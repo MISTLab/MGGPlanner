@@ -182,10 +182,16 @@ TEST_F(DronePlanRequest, UnavailableCoverage) {
 }
 TEST_F(DronePlanRequest, V2Bypass) {
   auto node = droneNode();
-  observeRoom(*node);
-  PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 2}, {18, 8, 5});
+  // No local scan/goal: exercise the tour with a 45 m frontier and the
+  // legacy 1 m reach cap. A greedy fallback must not mask a capped tour.
+  PlannerNodeTestPeer::observeFreeBox(*node, {23, 0, 2}, {50, 5, 5});
+  pose(*node);
+  PlannerNodeTestPeer::droneFarGraph(*node);
   auto res = request(*node);
-  EXPECT_EQ(res->path.size(), 2u);
+  EXPECT_EQ(res->status, res->FORWARD);
+  EXPECT_GT(res->path.size(), 2u);
+  EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
+  EXPECT_NEAR(PlannerNodeTestPeer::tourTargetClusterPosition(*node).x(), 45.0, 0.1);
   PlannerNodeTestPeer::droneBypassChecks(*node);
 }
 TEST_F(DronePlanRequest, VerticalProgress) {
@@ -311,10 +317,116 @@ TEST_F(DronePlanRequest, RetiredExportCannotBecomeFarGoal) {
   }
   auto snapshot = driver.frontierSnapshot();
   EXPECT_TRUE(snapshot.viewpoints.empty());
-  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
-  EXPECT_TRUE(PlannerNodeTestPeer::selectorFrontiers(*node).empty());
+  // No timer or explicit reconciliation: the request must demote the
+  // still-exported frontier before attempting any far route.
+  ASSERT_FALSE(PlannerNodeTestPeer::selectorFrontiers(*node).empty());
   auto next = request(*node, "s1", "after_retirement");
+  EXPECT_TRUE(PlannerNodeTestPeer::selectorFrontiers(*node).empty());
   EXPECT_TRUE(next->path.empty());
   EXPECT_NE(next->status, PlannerNode::kStatusComplete);
+}
+
+namespace {
+// Controlled snapshots isolate export lifetime/revision rules from gain work;
+// connections still use the real observed OctoMap graph.
+SelectorFrontierSnapshot exportSnapshot() {
+  SelectorFrontierSnapshot snapshot;
+  snapshot.window = Eigen::AlignedBox3d(Eigen::Vector3d(-10, -10, -2), Eigen::Vector3d(10, 10, 6));
+  mgg::DroneViewpoint view;
+  view.state = mgg::StateVec(3.1, 0.1, 1.7, 0);
+  view.gain = 30;
+  view.dependency = Eigen::AlignedBox3d(Eigen::Vector3d(2.1, -0.9, 0.7), Eigen::Vector3d(4.1, 1.1, 2.7));
+  snapshot.viewpoints.push_back(view);
+  return snapshot;
+}
+std::shared_ptr<PlannerNode> exportNode() {
+  auto node = droneNode();
+  PlannerNodeTestPeer::observeFreeBox(*node, {23, 0, 2}, {50, 5, 5});
+  pose(*node);
+  PlannerNodeTestPeer::droneFarGraph(*node);
+  return node;
+}
+int exportedId(PlannerNode& node, const SelectorFrontierSnapshot& snapshot) {
+  const auto frontiers = PlannerNodeTestPeer::selectorFrontiers(node);
+  for (const auto& vertex : frontiers)
+    if ((vertex.state - snapshot.viewpoints.front().state).norm() < 1e-6)
+      return vertex.id;
+  ADD_FAILURE() << "Expected selector export missing";
+  return -1;
+}
+}  // namespace
+
+TEST_F(DronePlanRequest, ExportPreservesExternalDemotions) {
+  for (bool visited : {false, true}) {
+    auto node = exportNode();
+    auto snapshot = exportSnapshot();
+    PlannerNodeTestPeer::exportSelectorSnapshot(*node, snapshot);
+    const int id = exportedId(*node, snapshot);
+    ASSERT_GE(id, 0);
+    auto& vertex = PlannerNodeTestPeer::selectorVertex(*node, id);
+    vertex.type = visited ? mgg::VertexType::kVisited : mgg::VertexType::kUnvisited;
+    vertex.fleet_covered = !visited;
+    vertex.vol_gain.reset();
+    const auto revision = PlannerNodeTestPeer::graphRevision(*node);
+    // Pending refresh must not erase kVisited before the keep branch runs.
+    auto pending = snapshot;
+    pending.pending_regions = {snapshot.window};
+    PlannerNodeTestPeer::refreshSelectorExports(*node, pending);
+    PlannerNodeTestPeer::exportSelectorSnapshot(*node, snapshot);
+    EXPECT_EQ(vertex.type, visited ? mgg::VertexType::kVisited : mgg::VertexType::kUnvisited);
+    EXPECT_FALSE(vertex.vol_gain.is_frontier);
+    EXPECT_DOUBLE_EQ(vertex.vol_gain.gain, 0.0);
+    EXPECT_EQ(PlannerNodeTestPeer::graphRevision(*node), revision);
+    snapshot.viewpoints.clear();
+    snapshot.window.translate(Eigen::Vector3d(100, 0, 0));
+    PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+    EXPECT_EQ(vertex.type, visited ? mgg::VertexType::kVisited : mgg::VertexType::kUnvisited);
+    EXPECT_FALSE(vertex.vol_gain.is_frontier);
+  }
+}
+
+TEST_F(DronePlanRequest, ExportRevisionChangesOnlyWithEvidence) {
+  auto node = exportNode();
+  auto snapshot = exportSnapshot();
+  PlannerNodeTestPeer::exportSelectorSnapshot(*node, snapshot);
+  auto revision = PlannerNodeTestPeer::graphRevision(*node);
+  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+  EXPECT_EQ(PlannerNodeTestPeer::graphRevision(*node), revision);
+  snapshot.viewpoints.front().gain += 10;
+  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+  EXPECT_GT(PlannerNodeTestPeer::graphRevision(*node), revision);
+  revision = PlannerNodeTestPeer::graphRevision(*node);
+  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+  EXPECT_EQ(PlannerNodeTestPeer::graphRevision(*node), revision);
+  snapshot.pending_regions = {snapshot.window};
+  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+  EXPECT_GT(PlannerNodeTestPeer::graphRevision(*node), revision);
+  revision = PlannerNodeTestPeer::graphRevision(*node);
+  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+  EXPECT_EQ(PlannerNodeTestPeer::graphRevision(*node), revision);
+  snapshot.pending_regions.clear();
+  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+  EXPECT_GT(PlannerNodeTestPeer::graphRevision(*node), revision);
+  revision = PlannerNodeTestPeer::graphRevision(*node);
+  PlannerNodeTestPeer::refreshSelectorExports(*node, snapshot);
+  EXPECT_EQ(PlannerNodeTestPeer::graphRevision(*node), revision);
+}
+
+TEST_F(DronePlanRequest, PendingExportKeepsMergeRadius) {
+  auto node = exportNode();
+  auto snapshot = exportSnapshot();
+  PlannerNodeTestPeer::exportSelectorSnapshot(*node, snapshot);
+  const auto before = PlannerNodeTestPeer::selectorFrontiers(*node).size();
+  ASSERT_GE(exportedId(*node, snapshot), 0);
+  // A dirty sliver belongs to A's dependency but not nearby B's.
+  auto nearby = snapshot.viewpoints.front();
+  nearby.state.x() += 0.5;
+  nearby.dependency.translate(Eigen::Vector3d(0.5, 0, 0));
+  snapshot.viewpoints.push_back(nearby);
+  snapshot.pending_regions = {Eigen::AlignedBox3d(Eigen::Vector3d(2.15, 0, 1), Eigen::Vector3d(2.25, 0.2, 2))};
+  PlannerNodeTestPeer::exportSelectorSnapshot(*node, snapshot);
+  snapshot.pending_regions.clear();
+  PlannerNodeTestPeer::exportSelectorSnapshot(*node, snapshot);
+  EXPECT_EQ(PlannerNodeTestPeer::selectorFrontiers(*node).size(), before);
 }
 }  // namespace mgg_ros

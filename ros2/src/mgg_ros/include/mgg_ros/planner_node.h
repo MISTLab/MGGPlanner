@@ -141,6 +141,7 @@ class PlannerNode : public rclcpp::Node {
   bool explorationEndpointProgress(const Eigen::Vector3d& endpoint) const;
   rclcpp::TimerBase::SharedPtr selector_export_timer_;
   void refreshSelectorFrontiers(const SelectorFrontierSnapshot& snapshot);
+  void exportSelectorFrontiers(const SelectorFrontierSnapshot& snapshot);
   std::weak_ptr<mgg::GraphManager> selector_export_graph_;
   std::map<int, mgg::DroneViewpoint> selector_exports_;
   void guidanceTick();
