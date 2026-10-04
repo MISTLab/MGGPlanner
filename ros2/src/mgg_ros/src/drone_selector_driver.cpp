@@ -188,9 +188,10 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   const auto start = Clock::now();
   // Capture the actual cycle before formatting/logging, including readiness
   // and scan integration even when no selector work can run.
-  const auto emit_cycle = [&](const mgg::SelectorReport& report, bool selected) {
+  const auto emit_cycle = [&](const mgg::SelectorReport& report, bool selected,
+                              const Clock::time_point& end) {
     const double duration_ms = std::chrono::duration<double, std::milli>(
-        Clock::now() - start).count();
+        end - start).count();
     if (session_id_.empty() || request_id_.empty()) return;
     nlohmann::json payload = {
         {"duration_ms", duration_ms},
@@ -212,21 +213,23 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   dropExpiredScans(now_ns);
   const std::string odometry = odometryProblem(now_ns);
   if (!odometry.empty()) {
+    const auto end = Clock::now();
     updateStatus(mgg::LocalStatus::kWaitingForMap, odometry, map_.revision(),
                  false);
     mgg::SelectorReport report;
     report.map_revision = map_.revision();
-    emit_cycle(report, false);
+    emit_cycle(report, false, end);
     return;
   }
   followOdometry();
   merge(undelivered_, integrateScans());
   if (!map_.getStatus()) {
+    const auto end = Clock::now();
     updateStatus(mgg::LocalStatus::kWaitingForMap, scanProblem(),
                  map_.revision(), false);
     mgg::SelectorReport report;
     report.map_revision = map_.revision();
-    emit_cycle(report, false);
+    emit_cycle(report, false, end);
     return;
   }
   const auto budget = std::chrono::duration_cast<Clock::duration>(
@@ -235,10 +238,11 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   const mgg::MapChange change = std::exchange(undelivered_, mgg::MapChange{});
   const mgg::SelectorReport report =
       selector_.cycle(map_, change, *pose_, now.seconds(), expired);
+  const auto end = Clock::now();
   pending_regions_ = report.pending_regions;
   checkHanded(report);
   updateStatus(report.status, report.reason, report.map_revision, false);
-  emit_cycle(report, true);
+  emit_cycle(report, true, end);
 }
 
 void DroneSelectorDriver::setExclusions(const mgg::NoGoZones& scouting,

@@ -9,6 +9,9 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <sstream>
+#include <cstdarg>
+#include <cstdio>
+#include <rcutils/logging.h>
 
 #include <chrono>
 #include <cmath>
@@ -370,6 +373,76 @@ TEST(DroneSelectorDriver, NativeEvents) {
   for (const auto* field : {"coverage_available", "scouting_available", "reachability_available"})
     EXPECT_EQ(status[field], false);
   EXPECT_FALSE(status.contains("reachable_frontiers"));
+}
+
+// Inject latency at the real status log boundary, without changing the
+// production clock or driver. Restore the process-global handler on exit.
+struct DelayedStatusLog {
+  static inline rcutils_logging_output_handler_t previous = nullptr;
+  static inline double delayed_ms = 0.0;
+  static inline int statuses = 0;
+
+  DelayedStatusLog() {
+    previous = rcutils_logging_get_output_handler();
+    delayed_ms = 0.0;
+    statuses = 0;
+    rcutils_logging_set_output_handler(handle);
+  }
+  ~DelayedStatusLog() { rcutils_logging_set_output_handler(previous); }
+
+  static void handle(const rcutils_log_location_t* location, int severity,
+                     const char* name, rcutils_time_point_value_t stamp,
+                     const char* format, va_list* args) {
+    char line[16384];
+    va_list copy;
+    va_copy(copy, *args);
+    std::vsnprintf(line, sizeof(line), format, copy);
+    va_end(copy);
+    if (std::string(line).find("\"kind\":\"selector_status\"") != std::string::npos) {
+      const auto start = std::chrono::steady_clock::now();
+      std::this_thread::sleep_for(40ms);
+      delayed_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+      ++statuses;
+    }
+    previous(location, severity, name, stamp, format, args);
+  }
+};
+
+TEST(DroneSelectorDriver, NativeCycleExcludesStatusLogging) {
+  auto node = std::make_shared<rclcpp::Node>("native_cycle_scope", "/robot_4/mgg");
+  DroneSelectorDriver driver(*node, kFrame, selectorParams(), windowParams());
+  const auto check = [&](const std::function<void()>& tick) {
+    testing::internal::CaptureStderr();
+    double elapsed_ms;
+    double delayed_ms;
+    int statuses;
+    {
+      DelayedStatusLog delay;
+      const auto start = std::chrono::steady_clock::now();
+      tick();
+      elapsed_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+      delayed_ms = delay.delayed_ms;
+      statuses = delay.statuses;
+    }
+    const auto events = nativeEvents(testing::internal::GetCapturedStderr());
+    ASSERT_EQ(statuses, 1);
+    ASSERT_EQ(events.size(), 2u);
+    ASSERT_EQ(events.back()["kind"], "selector_cycle");
+    const double measured_ms = events.back()["payload"]["duration_ms"];
+    EXPECT_GT(measured_ms, 0.0);
+    EXPECT_LE(measured_ms, elapsed_ms - delayed_ms);
+  };
+  driver.answer(kPose, {"s1", "7", false}, at(100));
+  check([&] { driver.tick(at(102)); });  // No odometry, status heartbeat.
+  Drive drive{driver, 104};
+  check([&] { drive.tick(); });  // Fresh odometry but no scan.
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  ASSERT_TRUE(drive.answer("s1", "8").goal);
+  drive.t += 1.0;
+  check([&] { drive.tick(); });  // Selector work plus status heartbeat.
 }
 
 TEST(DroneSelectorDriver, ScanPairing) {
