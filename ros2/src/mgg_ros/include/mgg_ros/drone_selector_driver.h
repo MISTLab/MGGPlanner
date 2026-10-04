@@ -90,6 +90,9 @@ class DroneSelectorDriver {
                       const mgg::DroneSelectorParams& selector,
                       const mgg::RollingWindowParams& window);
 
+  /// Must be spun separately from the planner pool.
+  void addCallbackGroupTo(rclcpp::Executor& executor);
+
   void onScanPoints(sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
   void onScanOrigin(geometry_msgs::msg::PointStamped::ConstSharedPtr msg);
   void onOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg);

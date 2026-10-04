@@ -14,6 +14,7 @@
 #include <rcutils/logging.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -34,6 +35,9 @@ namespace mgg_ros {
 
 class PlannerNodeTestPeer {
  public:
+  static rclcpp::CallbackGroup::SharedPtr plannerGroup(PlannerNode& node) {
+    return node.callback_group_;
+  }
   static DroneSelectorDriver* driver(PlannerNode& node) {
     return node.selector_driver_.get();
   }
@@ -313,6 +317,65 @@ std::vector<nlohmann::json> nativeEvents(const std::string& log) {
       events.push_back(nlohmann::json::parse(line.substr(prefix + 7)));
   }
   return events;
+}
+
+TEST(DroneSelectorDriver, CallbacksSurviveSaturatedPlannerPool) {
+  auto planner = makePlanner("saturated_pool", "v2", "kAerialRobot");
+  auto* driver = PlannerNodeTestPeer::driver(*planner);
+  ASSERT_NE(driver, nullptr);
+  rclcpp::executors::MultiThreadedExecutor pool(rclcpp::ExecutorOptions(), 2);
+  rclcpp::executors::SingleThreadedExecutor selector;
+  pool.add_node(planner);
+  planner->addSelectorCallbackGroupsTo(selector);
+  std::mutex mutex;
+  std::condition_variable changed;
+  int busy = 0;
+  bool release = false;
+  const auto block = [&] {
+    std::unique_lock<std::mutex> lock(mutex);
+    ++busy;
+    changed.notify_all();
+    changed.wait(lock, [&] { return release; });
+  };
+  auto a = planner->create_wall_timer(1ms, block, PlannerNodeTestPeer::plannerGroup(*planner));
+  auto b = planner->create_wall_timer(1ms, block, PlannerNodeTestPeer::plannerGroup(*planner));
+  std::thread pool_thread([&] { pool.spin(); });
+  std::thread selector_thread([&] { selector.spin(); });
+  bool saturated;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    saturated = changed.wait_for(lock, 3s, [&] { return busy >= 2; });
+  }
+  auto peer = std::make_shared<rclcpp::Node>("selector_inputs", "/saturated_pool/mgg");
+  auto odom = peer->create_publisher<nav_msgs::msg::Odometry>("odometry", 10);
+  auto points = peer->create_publisher<sensor_msgs::msg::PointCloud2>("scan_points", rclcpp::SensorDataQoS());
+  auto origins = peer->create_publisher<geometry_msgs::msg::PointStamped>("scan_origin", 10);
+  // Longer than the 0.5 s freshness limit: both subscriptions and timer must run.
+  std::uint64_t previous = 0;
+  int advances = 0;
+  int scan = 0;
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto now = peer->now();
+    odom->publish(*odometry(kPose, now));
+    points->publish(*cloud({{0.1 + 0.2 * ++scan, 0.1, -0.1}}, kFrame, now));
+    origins->publish(*origin(kPose.head<3>(), kFrame, now));
+    std::this_thread::sleep_for(100ms);
+    auto revision = driver->status().map_revision;
+    if (revision > previous) ++advances;
+    previous = revision;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    release = true;
+    changed.notify_all();
+  }
+  pool.cancel();
+  selector.cancel();
+  pool_thread.join();
+  selector_thread.join();
+  EXPECT_TRUE(saturated);
+  EXPECT_GT(advances, 5);
 }
 
 TEST(DroneSelectorDriver, NativeEvents) {

@@ -936,6 +936,10 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
               grid_params_.resolution.z());
 }
 
+void PlannerNode::addSelectorCallbackGroupsTo(rclcpp::Executor& executor) {
+  if (selector_driver_) selector_driver_->addCallbackGroupTo(executor);
+}
+
 void PlannerNode::addInputCallbackGroupsTo(rclcpp::Executor& executor) {
   executor.add_callback_group(input_callback_group_, get_node_base_interface());
   if (snapshot_callback_group_)

@@ -106,6 +106,7 @@ class PlannerNode : public rclcpp::Node {
   /// Attach latency-critical inputs to an executor that has its own thread.
   /// These groups deliberately do not follow add_node() onto the planner pool.
   void addInputCallbackGroupsTo(rclcpp::Executor& executor);
+  void addSelectorCallbackGroupsTo(rclcpp::Executor& executor);
 
   /// PlannerSrv status values beyond the FORWARD path. Negative so they
   /// cannot collide with the upstream constants.

@@ -51,6 +51,10 @@ bool hasFloatField(const sensor_msgs::msg::PointCloud2& cloud,
 
 }  // namespace
 
+void DroneSelectorDriver::addCallbackGroupTo(rclcpp::Executor& executor) {
+  executor.add_callback_group(group_, node_.get_node_base_interface());
+}
+
 std::uint64_t DroneSelectorDriver::allocateGoalIdLocked() { return ++last_goal_id_; }
 
 std::uint64_t DroneSelectorDriver::allocateGoalId() {
@@ -90,7 +94,7 @@ DroneSelectorDriver::DroneSelectorDriver(
   status_.reason = last_reason_;
 
   group_ = node_.create_callback_group(
-      rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::CallbackGroupType::MutuallyExclusive, false);
   rclcpp::SubscriptionOptions options;
   options.callback_group = group_;
   status_pub_ = node_.create_publisher<Status>(
