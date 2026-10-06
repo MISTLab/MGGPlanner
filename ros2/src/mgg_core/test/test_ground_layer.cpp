@@ -5,6 +5,8 @@
 #include <cmath>
 #include <functional>
 #include <optional>
+#include <random>
+#include <limits>
 #include <thread>
 
 #include "mgg_core/ground_layer.h"
@@ -12,6 +14,29 @@
 #include "terrain_fixture.h"
 
 namespace mgg {
+// The old implementation is the oracle: inspect every stored dependency,
+// including parent halos retained across rolling-window remaps.
+struct GroundLayerPendingTestPeer {
+  static bool exhaustive(const GroundLayer& layer, const Eigen::AlignedBox3d& box) {
+    MapChange change;
+    change.boxes.push_back(box);
+    return std::any_of(layer.columns_.begin(), layer.columns_.end(),
+        [&](const auto& c) { return c.dirty && changeReaches(change, c.dependency); });
+  }
+  static std::vector<Eigen::AlignedBox3d> dependencies(const GroundLayer& layer) {
+    std::vector<Eigen::AlignedBox3d> out;
+    for (const auto& c : layer.columns_) out.push_back(c.dependency);
+    return out;
+  }
+  static void onlyDirty(GroundLayer& layer, size_t index) {
+    for (size_t i = 0; i < layer.columns_.size(); ++i)
+      layer.columns_[i].dirty = i == index;
+  }
+  static size_t parents(const GroundLayer& layer) {
+    return std::count_if(layer.columns_.begin(), layer.columns_.end(),
+                         [](const auto& c) { return c.parent >= 0; });
+  }
+};
 namespace {
 using Clock = std::chrono::steady_clock;
 
@@ -133,6 +158,141 @@ MapChange changeAt(const Eigen::Vector3d& p) {
   c.boxes.emplace_back(p - Eigen::Vector3d::Constant(0.01),
                        p + Eigen::Vector3d::Constant(0.01));
   return c;
+}
+
+void expectPendingOracle(const GroundLayer& layer) {
+  const auto check = [&](const Eigen::AlignedBox3d& box) {
+    EXPECT_EQ(layer.pending(box), GroundLayerPendingTestPeer::exhaustive(layer, box))
+        << "query " << box.min().transpose() << " -> " << box.max().transpose();
+  };
+  std::mt19937 random(721);
+  std::uniform_real_distribution<double> position(-12, 12), size(0, 4);
+  for (int i = 0; i < 500; ++i) {
+    Eigen::Vector3d low(position(random), position(random), position(random));
+    check({low, low + Eigen::Vector3d(size(random), size(random), size(random))});
+  }
+  for (const auto& dependency : GroundLayerPendingTestPeer::dependencies(layer)) {
+    if (dependency.isEmpty()) continue;
+    // All corners, both exactly touching and within/outside the inclusive slack.
+    for (int corner = 0; corner < 8; ++corner) {
+      Eigen::Vector3d point;
+      for (int axis = 0; axis < 3; ++axis)
+        point[axis] = corner & (1 << axis) ? dependency.max()[axis] : dependency.min()[axis];
+      for (double delta : {-2e-9, -0.5e-9, 0.0, 0.5e-9, 2e-9}) {
+        const Eigen::Vector3d at = point + Eigen::Vector3d::Constant(delta);
+        check({at, at});
+      }
+    }
+  }
+  check(Eigen::AlignedBox3d{});
+  check({Eigen::Vector3d(1, 1, 1), Eigen::Vector3d(-1, -1, -1)});
+  const double inf = std::numeric_limits<double>::infinity();
+  check({Eigen::Vector3d::Constant(-inf), Eigen::Vector3d::Constant(inf)});
+  check({Eigen::Vector3d(-inf, 0, -1), Eigen::Vector3d(0, inf, 1)});
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  check({Eigen::Vector3d(nan, 0, -1), Eigen::Vector3d(1, 1, 1)});
+  check({Eigen::Vector3d::Constant(-1e300), Eigen::Vector3d::Constant(1e300)});
+}
+
+TEST(GroundLayer, BoundedPendingMatchesFullScanThroughWindowLifecycle) {
+  for (double width : {1.2, 4.0}) {
+    LayerMap map([](double x) { return x > 0.8 ? 0.3 : 0.0; });
+    auto body = robot();
+    body.size.x() = width;  // probe-dominated and body-dominated dependency halos
+    GroundLayer layer(map, planning(), body);
+    expectPendingOracle(layer);  // no grid yet
+    layer.reset({0.1, 0.1, 0.6}, 0);
+    expectPendingOracle(layer);
+    finish(layer);
+    expectPendingOracle(layer);
+    layer.withdraw(changeAt({1.8, 1.2, -0.1}));
+    expectPendingOracle(layer);
+    layer.recheck(Clock::now());  // expired repair keeps withdrawn dependencies
+    expectPendingOracle(layer);
+    map.bounds->translate(Eigen::Vector3d(0.4, -0.2, 0));
+    layer.recenter({0.5, -0.1, 0.6}, 0);
+    expectPendingOracle(layer);
+    layer.recheck(Clock::now() + std::chrono::milliseconds(1));
+    expectPendingOracle(layer);
+    map.bounds->translate(Eigen::Vector3d(1e-11, -1e-11, 0));
+    layer.recenter({0.5, -0.1, 0.6}, 0);  // tolerated centre remapping
+    expectPendingOracle(layer);
+    layer.reset({0.5, -0.1, 0.6}, 0.2);
+    expectPendingOracle(layer);
+  }
+}
+
+TEST(GroundLayer, BoundedPendingFindsIsolatedParentHaloAtFaces) {
+  LayerMap map([](double) { return 0.0; });
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({0.1, 0.1, 0.6}, 0);
+  finish(layer);
+  ASSERT_GT(GroundLayerPendingTestPeer::parents(layer), 0u);
+  for (int scroll = 0; scroll < 2; ++scroll) {
+    const auto dependencies = GroundLayerPendingTestPeer::dependencies(layer);
+    for (size_t i = 0; i < dependencies.size(); ++i) {
+      auto isolated = layer;
+      GroundLayerPendingTestPeer::onlyDirty(isolated, i);
+      const auto& box = dependencies[i];
+      for (int axis = 0; axis < 3; ++axis) {
+        for (bool high : {false, true}) {
+          auto point = box.center().eval();
+          point[axis] = high ? box.max()[axis] : box.min()[axis];
+          const Eigen::AlignedBox3d face(point, point);
+          ASSERT_TRUE(GroundLayerPendingTestPeer::exhaustive(isolated, face));
+          EXPECT_TRUE(isolated.pending(face)) << "column " << i << " axis " << axis;
+          point[axis] += high ? 2e-9 : -2e-9;
+          const Eigen::AlignedBox3d outside(point, point);
+          EXPECT_FALSE(isolated.pending(outside));
+        }
+      }
+    }
+    map.bounds->translate(Eigen::Vector3d(-0.4, 0.2, 0));
+    layer.recenter({-0.3, 0.3, 0.6}, 0);
+  }
+}
+
+TEST(GroundLayer, BoundedPendingPreservesAccumulatedRemapDriftAtLargeOrigin) {
+  LayerMap map([](double) { return 0.0; });
+  const double world = 1e9;
+  map.bounds->translate(Eigen::Vector3d(world, 0, 0));
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({world + 0.1, 0.1, 0.6}, 0);
+  // Relative isApprox permits sub-cell remapping here. Every individual
+  // displacement fits one spare cell, but a retained dependency does not
+  // move, so repeated remaps accumulate more drift than that spare cell.
+  for (int i = 0; i < 40; ++i) {
+    map.bounds->translate(Eigen::Vector3d(0.09, 0, 0));
+    layer.recenter({world + 0.1 + (i + 1) * 0.09, 0.1, 0.6}, 0);
+  }
+  const auto dependencies = GroundLayerPendingTestPeer::dependencies(layer);
+  ASSERT_GT(dependencies.size(), 210u);
+  GroundLayerPendingTestPeer::onlyDirty(layer, 210);
+  const Eigen::Vector3d at = dependencies[210].center();
+  const Eigen::AlignedBox3d old_dependency(at, at);
+  ASSERT_TRUE(GroundLayerPendingTestPeer::exhaustive(layer, old_dependency));
+  ASSERT_TRUE(layer.pending(old_dependency));
+  expectPendingOracle(layer);
+}
+
+TEST(GroundLayer, PendingFallsBackWhenWorldCoordinatesCannotResolveCells) {
+  for (double world : {-1e16, 1e16}) {
+    LayerMap map([](double) { return 0.0; });
+    map.bounds->translate(Eigen::Vector3d(world, 0, 0));
+    GroundLayer layer(map, planning(), robot());
+    layer.reset({world, 0.1, 0.6}, 0);
+    const auto dependencies = GroundLayerPendingTestPeer::dependencies(layer);
+    for (size_t i = 0; i < dependencies.size(); ++i) {
+      auto isolated = layer;
+      GroundLayerPendingTestPeer::onlyDirty(isolated, i);
+      const auto& box = dependencies[i];
+      for (const Eigen::Vector3d at : {box.min().eval(), box.max().eval()}) {
+        const Eigen::AlignedBox3d face(at, at);
+        ASSERT_TRUE(GroundLayerPendingTestPeer::exhaustive(isolated, face));
+        EXPECT_TRUE(isolated.pending(face));
+      }
+    }
+  }
 }
 
 TEST(GroundLayer, CertifiedTerrainMapping) {

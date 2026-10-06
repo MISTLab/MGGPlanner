@@ -110,6 +110,10 @@ struct ExpandContext {
 
   /// Optional soft routing cost; never used for physical reach or admission.
   std::function<double(const Eigen::Vector3d&, const Eigen::Vector3d&)> edge_cost;
+  /// True only when reversing endpoints preserves edge_cost. This allows
+  /// graph wiring to reuse an already inserted parent edge without invoking
+  /// the cost callback in the reverse direction. Custom costs default false.
+  bool symmetric_edge_cost = false;
   int robot_id = 0;
   /// Planning footprint, i.e. robot->getPlanningSize().
   Eigen::Vector3d robot_box_size = Eigen::Vector3d::Zero();

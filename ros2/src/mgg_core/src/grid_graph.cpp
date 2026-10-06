@@ -306,6 +306,7 @@ GridGraphResult buildGridGraph(GraphManager& graph, const StateVec& state,
         [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
           return ctx.ground->clearanceCost(a, b, ctx.robot_box_size);
         };
+    weighted_ctx.symmetric_edge_cost = true;
   }
 
   // Offers one cell, already charged, to expandGraph.

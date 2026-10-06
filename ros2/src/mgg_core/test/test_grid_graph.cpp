@@ -257,6 +257,108 @@ GridGraphParams smallGrid() {
   return g;
 }
 
+TEST(GridGraph, ParentEdgeIsCertifiedAndInsertedOnlyOnce) {
+  SparseGroundFixture f(true);
+  f.planning.rr_mode = mgg::RRModeType::kGraph;
+  int policy_checks = 0;
+  f.ctx.projected_edge_admissible = [&](const auto&) {
+    ++policy_checks;
+    return true;
+  };
+  Vertex candidate(1, StateVec(.5, 0, .5, 0));
+  mgg::ExpandGraphReport report;
+  mgg::expandGraph(f.graph, candidate, report, f.ctx);
+  ASSERT_EQ(report.status, mgg::ExpandGraphStatus::kSuccess);
+  ASSERT_NE(report.vertex_added, nullptr);
+  EXPECT_EQ(policy_checks, 1);
+  EXPECT_EQ(report.num_edges_added, 1);
+  EXPECT_EQ(f.graph.edge_map_.at(0).size(), 1u);
+  EXPECT_EQ(f.graph.edge_map_.at(report.vertex_added->id).size(), 1u);
+  mgg::ShortestPathsReport paths;
+  ASSERT_TRUE(f.graph.findShortestPaths(0, paths));
+  EXPECT_DOUBLE_EQ(paths.distance_map.at(report.vertex_added->id),
+      (report.vertex_added->state.head<3>() -
+       f.graph.getVertex(0)->state.head<3>()).norm());
+}
+
+TEST(GridGraph, WeightedLatticeReusesCertifiedParentEdge) {
+  SparseGroundFixture f(true);
+  f.planning.rr_mode = mgg::RRModeType::kGraph;
+  f.planning.path_clearance_margin = .25;
+  f.ctx.allow_unknown_lattice_body = true;  // This fixture's body cells are sparse.
+  // The grid installs its own clearance cost, even when a caller supplied
+  // a different callback. The parent must not be validated/inserted twice.
+  f.ctx.edge_cost = [](const auto&, const auto&) { return 999.0; };
+  int policy_checks = 0;
+  f.ctx.projected_edge_admissible = [&](const auto&) {
+    ++policy_checks;
+    return true;
+  };
+  const auto built = buildGridGraph(f.graph, f.graph.getVertex(0)->state,
+                                    f.grid(), f.ctx, 0.0);
+  ASSERT_EQ(built.status, GridGraphStatus::kOk);
+  ASSERT_EQ(f.graph.getNumVertices(), 2);
+  ASSERT_EQ(f.graph.edge_map_.at(0).size(), 1u);
+  const auto [other, cost] = f.graph.edge_map_.at(0).front();
+  EXPECT_EQ(f.graph.edge_map_.at(other).size(), 1u);
+  EXPECT_EQ(policy_checks, 1);
+  EXPECT_LT(cost, 999.0);
+  mgg::ShortestPathsReport paths;
+  ASSERT_TRUE(f.graph.findShortestPaths(0, paths));
+  EXPECT_DOUBLE_EQ(paths.distance_map.at(other), cost);
+}
+
+TEST(GridGraph, ParentReuseDoesNotSkipSecondaryNeighbourPolicy) {
+  SparseGroundFixture f(true);
+  f.planning.rr_mode = mgg::RRModeType::kGraph;
+  f.graph.addVertex(new Vertex(1, StateVec(.5, .5, .5, 0)));
+  int rejected_secondary = 0;
+  f.ctx.projected_edge_admissible = [&](const auto& edge) {
+    for (const auto& point : edge) {
+      if (point.y() > .1) {
+        ++rejected_secondary;
+        return false;
+      }
+    }
+    return true;
+  };
+  Vertex candidate(2, StateVec(.5, 0, .5, 0));
+  mgg::ExpandGraphReport report;
+  mgg::expandGraphFrom(f.graph, candidate, f.graph.getVertex(0), report, f.ctx);
+  ASSERT_EQ(report.status, mgg::ExpandGraphStatus::kSuccess);
+  EXPECT_GT(rejected_secondary, 0);
+  EXPECT_EQ(report.num_edges_added, 1);
+  EXPECT_EQ(f.graph.edge_map_.at(report.vertex_added->id).size(), 1u);
+  EXPECT_EQ(f.graph.edge_map_.at(report.vertex_added->id).front().first, 0);
+}
+
+TEST(GridGraph, ParentEdgeCallbacksKeepTheirExistingDirectionChecks) {
+  for (int consumer = 0; consumer < 3; ++consumer) {
+    SCOPED_TRACE(consumer);
+    SparseGroundFixture f(true);
+    f.planning.rr_mode = mgg::RRModeType::kGraph;
+    GraphManager projected;
+    mgg::EdgeInclinations inclinations;
+    if (consumer == 0)
+      f.ctx.edge_cost = [](const auto& a, const auto& b) { return (b - a).norm(); };
+    else if (consumer == 1)
+      f.ctx.inclinations = &inclinations;
+    else
+      f.ctx.projected_graph = &projected;
+    int policy_checks = 0;
+    f.ctx.projected_edge_admissible = [&](const auto&) {
+      ++policy_checks;
+      return true;
+    };
+    Vertex candidate(1, StateVec(.5, 0, .5, 0));
+    mgg::ExpandGraphReport report;
+    mgg::expandGraph(f.graph, candidate, report, f.ctx);
+    ASSERT_EQ(report.status, mgg::ExpandGraphStatus::kSuccess);
+    EXPECT_EQ(policy_checks, 2);
+    EXPECT_EQ(report.num_edges_added, 2);
+  }
+}
+
 TEST(GridGraph, CancelledRequestStopsAtLatticeCheckpoint) {
   Fixture f;
   mgg::PlanningCancellationScope token([] { return true; });

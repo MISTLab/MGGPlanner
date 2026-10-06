@@ -377,6 +377,13 @@ void expandGraphFrom(GraphManager& graph, Vertex& new_vertex,
   const Eigen::Vector3d new_origin(added->state[0], added->state[1],
                                    added->state[2]);
   for (Vertex* neighbour : nearest_vertices) {
+    // The parent edge was certified and inserted above. The plain local
+    // graph gains nothing by checking it backwards and appending it twice.
+    // Preserve callbacks for users that record direction-dependent metadata
+    // or assign their own edge costs.
+    if (neighbour == nearest_vertex &&
+        (!ctx.edge_cost || ctx.symmetric_edge_cost) && !ctx.inclinations && !ctx.projected_graph)
+      continue;
     const Eigen::Vector3d to_neighbour(neighbour->state[0] - new_origin[0],
                                        neighbour->state[1] - new_origin[1],
                                        neighbour->state[2] - new_origin[2]);

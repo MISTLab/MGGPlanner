@@ -68,6 +68,7 @@ class GroundLayer {
   Eigen::Vector2d origin() const { return origin_; }
 
  private:
+  friend struct GroundLayerPendingTestPeer;
   struct Column {
     GroundVerdict verdict = GroundVerdict::kUnknown;
     bool dirty = true;
@@ -80,6 +81,7 @@ class GroundLayer {
   };
   int index(const Eigen::Vector2d& position) const;
   Eigen::Vector2d center(int index) const;
+  double dependencyRadius() const;
   Eigen::AlignedBox3d dependency(int index, double ground_z) const;
   void place(const Eigen::Vector3d& robot, double ground_z, bool clear);
   void refreshUnsupportedSeed();
@@ -96,6 +98,9 @@ class GroundLayer {
   double seed_ground_hint_ = 0;
   std::optional<StandingStart> standing_;
   int width_ = 0, height_ = 0, seed_ = -1;
+  // Retained dependency boxes do not move when near-equal grid centres remap.
+  // Bound their accumulated XY displacement without adding a spatial index.
+  double retained_dependency_drift_ = 0;
   std::vector<Column> columns_;
 };
 

@@ -44,11 +44,15 @@ Eigen::Vector2d GroundLayer::center(int i) const {
   return origin_ + resolution_ * Eigen::Vector2d(i % width_ + 0.5, i / width_ + 0.5);
 }
 
+double GroundLayer::dependencyRadius() const {
+  const double probe = std::max(0.2, 2 * resolution_);
+  return std::max(2 * resolution_ + probe + resolution_,
+                 robot_params_.getPlanningSize().head<2>().norm() / 2 + resolution_);
+}
 Eigen::AlignedBox3d GroundLayer::dependency(int i, double z) const {
   const double probe = std::max(0.2, 2 * resolution_);
   const Eigen::Vector3d size = robot_params_.getPlanningSize();
-  const double radius = std::max(2 * resolution_ + probe + resolution_,
-                                 size.head<2>().norm() / 2 + resolution_);
+  const double radius = dependencyRadius();
   const Eigen::Vector2d p = center(i);
   // Includes all eight native step/grade rays, their four offset probes,
   // and the body band. The parent's rays are added before projection.
@@ -75,6 +79,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
   if (bounds) {
     if (bounds->isEmpty()) {
       columns_.clear();
+      retained_dependency_drift_ = 0;
       width_ = height_ = 0;
       seed_ = -1;
       return;
@@ -106,6 +111,8 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
   height_ = height;
   columns_.assign(width_ * height_, Column{});
   std::vector<int> remap(old.size(), -1);
+  bool retained = false;
+  double remap_drift = 0;
   if (!clear) {
     for (int i = 0; i < old_width * old_height; ++i) {
       const Eigen::Vector2d p = old_origin + resolution_ *
@@ -114,9 +121,16 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
       if (j >= 0 && center(j).isApprox(p, 1e-9)) {
         columns_[j] = old[i];
         remap[i] = j;
+        retained = true;
+        remap_drift = std::max(remap_drift, (center(j) - p).lpNorm<Eigen::Infinity>());
       }
     }
   }
+  if (!retained) retained_dependency_drift_ = 0;
+  else if (remap_drift > 0)
+    retained_dependency_drift_ = std::nextafter(
+        retained_dependency_drift_ + remap_drift,
+        std::numeric_limits<double>::infinity());
   seed_ = !clear && old_seed >= 0 ? remap[old_seed] : -1;
   for (int i = 0; i < static_cast<int>(columns_.size()); ++i) {
     auto& column = columns_[i];
@@ -449,9 +463,39 @@ int GroundLayer::pendingCount() const {
 bool GroundLayer::pending(const Eigen::AlignedBox3d& region) const {
   MapChange change;
   change.boxes.push_back(region);
-  return std::any_of(columns_.begin(), columns_.end(), [&](const Column& c) {
+  if (columns_.empty() || region.isEmpty()) return false;
+  const auto reaches = [&](const Column& c) {
     return c.dirty && changeReaches(change, c.dependency);
-  });
+  };
+  // Each dependency contains its column's halo and at most an adjacent
+  // parent's halo. Scrolling keeps these world-coordinate dependencies.
+  // Accumulated remap drift matters at large world origins, where relative
+  // centre equality can preserve boxes across repeated sub-cell shifts.
+  // The spare index on each side covers arithmetic rounding;
+  // changeReaches remains the authority, including its inclusive-face slack.
+  const double reach = dependencyRadius() + resolution_ +
+                       retained_dependency_drift_ + 1e-9;
+  const double coordinate = std::max(origin_.cwiseAbs().maxCoeff(),
+      (origin_ + resolution_ * Eigen::Vector2d(width_, height_)).cwiseAbs().maxCoeff());
+  const double ulp = std::nextafter(coordinate,
+      std::numeric_limits<double>::infinity()) - coordinate;
+  // When floating-point coordinates cannot resolve cells reliably, preserve
+  // the full-scan predicate instead of relying on nominal index distances.
+  if (!region.min().allFinite() || !region.max().allFinite() ||
+      !std::isfinite(reach) || !std::isfinite(ulp) || ulp >= resolution_ / 4)
+    return std::any_of(columns_.begin(), columns_.end(), reaches);
+  const auto bound = [&](double value, double origin, int count, int spare) {
+    const double cell = std::floor((value - origin) / resolution_) + spare;
+    return static_cast<int>(std::clamp(cell, 0.0, double(count - 1)));
+  };
+  const int x0 = bound(region.min().x() - reach, origin_.x(), width_, -1);
+  const int x1 = bound(region.max().x() + reach, origin_.x(), width_, 1);
+  const int y0 = bound(region.min().y() - reach, origin_.y(), height_, -1);
+  const int y1 = bound(region.max().y() + reach, origin_.y(), height_, 1);
+  for (int y = y0; y <= y1; ++y)
+    for (int x = x0; x <= x1; ++x)
+      if (reaches(columns_[y * width_ + x])) return true;
+  return false;
 }
 bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
                                const Eigen::Vector2d& size) const {
