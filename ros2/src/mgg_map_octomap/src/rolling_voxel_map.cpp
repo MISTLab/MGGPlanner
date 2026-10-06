@@ -287,6 +287,9 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     float value = status_[s] == VoxelStatus::kUnknown ? 0.0f : log_odds_[s];
     value = std::clamp(value + (what == kHit ? kLogHit : kLogMiss),
                        kLogClampMin, kLogClampMax);
+    // A current obstacle return must not be hidden by earlier free-space
+    // confidence. Repeated hits accumulate; misses keep their hysteresis.
+    if (what == kHit) value = std::max(value, kLogHit);
     log_odds_[s] = value;
     const VoxelStatus now =
         value >= kLogOccupied ? VoxelStatus::kOccupied : VoxelStatus::kFree;

@@ -46,6 +46,48 @@ TEST(RollingVoxelMap, BoundsThroughMapInterface) {
   EXPECT_TRUE(interface.windowBounds()->min().isApprox(map.window().min()));
 }
 
+TEST(RollingVoxelMap, CurrentHitOverridesSaturatedFreeAndInvalidatesRegion) {
+  const Eigen::Vector3d obstacle(1.1, .1, 1.1);
+  const Eigen::Vector3d beyond(3.1, .1, 1.1);
+  for (bool hit_first : {false, true}) {
+    SCOPED_TRACE(hit_first);
+    RollingVoxelMap map(RollingWindowParams{});
+    for (int i = 0; i < 20; ++i) map.insertScan({beyond}, kRobot, kRobot);
+    ASSERT_EQ(map.getVoxelStatus(obstacle), VoxelStatus::kFree);
+    const auto before = map.revision();
+    // Duplicate returns and a crossing miss in either order still apply
+    // exactly one hit to this voxel in the current scan.
+    const std::vector<Eigen::Vector3d> scan = hit_first
+        ? std::vector<Eigen::Vector3d>{obstacle, obstacle, beyond}
+        : std::vector<Eigen::Vector3d>{beyond, obstacle, obstacle};
+    const auto hit = map.insertScan(scan, kRobot, kRobot);
+    EXPECT_EQ(map.getVoxelStatus(obstacle), VoxelStatus::kOccupied);
+    EXPECT_GT(hit.revision, before);
+    EXPECT_TRUE(mgg::changeReaches(hit, probe(obstacle)));
+    // One hit retains the normal three-miss clearing hysteresis. Duplicate
+    // rays above must not have accumulated extra confidence.
+    for (int i = 0; i < 2; ++i) {
+      map.insertScan({beyond}, kRobot, kRobot);
+      EXPECT_EQ(map.getVoxelStatus(obstacle), VoxelStatus::kOccupied);
+    }
+    const auto cleared = map.insertScan({beyond}, kRobot, kRobot);
+    EXPECT_EQ(map.getVoxelStatus(obstacle), VoxelStatus::kFree);
+    EXPECT_TRUE(mgg::changeReaches(cleared, probe(obstacle)));
+    EXPECT_GT(cleared.revision, hit.revision);
+  }
+}
+
+TEST(RollingVoxelMap, RepeatedHitsStillAccumulateConfidence) {
+  RollingVoxelMap map(RollingWindowParams{});
+  const Eigen::Vector3d obstacle(1.1, .1, 1.1);
+  const Eigen::Vector3d beyond(3.1, .1, 1.1);
+  for (int i = 0; i < 3; ++i) map.insertScan({obstacle}, kRobot, kRobot);
+  for (int i = 0; i < 3; ++i) map.insertScan({beyond}, kRobot, kRobot);
+  EXPECT_EQ(map.getVoxelStatus(obstacle), VoxelStatus::kOccupied);
+  for (int i = 0; i < 10; ++i) map.insertScan({beyond}, kRobot, kRobot);
+  EXPECT_EQ(map.getVoxelStatus(obstacle), VoxelStatus::kFree);
+}
+
 TEST(RollingVoxelMap, RollAndForget) {
   RollingVoxelMap map(RollingWindowParams{});
   const Eigen::Vector3d wall(-6.9, 0.1, 1.1);
@@ -323,6 +365,9 @@ struct FullWalkScanOracle {
       auto& cell = cells[at];
       cell.odds = std::clamp(cell.odds + float(std::log(hit ? .7 / .3 : .4 / .6)),
                             float(std::log(.12 / .88)), float(std::log(.97 / .03)));
+      // Current hits override historical free confidence, independently of
+      // the full-ray traversal used by this reference integrator.
+      if (hit) cell.odds = std::max(cell.odds, float(std::log(.7 / .3)));
       const auto next = cell.odds >= 0 ? VoxelStatus::kOccupied : VoxelStatus::kFree;
       if (next == cell.status) continue;
       cell.status = next;
