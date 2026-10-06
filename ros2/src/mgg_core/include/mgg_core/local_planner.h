@@ -1,5 +1,6 @@
 #ifndef MGG_CORE_LOCAL_PLANNER_H_
 #define MGG_CORE_LOCAL_PLANNER_H_
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -46,12 +47,27 @@ struct LocalPlanInputs {
   std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max();
 };
+/// Disjoint wall-clock phases within cycle_ms. Lattice includes exact-goal
+/// linking; certification includes retained-prefix and candidate certificates.
+/// Other includes projection/setup, candidate routing/turn checks and bookkeeping.
+/// Callback work before plan() is deliberately outside these phases.
+struct LocalPlanProfile {
+  double ground_ms = 0, lattice_ms = 0, dijkstra_ms = 0,
+         certification_ms = 0, other_ms = 0;
+  std::size_t lattice_vertices = 0, lattice_edges = 0,
+              certification_calls = 0, certification_poses = 0;
+  void finish(double cycle_ms) {
+    other_ms = std::max(0.0, cycle_ms - ground_ms - lattice_ms -
+                                dijkstra_ms - certification_ms);
+  }
+};
 struct LocalPlanResult {
   std::optional<LocalPathPlan> path;
   LocalStatus status = LocalStatus::kBlocked;
   std::string reason;
   bool checks_complete = false;
   double cycle_ms = 0;
+  LocalPlanProfile profile;
   // Driver exposes this cap through its feedback/control boundary. It does
   // not replace the executor's instantaneous remaining-distance fence.
   std::optional<double> speed_cap_mps;
@@ -99,7 +115,8 @@ class LocalPlanner {
 
  private:
   LocalPlanResult search(const LocalPlanInputs&,
-                         std::chrono::steady_clock::time_point);
+                         std::chrono::steady_clock::time_point,
+                         LocalPlanProfile&);
   bool certify(LocalPathPlan&, const NoGoZones&);
   /// Whether the planning footprint at `position` (driving height), facing
   /// `heading`, stays off every column the ground layer exports as refused.

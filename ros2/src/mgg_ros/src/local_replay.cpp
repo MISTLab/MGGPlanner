@@ -566,6 +566,7 @@ struct Replay {
     const auto result = core->plan(deadline);
     const auto invalidations = core->takeInvalidations();
     const double duration = accumulated_ms + milliseconds(Clock::now() - start);
+    const double input_callbacks_ms = accumulated_ms;
     const auto measured_callbacks = callback_count;
     clearTiming();
     if (p.contains("sequence_id") && p.contains("epoch")) {
@@ -602,6 +603,10 @@ struct Replay {
             {"reset_count", resets}, {"invalidations", invalidations.size()},
             {"suffix_withdrawals", core->suffixWithdrawals()},
             {"admitted_cells", std::count(occupancy.begin(), occupancy.end(), 0)}};
+    row["input_callbacks_ms"] = input_callbacks_ms;
+    row["core_plan_ms"] = result.cycle_ms;
+    row["replay_overhead_ms"] = std::max(0.0, duration - input_callbacks_ms - result.cycle_ms);
+    row.update(localPlanProfilePayload(result.profile));
     if (result.viewpoints_offered && result.viewpoints_scored) {
       row["viewpoints_offered"] = *result.viewpoints_offered;
       row["viewpoints_scored"] = *result.viewpoints_scored;

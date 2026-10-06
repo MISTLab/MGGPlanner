@@ -468,10 +468,13 @@ std::optional<Eigen::Isometry3d> LocalPlanningCore::resolve(
 
 LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   const auto start = Clock::now();
+  double ground_ms = 0;
   LocalPlanResult result;
   const auto finish = [&]() -> LocalPlanResult {
     result.cycle_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    result.profile.ground_ms += ground_ms;
+    result.profile.finish(result.cycle_ms);
     return result;
   };
   if (!have_pose_) {
@@ -487,7 +490,9 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   // This cycle replans whatever asked for it.
   replan_requested_ = false;
   applyStandingDisk();
+  const auto ground_start = Clock::now();
   recheckGround(deadline);
+  ground_ms = std::chrono::duration<double, std::milli>(Clock::now() - ground_start).count();
 
   LocalPlanInputs in;
   std::string failed;

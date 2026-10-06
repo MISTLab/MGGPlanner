@@ -11,6 +11,44 @@
 #include "mgg_core/planning_cancellation.h"
 using namespace mgg;
 
+namespace {
+void expectProfilePartition(const LocalPlanResult& result) {
+  const auto& p = result.profile;
+  double sum = 0;
+  for (double ms : {p.ground_ms, p.lattice_ms, p.dijkstra_ms,
+                    p.certification_ms, p.other_ms}) {
+    EXPECT_TRUE(std::isfinite(ms));
+    EXPECT_GE(ms, 0);
+    sum += ms;
+  }
+  EXPECT_NEAR(sum, result.cycle_ms, 1e-8);
+}
+}
+
+TEST(LocalPlanner, ProfilePartitionsSuccessfulAndEarlyReturnWork) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  const auto moving = planner.plan(in, {});
+  ASSERT_TRUE(moving.path) << moving.reason;
+  expectProfilePartition(moving);
+  EXPECT_EQ(moving.profile.ground_ms, 0);  // Ground repair belongs to the driver.
+  EXPECT_GT(moving.profile.lattice_ms, 0);
+  EXPECT_GT(moving.profile.dijkstra_ms, 0);
+  EXPECT_GT(moving.profile.certification_ms, 0);
+  EXPECT_GT(moving.profile.lattice_vertices, 1u);
+  EXPECT_GT(moving.profile.lattice_edges, 0u);
+  EXPECT_GT(moving.profile.certification_calls, 0u);
+  EXPECT_GE(moving.profile.certification_poses, moving.path->poses.size());
+  in.target.reset();
+  const auto waiting = planner.plan(in, {});
+  expectProfilePartition(waiting);
+  EXPECT_EQ(waiting.profile.lattice_ms, 0);
+  EXPECT_EQ(waiting.profile.dijkstra_ms, 0);
+  EXPECT_EQ(waiting.profile.certification_ms, 0);
+  EXPECT_EQ(waiting.profile.certification_calls, 0u);
+}
+
 TEST(LocalPlanner, CorridorAndSplice) {
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
@@ -270,6 +308,8 @@ TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {
   });
   auto result = planner.plan(in, {});
   EXPECT_TRUE(cancelled);
+  expectProfilePartition(result);
+  EXPECT_GT(result.profile.lattice_ms, 0);
   EXPECT_FALSE(result.path);
   EXPECT_FALSE(result.checks_complete);
 }

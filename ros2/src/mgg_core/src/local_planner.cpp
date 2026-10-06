@@ -12,6 +12,14 @@
 namespace mgg {
 namespace {
 using Clock = std::chrono::steady_clock;
+// Records partial work too when deadline cancellation unwinds the search.
+struct PhaseTimer {
+  double& elapsed;
+  Clock::time_point start = Clock::now();
+  ~PhaseTimer() {
+    elapsed += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  }
+};
 std::vector<Eigen::Vector3d> points(const LocalPathPlan& path) {
   std::vector<Eigen::Vector3d> out;
   for (const auto& p : path.poses) out.push_back(p.head<3>());
@@ -252,11 +260,12 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
   zones_ = in.no_go_zones;
   track_.add(in.pose);
   LocalPlanResult result;
+  LocalPlanProfile profile;
   const auto* parent = planning_cancelled;
   PlanningCancellationScope scope(
       [&] { return Clock::now() >= deadline || (parent && (*parent)()); });
   try {
-    result = search(in, deadline);
+    result = search(in, deadline, profile);
     if (result.path)
       result.path->map_revision = std::max(in.map_revision, change.revision);
   } catch (const std::invalid_argument& error) {
@@ -269,12 +278,21 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
   }
   result.cycle_ms =
       std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  profile.finish(result.cycle_ms);
+  result.profile = profile;
   return result;
 }
 LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
-                                     Clock::time_point deadline) {
+                                     Clock::time_point deadline,
+                                     LocalPlanProfile& profile) {
   LocalPlanResult result;
   result.reason = "no certified local route";
+  const auto timed_certify = [&](LocalPathPlan& path, const NoGoZones& zones) {
+    PhaseTimer timer{profile.certification_ms};
+    ++profile.certification_calls;
+    profile.certification_poses += path.poses.size();
+    return certify(path, zones);
+  };
   if (!in.pose.allFinite() || !std::isfinite(in.speed_mps) ||
       !std::isfinite(in.progress_m) || !std::isfinite(in.goal_tolerance_m) ||
       in.goal_tolerance_m < 0 || (in.target && !in.target->allFinite())) {
@@ -329,12 +347,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   if (same && !in.executing_invalid &&
       in.executing_path->reverse.size() == in.executing_path->poses.size()) {
     prefix = committedPrefix(*in.executing_path, in.progress_m, commit);
-    if (!certify(prefix, in.no_go_zones)) {
+    if (!timed_certify(prefix, in.no_go_zones)) {
       // The executor is held to the path's own commitment, not to this
       // cycle's horizon. When only what lies beyond it lost certification,
       // extend from the rest of that commitment: no BREAK, no stop.
       prefix = remainingCommitment(*in.executing_path, in.progress_m);
-      if (!certify(prefix, in.no_go_zones)) prefix = LocalPathPlan{};
+      if (!timed_certify(prefix, in.no_go_zones)) prefix = LocalPathPlan{};
     }
   }
   bool search_complete = true;
@@ -349,7 +367,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     if (path.poses.size() > 1 &&
         !standingArrivalAdmissible(path.poses.back(), in.goal_tolerance_m))
       return false;
-    if (!certify(path, in.no_go_zones)) return false;
+    if (!timed_certify(path, in.no_go_zones)) return false;
     // A stationary terminal is a stop request, not a new motion segment.
     // Accept it even while slowing down; the executor fences velocity and
     // rechecks goal tolerance. Moving terminals still need stopping space.
@@ -503,7 +521,10 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   auto* root_vertex = new Vertex(graph.generateVertexID(), root);
   root_vertex->is_hanging = hanging_root;
   graph.addVertex(root_vertex);
-  const auto lattice = buildGridGraph(graph, root, grid, ctx, 0);
+  const auto lattice = [&] {
+    PhaseTimer timer{profile.lattice_ms};
+    return buildGridGraph(graph, root, grid, ctx, 0);
+  }();
   search_complete = !lattice.hit_limit;
   auto room = cache_.turnRoom([&](const StateVec& p) {
     return roomToTurn(map_, robot_, planning_, p,
@@ -518,6 +539,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // Add a locally observed exact endpoint so goal tolerance is independent
   // of grid spacing. A failed connector never prevents partial progress.
   if (interior(window, *aim)) {
+    PhaseTimer timer{profile.lattice_ms};
     if (const auto local = onLocalGround(*aim)) {
       StateVec goal;
       goal << *local, root[3];
@@ -525,8 +547,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         linkGoalToLattice(graph, goal, ctx, [](const Vertex&) { return true; });
     }
   }
+  profile.lattice_vertices = graph.getNumVertices();
+  profile.lattice_edges = graph.getNumEdges();
   ShortestPathsReport shortest;
-  if (!graph.findShortestPaths(0, shortest, deadline) || !shortest.status) {
+  const bool reached = [&] {
+    PhaseTimer timer{profile.dijkstra_ms};
+    return graph.findShortestPaths(0, shortest, deadline);
+  }();
+  if (!reached || !shortest.status) {
     result.reason = shortest.cut_short ? "local Dijkstra budget exhausted"
                                       : "local grid has no reachable departure";
     return result;

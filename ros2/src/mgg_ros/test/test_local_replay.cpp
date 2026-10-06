@@ -328,6 +328,23 @@ TEST(LocalReplay, RealSearchAndTimingScope) {
   EXPECT_EQ(rows[1]["callback_count"], 1);  // active feedback
   EXPECT_EQ(rows[2]["callback_count"], 4);  // four active wall scans
   EXPECT_EQ(rows[3]["callback_count"], 0);  // new session starts a fresh window
+  for (size_t i = 0; i < 4; ++i) {
+    const auto& row = rows[i];
+    double phases = 0;
+    for (const auto& ms : row.at("phase_ms")) {
+      EXPECT_GE(ms.get<double>(), 0);
+      phases += ms.get<double>();
+    }
+    EXPECT_NEAR(phases, row.at("core_plan_ms").get<double>(), 1e-8);
+    const double callbacks = row.at("input_callbacks_ms").get<double>();
+    const double overhead = row.at("replay_overhead_ms").get<double>();
+    EXPECT_GE(callbacks, 0);
+    EXPECT_GE(overhead, 0);
+    EXPECT_NEAR(callbacks + phases + overhead, row.at("duration_ms").get<double>(), 1e-8);
+  }
+  EXPECT_GT(rows[2]["input_callbacks_ms"].get<double>(), 0);
+  EXPECT_GT(rows[0]["phase_ms"]["ground"].get<double>(), 0);
+  EXPECT_GT(rows[0]["counts"]["certification_calls"].get<size_t>(), 0);
 }
 TEST(LocalReplay, RequestsFromEvents) {
   Bundle bundle;

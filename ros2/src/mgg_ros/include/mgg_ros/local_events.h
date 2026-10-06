@@ -29,6 +29,9 @@
 
 namespace mgg {
 
+/// Disjoint plan phases and work counts; timings never enter output digests.
+nlohmann::json localPlanProfilePayload(const LocalPlanProfile& profile);
+
 /// local_plan. `outcome` is "path" when the cycle produced a path, else
 /// waiting_for_map or blocked from its status, else no_path;
 /// path_length_m is null without a path. Extras: epoch, sequence_id,

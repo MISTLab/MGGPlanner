@@ -47,6 +47,16 @@ std::string modeName(LocalMode mode) {
 
 }  // namespace
 
+nlohmann::json localPlanProfilePayload(const LocalPlanProfile& p) {
+  return {{"phase_ms", {{"ground", p.ground_ms}, {"lattice", p.lattice_ms},
+                        {"dijkstra", p.dijkstra_ms},
+                        {"certification", p.certification_ms}, {"other", p.other_ms}}},
+          {"counts", {{"lattice_vertices", p.lattice_vertices},
+                      {"lattice_edges", p.lattice_edges},
+                      {"certification_calls", p.certification_calls},
+                      {"certification_poses", p.certification_poses}}}};
+}
+
 nlohmann::json localPlanPayload(const LocalPlanResult& result,
                                 const std::string& session_id,
                                 const std::string& request_id,
@@ -57,6 +67,7 @@ nlohmann::json localPlanPayload(const LocalPlanResult& result,
                       {"map_revision", map_revision},
                       {"checks_complete", result.checks_complete},
                       {"reason", result.reason}};
+  j.update(localPlanProfilePayload(result.profile));
   if (result.candidate_count) j["frontier_count"] = *result.candidate_count;
   if (result.refusals) {
     const auto& refused = *result.refusals;
