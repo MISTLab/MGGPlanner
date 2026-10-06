@@ -45,6 +45,7 @@ add_library(${PROJECT_NAME}
   src/local_route.cpp
   src/local_path.cpp
   src/local_planner.cpp
+  src/rolling_ground_search.cpp
   src/recent_track.cpp
   src/gain.cpp
   src/trajectory.cpp
@@ -85,6 +86,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_local_path ${PROJECT_NAME})
   ament_add_gtest(test_local_planner test/test_local_planner.cpp)
   target_link_libraries(test_local_planner ${PROJECT_NAME})
+  ament_add_gtest(test_rolling_ground_search test/test_rolling_ground_search.cpp)
+  target_link_libraries(test_rolling_ground_search ${PROJECT_NAME})
   ament_add_gtest(test_recent_track test/test_recent_track.cpp)
   target_link_libraries(test_recent_track ${PROJECT_NAME})
 

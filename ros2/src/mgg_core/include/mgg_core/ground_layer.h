@@ -58,6 +58,10 @@ class GroundLayer {
   int pendingCount() const;
   bool pending(const Eigen::AlignedBox3d& region) const;
   GroundVerdict verdict(const Eigen::Vector2d& position) const;
+  /// Current-floor support for direct grid search. Pending, refused, unknown
+  /// and synthetic standing-start columns never provide a search destination.
+  /// Reads the same retained columns as the exported terrain layer.
+  std::optional<double> observedGroundHeight(const Eigen::Vector2d& position) const;
   /// Whether a footprint of `size` centred at `at`, facing `heading`,
   /// overlaps a column exported as refused (occupancy 100): Nav2's costmap
   /// would put that footprint on lethal terrain.

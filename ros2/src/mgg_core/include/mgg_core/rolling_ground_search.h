@@ -1,0 +1,59 @@
+#ifndef MGG_CORE_ROLLING_GROUND_SEARCH_H_
+#define MGG_CORE_ROLLING_GROUND_SEARCH_H_
+
+#include <chrono>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <vector>
+
+#include "mgg_core/ground_layer.h"
+#include "mgg_core/types.h"
+
+namespace mgg {
+struct GroundGridSearchOptions {
+  double resolution_m = 0.4;
+  double connection_radius_m = 0.6;
+  double root_connection_radius_m = 0.6;
+  std::size_t max_settled = 3000;
+  std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::time_point::max();
+};
+struct GroundGridNode {
+  StateVec state = StateVec::Zero();
+  double distance = std::numeric_limits<double>::infinity();
+  int parent = -1;
+  bool settled = false;
+};
+struct GroundGridSearchResult {
+  // Root is 0; grid IDs are row-major. Unavailable/unsettled cells are not routes.
+  std::vector<GroundGridNode> nodes;
+  std::optional<int> exact_goal_id;
+  bool hit_limit = false;
+  std::size_t settled_count = 0, checked_edges = 0, admitted_edges = 0;
+  std::vector<StateVec> route(int id) const;
+};
+
+/// Ordinary Dijkstra over implicit eight-neighbour XY topology. GroundLayer
+/// owns persistent surface evidence; this class stores no second validity or
+/// projection cache. The map/layer must remain unchanged during search.
+class GroundGridSearch {
+ public:
+  using Options = GroundGridSearchOptions;
+  using CheckedEdge = std::function<std::optional<double>(
+      const StateVec&, const StateVec&, bool root_edge)>;
+  GroundGridSearch(const GroundLayer& layer, double max_ground_height)
+      : layer_(layer), max_ground_height_(max_ground_height) {}
+  /// window is the permitted planning interior. Root and an already projected
+  /// exact goal are transient. checked_edge certifies every connector and
+  /// neighbour transition and supplies its finite nonnegative Dijkstra cost.
+  GroundGridSearchResult search(const Eigen::AlignedBox3d& window,
+      const StateVec& root, const std::optional<StateVec>& goal,
+      const CheckedEdge& checked_edge,
+      const GroundGridSearchOptions& options = {}) const;
+ private:
+  const GroundLayer& layer_;
+  double max_ground_height_;
+};
+}  // namespace mgg
+#endif

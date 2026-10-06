@@ -212,6 +212,12 @@ void expandGraphFrom(GraphManager& graph, Vertex& new_vertex, Vertex* parent,
 bool latticeEdgeTraversable(const ExpandContext& ctx, const Vertex& from,
                              const Vertex& to, ExpandGraphReport& rep);
 
+/// Checks a direct single-floor grid connection without allocating graph
+/// vertices. A transient root retains the local standing-start departure
+/// policy; ordinary edges reuse the spatially invalidated certificate cache.
+bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
+                              const StateVec& to, bool root_edge);
+
 /// Adds edges from `new_vertex`, already in `graph`, to every vertex within
 /// nearest_range whose straight connection is between edge_length_min and
 /// edge_length_max and runs through space the map knows to be free

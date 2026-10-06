@@ -6,7 +6,7 @@
 #include <tuple>
 
 #include "mgg_core/departure.h"
-#include "mgg_core/grid_graph.h"
+#include "mgg_core/rolling_ground_search.h"
 #include "mgg_core/local_route.h"
 #include "mgg_core/planning_cancellation.h"
 namespace mgg {
@@ -328,13 +328,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // the local ground at the same XY, or nothing: never a guessed height.
   const auto onLocalGround =
       [&](const Eigen::Vector3d& p) -> std::optional<Eigen::Vector3d> {
-    Eigen::Vector3d sample = p;
-    VoxelStatus status = VoxelStatus::kUnknown;
-    const double below = ground.projectGoal(sample, status);
-    if (status != VoxelStatus::kOccupied || !std::isfinite(below))
-      return std::nullopt;
-    return Eigen::Vector3d(p.x(), p.y(),
-                           p.z() - below + planning_.max_ground_height);
+    const auto floor = layer_.observedGroundHeight(p.head<2>());
+    if (!floor) return std::nullopt;
+    return Eigen::Vector3d(p.x(), p.y(), *floor + planning_.max_ground_height);
   };
   // in.target placed on the local ground, for linking and terminal checks;
   // unset where the local map has no ground for it.
@@ -515,34 +511,52 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     ctx.preserve_hanging_root_start_height = true;
     ctx.root_is_robot = true;
   }
-  ctx.deadline =
-      std::min(deadline, Clock::now() + std::chrono::milliseconds(170));
-  GridGraphParams grid;
-  grid.world_aligned = true;
-  grid.resolution = {0.4, 0.4, 0.4};
-  grid.min_val = window.min() - root.head<3>();
-  grid.max_val = window.max() - root.head<3>();
-  grid.min_val.x() += 0.6;
-  grid.min_val.y() += 0.6;
-  grid.max_val.x() -= 0.6;
-  grid.max_val.y() -= 0.6;
-  grid.min_val.z() = 0;
-  grid.max_val.z() = 0;
-  if ((grid.min_val.array() > 0).any() || (grid.max_val.array() < 0).any()) {
+  Eigen::AlignedBox3d search_window = window;
+  search_window.min().head<2>().array() += 0.6;
+  search_window.max().head<2>().array() -= 0.6;
+  if (!search_window.contains(root.head<3>())) {
     result.reason = "splice root outside planning interior";
     return result;
   }
-  GraphManager graph;
-  auto* root_vertex = new Vertex(graph.generateVertexID(), root);
-  root_vertex->is_hanging = hanging_root;
-  graph.addVertex(root_vertex);
-  const auto lattice = [&] {
+  std::optional<StateVec> goal;
+  if (interior(window, *aim)) {
+    if (const auto local = onLocalGround(*aim)) {
+      StateVec state;
+      state << *local, root[3];
+      if (!layer_.pending(dependency(state, state))) goal = state;
+    }
+  }
+  GroundGridSearch::Options options;
+  options.deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(170));
+  options.root_connection_radius_m = hanging_root
+      ? std::max(0.6, standing_->radius) : 0.6;
+  const auto checked_edge = [&](const StateVec& from, const StateVec& to,
+                                bool root_edge) -> std::optional<double> {
     PhaseTimer timer{profile.lattice_ms};
-    ProfileScope timed_build(in.profile_grid ? &profile.grid_build_total : nullptr);
+    const bool goal_edge = goal && to.head<3>() == goal->head<3>();
+    ProfileScope timed(in.profile_grid ? (goal_edge ? &profile.grid_goal_link_total
+                                                   : &profile.grid_build_total) : nullptr);
     GridProfileScope observer(ground, in.profile_grid ? &profile.grid_work : nullptr);
-    return buildGridGraph(graph, root, grid, ctx, 0);
-  }();
+    ProfileScope lattice_time(in.profile_grid ? &profile.grid_work.lattice : nullptr);
+    // Pending ground is never reusable merely because its old edge certificate
+    // survived. The ground layer can withdraw descendants beyond changed voxels.
+    if (layer_.pending(dependency(from, to))) return std::nullopt;
+    if (!localGridEdgeTraversable(ctx, from, to, root_edge)) return std::nullopt;
+    return planning_.path_clearance_margin > 0
+        ? ground.clearanceCost(from.head<3>(), to.head<3>(), ctx.robot_box_size)
+        : (to.head<3>() - from.head<3>()).norm();
+  };
+  const auto search_started = Clock::now();
+  const double geometry_before = profile.lattice_ms;
+  const auto lattice = GroundGridSearch(layer_, planning_.max_ground_height)
+      .search(search_window, root, goal, checked_edge, options);
+  profile.dijkstra_ms += std::max(0.0,
+      std::chrono::duration<double, std::milli>(Clock::now() - search_started).count()
+      - (profile.lattice_ms - geometry_before));
   search_complete = !lattice.hit_limit;
+  profile.lattice_vertices = lattice.settled_count;
+  profile.lattice_edges = lattice.admitted_edges;
+  if (in.profile_grid) profile.grid_work.budget_exhausted = lattice.hit_limit;
   auto room = cache_.turnRoom([&](const StateVec& p) {
     return roomToTurn(map_, robot_, planning_, p,
                       standing_ ? &*standing_ : nullptr,
@@ -551,33 +565,10 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   auto slope = cache_.slope([&](const Eigen::Vector3d& p) {
     return groundSlope(ground, p, robot_.size.head<2>().maxCoeff(), nullptr);
   });
-  PathTurnCheck turns(graph, robot_, room, slope);
+  // PathTurnCheck uses the supplied map slope, not graph topology.
+  GraphManager turn_context;
+  PathTurnCheck turns(turn_context, robot_, room, slope);
   turns.setUnmeasuredSlope(standingSlope());
-  // Add a locally observed exact endpoint so goal tolerance is independent
-  // of grid spacing. A failed connector never prevents partial progress.
-  if (interior(window, *aim)) {
-    PhaseTimer timer{profile.lattice_ms};
-    ProfileScope timed_link(in.profile_grid ? &profile.grid_goal_link_total : nullptr);
-    GridProfileScope observer(ground, in.profile_grid ? &profile.grid_work : nullptr);
-    if (const auto local = onLocalGround(*aim)) {
-      StateVec goal;
-      goal << *local, root[3];
-      if (!layer_.pending(dependency(goal, goal)))
-        linkGoalToLattice(graph, goal, ctx, [](const Vertex&) { return true; });
-    }
-  }
-  profile.lattice_vertices = graph.getNumVertices();
-  profile.lattice_edges = graph.getNumEdges();
-  ShortestPathsReport shortest;
-  const bool reached = [&] {
-    PhaseTimer timer{profile.dijkstra_ms};
-    return graph.findShortestPaths(0, shortest, deadline);
-  }();
-  if (!reached || !shortest.status) {
-    result.reason = shortest.cut_short ? "local Dijkstra budget exhausted"
-                                      : "local grid has no reachable departure";
-    return result;
-  }
   struct Candidate {
     int id;
     double gap, cost;
@@ -591,21 +582,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   const bool blind_target_departure =
       hanging_root && !groundObserved(ground, root.head<3>()) &&
       standing_->covers(aim->head<2>()) && !groundObserved(ground, *aim);
-  for (const auto& entry : graph.vertices_map_) {
+  for (int id = 1; id < static_cast<int>(lattice.nodes.size()); ++id) {
     planningCheckpoint();
-    const auto& v = *entry.second;
-    const auto parent = shortest.parent_id_map.find(v.id);
-    const auto cost = shortest.distance_map.find(v.id);
-    if (v.id == 0 || parent == shortest.parent_id_map.end() ||
-        parent->second == v.id || cost == shortest.distance_map.end() ||
-        !std::isfinite(cost->second) || !interior(window, v.state.head<3>()))
-      continue;
-    const double gap = (v.state.head<2>() - aim->head<2>()).norm();
-    // Once the nearest reachable point is reached, wait for new guidance or
-    // observations instead of wandering sideways and declaring arrival.
+    const auto& node = lattice.nodes[id];
+    if (!node.settled || node.parent < 0 || !std::isfinite(node.distance) ||
+        !interior(window, node.state.head<3>())) continue;
+    const double gap = (node.state.head<2>() - aim->head<2>()).norm();
+    // Once the nearest reachable point is reached, wait for new guidance.
     if (gap + 1e-6 >= root_gap && !blind_target_departure) continue;
-    if (blind_target_departure && !groundObserved(ground, v.state.head<3>())) continue;
-    candidates.push_back({v.id, gap, cost->second});
+    if (blind_target_departure && !groundObserved(ground, node.state.head<3>())) continue;
+    candidates.push_back({id, gap, node.distance});
   }
   std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
     return std::tie(a.gap, a.cost, a.id) < std::tie(b.gap, b.cost, b.id);
@@ -614,20 +600,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   CandidateRefusals refusals;
   for (const auto& candidate : candidates) {
     planningCheckpoint();
-    std::vector<Vertex*> vertices;
-    graph.getShortestPath(candidate.id, shortest, true, vertices);
-    // Dijkstra is geometric; certification remains the authority for
-    // heading-dependent turns. Reject an unsafe shortest path, never
-    // replace it with an unchecked fallback or a second route search.
-    if (vertices.size() < 2 || !turns(vertices)) {
+    const auto route = lattice.route(candidate.id);
+    std::vector<Eigen::Vector3d> route_points;
+    for (const auto& state : route) route_points.push_back(state.head<3>());
+    // Geometric Dijkstra does not decide whether heading-dependent turns
+    // are safe. Retain the same map-based turn and final path certificates.
+    if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
       ++refusals.unrouted;
       continue;
     }
     auto path = identity;
     path.poses = {root};
     path.reverse = {false};
-    std::vector<StateVec> route;
-    for (const auto* v : vertices) route.push_back(v->state);
     // Preserve Dijkstra's checked edges. Only resample for the controller.
     for (size_t i = 0; i + 1 < route.size(); ++i) {
       const size_t next = i + 1;

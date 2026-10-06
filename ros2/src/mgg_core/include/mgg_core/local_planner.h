@@ -59,10 +59,10 @@ struct LocalPlanProfile {
          certification_ms = 0, other_ms = 0;
   std::size_t lattice_vertices = 0, lattice_edges = 0,
               certification_calls = 0, certification_poses = 0;
-  /// Inclusive, overlapping work ONLY inside lattice construction/goal linking.
+  /// Inclusive, overlapping geometry work inside direct grid search.
   /// These counters are children of lattice_ms, never additional phases.
-  /// grid_work.lattice starts after buildGridGraph's column setup/sort;
-  /// grid_build_total covers that upfront work as well.
+  /// grid_build_total counts ordinary connection checks; grid_goal_link_total
+  /// counts exact-goal connectors. Dijkstra queue/array work is separate.
   bool grid_profile_enabled = false;
   PlanProfile grid_work;
   ProfileCounter grid_build_total, grid_goal_link_total;

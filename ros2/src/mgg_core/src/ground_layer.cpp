@@ -505,6 +505,17 @@ bool GroundLayer::pending(const Eigen::AlignedBox3d& region) const {
       if (reaches(columns_[y * width_ + x])) return true;
   return false;
 }
+std::optional<double> GroundLayer::observedGroundHeight(
+    const Eigen::Vector2d& position) const {
+  const int i = index(position);
+  if (i < 0) return std::nullopt;
+  const auto& column = columns_[i];
+  if (column.dirty || !column.observed || column.standing ||
+      column.verdict != GroundVerdict::kAdmitted)
+    return std::nullopt;
+  return column.ground_z;
+}
+
 bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
                                const Eigen::Vector2d& size) const {
   if (columns_.empty() || !at.allFinite() || !std::isfinite(heading))

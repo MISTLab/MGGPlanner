@@ -49,10 +49,10 @@ TEST(LocalPlanner, ProfilePartitionsSuccessfulAndEarlyReturnWork) {
   EXPECT_GT(moving.profile.certification_calls, 0u);
   EXPECT_GE(moving.profile.certification_poses, moving.path->poses.size());
   const auto& p = moving.profile;
-  EXPECT_EQ(p.grid_build_total.calls, 1u);
-  EXPECT_EQ(p.grid_goal_link_total.calls, 1u);
-  EXPECT_EQ(p.grid_work.lattice.calls, 1u);
-  EXPECT_LE(p.grid_work.lattice.ns, p.grid_build_total.ns);
+  EXPECT_GT(p.grid_build_total.calls, 0u);
+  EXPECT_GT(p.grid_goal_link_total.calls, 0u);
+  EXPECT_GT(p.grid_work.lattice.calls, 0u);
+  EXPECT_LE(p.grid_work.lattice.ns, p.grid_build_total.ns + p.grid_goal_link_total.ns);
   EXPECT_LE(p.grid_build_total.ms() + p.grid_goal_link_total.ms(), p.lattice_ms);
   EXPECT_GT(p.grid_work.projection.calls, 0u);
   EXPECT_GT(p.grid_work.ground_rays.calls, 0u);
@@ -345,10 +345,10 @@ TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {
   EXPECT_TRUE(cancelled);
   expectProfilePartition(result);
   EXPECT_GT(result.profile.lattice_ms, 0);
-  EXPECT_EQ(result.profile.grid_build_total.calls, 1u);
+  EXPECT_GT(result.profile.grid_build_total.calls, 0u);
   EXPECT_GT(result.profile.grid_build_total.ns, 0u);
   EXPECT_GT(result.profile.grid_work.projection.calls, 0u);
-  EXPECT_LE(result.profile.grid_work.lattice.ns, result.profile.grid_build_total.ns);
+  EXPECT_LE(result.profile.grid_work.lattice.ns, result.profile.grid_build_total.ns + result.profile.grid_goal_link_total.ns);
   EXPECT_FALSE(result.path);
   EXPECT_FALSE(result.checks_complete);
 }
@@ -868,13 +868,124 @@ TEST(LocalPlanner, DijkstraMakesCertifiedProgressAroundObstacle) {
   in.target = Eigen::Vector3d(6, 0, .5);
   const auto result = planner.plan(in, {});
   ASSERT_TRUE(result.path) << result.reason;
-  // The rectangle's geometric shortest path turns too close to its corner.
-  // A different endpoint gives a certified detour; partial progress is not arrival.
-  EXPECT_FALSE(result.path->reaches_goal);
+  // The detour may reach the goal or end at certified partial progress.
+  // Arrival must agree with the endpoint, independently of grid topology.
+  const double goal_gap =
+      (result.path->poses.back().head<3>() - *in.target).norm();
+  if (result.path->reaches_goal)
+    EXPECT_LE(goal_gap, in.goal_tolerance_m + 1e-9);
+  else
+    EXPECT_GT(goal_gap, in.goal_tolerance_m);
   EXPECT_GT(result.path->poses.back().x(), 3.0);
   EXPECT_LT((result.path->poses.back().head<2>() - in.target->head<2>()).norm(),
             (in.pose.head<2>() - in.target->head<2>()).norm());
   EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
   EXPECT_TRUE(std::any_of(result.path->poses.begin(), result.path->poses.end(),
                           [](const StateVec& p) { return std::abs(p.y()) > .6; }));
+}
+
+TEST(LocalPlanner, RepeatedSearchWithdrawsAndRecoversAfterObstacleChanges) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  const auto in = s.inputs();
+  const auto clear = planner.plan(in, {});
+  ASSERT_TRUE(clear.path) << clear.reason;
+  ASSERT_TRUE(clear.path->reaches_goal);
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto unchanged = planner.plan(in, {});
+    ASSERT_TRUE(unchanged.path) << unchanged.reason;
+    EXPECT_EQ(unchanged.path->poses, clear.path->poses);
+    EXPECT_TRUE(planner.pathStillCertified(*unchanged.path, 0));
+  }
+
+  // Change the same planner's map twice: stale successes must not cross
+  // the wall, and stale failures must not survive its removal.
+  const Eigen::AlignedBox3d wall(Eigen::Vector3d(4, -8, -2),
+                                 Eigen::Vector3d(4.4, 8, 4));
+  s.map.wall_x = 4;
+  for (bool occupied : {true, false}) {
+    SCOPED_TRACE(occupied);
+    s.map.wall = occupied;
+    const MapChange change{occupied ? 2u : 3u, {wall}, false};
+    s.layer.withdraw(change);
+    s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+    const auto changed = planner.plan(in, change);
+    ASSERT_TRUE(changed.path) << changed.reason;
+    EXPECT_TRUE(planner.pathStillCertified(*changed.path, 0));
+    if (occupied) {
+      EXPECT_FALSE(changed.path->reaches_goal);
+      for (const auto& pose : changed.path->poses) EXPECT_LT(pose.x(), 4);
+      EXPECT_FALSE(planner.pathStillCertified(*clear.path, 0));
+    } else {
+      EXPECT_TRUE(changed.path->reaches_goal);
+      EXPECT_GT(changed.path->poses.back().x(), 6.5);
+    }
+  }
+}
+
+TEST(LocalPlanner, RepeatedSearchRecoversWhenNoGoPolicyIsRemoved) {
+  mgg_test::LocalScene s;
+  s.map.narrow = true;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.pose = {2, 0, .5, 0};
+  in.target = Eigen::Vector3d(6, 0, .5);
+  const auto before = planner.plan(in, {});
+  ASSERT_TRUE(before.path) << before.reason;
+  ASSERT_TRUE(before.path->reaches_goal);
+  in.no_go_zones.set({{4, 0}}, .8);
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto blocked = planner.plan(in, {});
+    EXPECT_FALSE(blocked.path) << blocked.reason;
+  }
+  // No map change and no planner/cache reset: policy changes alone must
+  // invalidate both accepted and refused links from earlier searches.
+  in.no_go_zones.set({}, 0);
+  const auto restored = planner.plan(in, {});
+  ASSERT_TRUE(restored.path) << restored.reason;
+  EXPECT_TRUE(restored.path->reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(*restored.path, 0));
+}
+
+TEST(LocalPlanner, ScrolledUnknownWindowCannotReusePreviousFloorSearch) {
+  struct MovingWindow : mgg_test::LocalMap {
+    double shift = 0;
+    std::optional<Eigen::AlignedBox3d> windowBounds() const override {
+      return Eigen::AlignedBox3d(Eigen::Vector3d(shift - 8, -8, -2),
+                                 Eigen::Vector3d(shift + 8, 8, 4));
+    }
+  } map;
+  const auto planning = mgg_test::localPlanning();
+  const auto robot = mgg_test::localRobot();
+  GroundLayer layer(map, planning, robot);
+  layer.reset({0, 0, .5}, 0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  CertificationCache cache{dependencyHalos(robot, planning, .2, 5)};
+  SensorParams unused;
+  LocalPlanner planner(map, layer, cache, planning, robot, unused);
+  LocalPlanInputs in;
+  in.pose = {0, 0, .5, 0};
+  in.target = Eigen::Vector3d(7, 0, .5);
+  in.speed_mps = .6;
+  in.session_id = "scroll";
+  ASSERT_TRUE(planner.plan(in, {}).path);
+  const auto old_window = *map.windowBounds();
+  map.shift = 20;
+  const auto new_window = *map.windowBounds();
+  in.pose.x() = 20;
+  in.target->x() = 27;
+  layer.recenter(in.pose.head<3>(), 0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  const auto outside = planner.plan(in, MapChange{2, {old_window, new_window}, false});
+  EXPECT_FALSE(outside.path) << outside.reason;
+  // Scroll back into observed terrain, still using the same search object.
+  map.shift = 0;
+  in.pose.x() = 0;
+  in.target->x() = 7;
+  layer.recenter(in.pose.head<3>(), 0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  const auto returned = planner.plan(in, MapChange{3, {old_window, new_window}, false});
+  ASSERT_TRUE(returned.path) << returned.reason;
+  EXPECT_TRUE(returned.path->reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(*returned.path, 0));
 }

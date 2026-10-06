@@ -469,6 +469,35 @@ bool latticeEdgeTraversable(const ExpandContext& ctx, const Vertex& from,
          (!ctx.projected_edge_admissible || ctx.projected_edge_admissible(edge));
 }
 
+bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
+                              const StateVec& to, bool root_edge) {
+  const Eigen::Vector3d origin = from.head<3>();
+  const Eigen::Vector3d end = to.head<3>();
+  const Eigen::Vector3d direction = end - origin;
+  const Eigen::Vector3d offset = ctx.robot->offsetForHeading(
+      std::atan2(direction.y(), direction.x()));
+  const Eigen::Vector3d start = origin + offset;
+  const Eigen::Vector3d finish = end + offset;
+  if (geofenceBlocks(ctx, start, finish)) return false;
+  if (ctx.strict_projected_endpoint &&
+      ctx.map->getStrictBoxStatus(finish, ctx.robot_box_size) != VoxelStatus::kFree)
+    return false;
+  const bool hanging = root_edge && ctx.hanging_root_unknown_body_disk.has_value();
+  if (hanging && direction.norm() > ctx.hanging_root_edge_length_max + 1e-9)
+    return false;
+  ExpandGraphReport report;
+  std::vector<Eigen::Vector3d> projected;
+  return edgeTraversable(
+      ctx, start, finish, hanging,
+      root_edge && ctx.preserve_hanging_root_start_height,
+      projected, report, ctx.stop_at_unknown,
+      root_edge && ctx.root_is_robot ? EdgeTravel::kForward : EdgeTravel::kBothWays,
+      nullptr, root_edge,
+      hanging && ctx.preserve_hanging_root_start_height ? &origin : nullptr,
+      hanging ? &*ctx.hanging_root_unknown_body_disk : nullptr) &&
+      (!ctx.projected_edge_admissible || ctx.projected_edge_admissible(projected));
+}
+
 void expandGraphEdges(GraphManager& graph, Vertex* new_vertex,
                       ExpandGraphReport& rep, const ExpandContext& ctx) {
   // rrg.cpp:867 Rrg::expandGraphEdges. The vertex is already in the graph;

@@ -400,8 +400,17 @@ TEST_F(LocalPlannerNodeTest, MovingChurnRecoversWithinOneCycle) {
            s += 0.05) {
         const StateVec p = mgg_test::poseAt(poses, s);
         for (const auto& solid :
-             {*h.corridor.obstacle, h.corridor.solids[1], h.corridor.solids[2]})
-          unsafe |= mgg_test::footprintOverlaps(p, {1.0, 0.6}, solid);
+             {*h.corridor.obstacle, h.corridor.solids[1], h.corridor.solids[2]}) {
+          if (!mgg_test::footprintOverlaps(p, {1.0, 0.6}, solid)) continue;
+          unsafe = true;
+          ADD_FAILURE() << "step=" << step << " sequence=" << path.sequence_id
+                        << " path_revision=" << path.map_revision
+                        << " current_revision=" << h.node->core().map().revision()
+                        << " pose=" << p.transpose()
+                        << " solid_min=" << solid.min().transpose()
+                        << " solid_max=" << solid.max().transpose();
+          break;
+        }
       }
       unsafe_outputs += unsafe;
       if (lost_at) {
