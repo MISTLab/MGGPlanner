@@ -51,15 +51,21 @@ bool walkVoxels(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
   if (!voxelIndexOf(a, resolution, current) ||
       !voxelIndexOf(b, resolution, target))
     return false;
-  const long double crossings =
-      std::abs(static_cast<long double>(target.x) - current.x) +
-      std::abs(static_cast<long double>(target.y) - current.y) +
-      std::abs(static_cast<long double>(target.z) - current.z);
+  // voxelIndexOf admits indices in [-2^61, 2^61]: its double limit
+  // rounds INT64_MAX to 2^63 before division by four. Each signed
+  // difference fits (<=2^62), and their unsigned sum fits (<=3*2^62).
+  const auto distance = [](std::int64_t a, std::int64_t b) {
+    return static_cast<std::uint64_t>(a >= b ? a - b : b - a);
+  };
+  const std::uint64_t crossings = distance(target.x, current.x) +
+      distance(target.y, current.y) + distance(target.z, current.z);
   // A 3-D corner may conservatively visit seven adjacent cells. Reject the
   // entire query before producing a partial occupancy result.
   // Include the at-most seven extra closed cells at each endpoint so a query
   // is rejected before its visitor observes any partial result.
-  if (15.0L + 7.0L * crossings > max_work) return false;
+  // Divide the budget instead of multiplying crossings: exact equality
+  // remains allowed without overflowing either the product or subtraction.
+  if (max_work < 15 || crossings > (max_work - 15) / 7) return false;
   const Eigen::Vector3d direction = b - a;
   std::array<int, 3> step{};
   Eigen::Vector3d next =

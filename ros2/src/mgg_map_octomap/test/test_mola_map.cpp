@@ -1213,6 +1213,85 @@ TEST(NativeMolaGrid, R2MeasuredGroundDoesNotBlockInflatedBody) {
   EXPECT_EQ(map.getStrictBoxStatus(center, box_size), VoxelStatus::kOccupied);
 }
 
+// The guard must reject before invoking the visitor. Stop accepted walks at
+// their first visit so even extreme-index threshold tests take constant time.
+TEST(VoxelWalk, WorkLimitAcceptsExactThresholdAndRejectsOneLess) {
+  for (const Eigen::Vector3d end : {Eigen::Vector3d(0.25, 0.25, 0.25),
+                                   Eigen::Vector3d(1.25, 0.25, 0.25),
+                                   Eigen::Vector3d(1.25, -0.75, 1.25)}) {
+    const Eigen::Vector3d start(0.25, 0.25, 0.25);
+    const std::uint64_t crossings = static_cast<std::uint64_t>(
+        std::abs(std::floor(end.x())) + std::abs(std::floor(end.y())) +
+        std::abs(std::floor(end.z())));
+    const auto threshold = 15 + 7 * crossings;
+    for (bool reverse : {false, true}) {
+      const auto& a = reverse ? end : start;
+      const auto& b = reverse ? start : end;
+      for (std::uint64_t budget : {std::uint64_t{0}, threshold - 1, threshold}) {
+        size_t calls = 0;
+        EXPECT_EQ(mgg::walkVoxels(a, b, 1, budget, [&](const auto&) {
+          ++calls;
+          return false;
+        }), budget == threshold);
+        EXPECT_EQ(calls, budget == threshold ? 1u : 0u);
+      }
+    }
+  }
+}
+
+TEST(VoxelWalk, LargeSignedDifferenceRetainsExactBudgetEquality) {
+  const double coordinate = std::ldexp(1.0, 60);
+  constexpr std::uint64_t crossings = std::uint64_t{1} << 61;
+  constexpr std::uint64_t threshold = 15 + 7 * crossings;
+  for (bool reverse : {false, true}) {
+    const Eigen::Vector3d a(reverse ? coordinate : -coordinate, 0.25, 0.25);
+    const Eigen::Vector3d b(-a.x(), 0.25, 0.25);
+    for (std::uint64_t budget : {threshold - 1, threshold,
+                                std::numeric_limits<std::uint64_t>::max()}) {
+      size_t calls = 0;
+      EXPECT_EQ(mgg::walkVoxels(a, b, 1, budget, [&](const auto&) {
+        ++calls;
+        return false;
+      }), budget >= threshold);
+      EXPECT_EQ(calls, budget >= threshold ? 1u : 0u);
+    }
+  }
+}
+
+TEST(VoxelWalk, ThreeExtremeDifferencesDoNotOverflowWorkGuard) {
+  const double limit = std::ldexp(1.0, 61);
+  const Eigen::Vector3d a = Eigen::Vector3d::Constant(-limit);
+  const Eigen::Vector3d b = Eigen::Vector3d::Constant(limit);
+  mgg::VoxelIndex index;
+  ASSERT_TRUE(mgg::voxelIndexOf(a, 1, index));
+  ASSERT_TRUE(mgg::voxelIndexOf(b, 1, index));
+  size_t calls = 0;
+  EXPECT_FALSE(mgg::walkVoxels(a, b, 1,
+      std::numeric_limits<std::uint64_t>::max(), [&](const auto&) {
+        ++calls;
+        return false;
+      }));
+  EXPECT_EQ(calls, 0u);
+}
+
+TEST(VoxelWalk, IndexLimitIsInclusiveAndOutsideRejectsBeforeVisit) {
+  const double limit = std::ldexp(1.0, 61);
+  for (double sign : {-1.0, 1.0}) {
+    mgg::VoxelIndex index;
+    EXPECT_TRUE(mgg::voxelIndexOf({sign * limit, 0, 0}, 1, index));
+    const double outside = sign * std::nextafter(limit,
+        std::numeric_limits<double>::infinity());
+    EXPECT_FALSE(mgg::voxelIndexOf({outside, 0, 0}, 1, index));
+    size_t calls = 0;
+    EXPECT_FALSE(mgg::walkVoxels({outside, 0, 0}, {0, 0, 0}, 1,
+        std::numeric_limits<std::uint64_t>::max(), [&](const auto&) {
+          ++calls;
+          return false;
+        }));
+    EXPECT_EQ(calls, 0u);
+  }
+}
+
 TEST(NativeMolaGrid, RaySupercoverIncludesCornerCellsInBothDirections) {
   using Grid = mgg::NativeMolaGrid;
   Grid map(0.2, {{1, 0, 0}}, {{0, 0, 0}, {1, 1, 0}}, {});
