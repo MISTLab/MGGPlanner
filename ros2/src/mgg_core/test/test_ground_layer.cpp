@@ -28,9 +28,14 @@ struct GroundLayerPendingTestPeer {
     for (const auto& c : layer.columns_) out.push_back(c.dependency);
     return out;
   }
+  static int count(const GroundLayer& layer) {
+    return std::count_if(layer.columns_.begin(), layer.columns_.end(),
+                         [](const auto& c) { return c.dirty; });
+  }
   static void onlyDirty(GroundLayer& layer, size_t index) {
     for (size_t i = 0; i < layer.columns_.size(); ++i)
       layer.columns_[i].dirty = i == index;
+    layer.pending_count_ = index < layer.columns_.size() ? 1 : 0;
   }
   static size_t parents(const GroundLayer& layer) {
     return std::count_if(layer.columns_.begin(), layer.columns_.end(),
@@ -161,6 +166,7 @@ MapChange changeAt(const Eigen::Vector3d& p) {
 }
 
 void expectPendingOracle(const GroundLayer& layer) {
+  EXPECT_EQ(layer.pendingCount(), GroundLayerPendingTestPeer::count(layer));
   const auto check = [&](const Eigen::AlignedBox3d& box) {
     EXPECT_EQ(layer.pending(box), GroundLayerPendingTestPeer::exhaustive(layer, box))
         << "query " << box.min().transpose() << " -> " << box.max().transpose();
@@ -292,6 +298,75 @@ TEST(GroundLayer, PendingFallsBackWhenWorldCoordinatesCannotResolveCells) {
         EXPECT_TRUE(isolated.pending(face));
       }
     }
+  }
+}
+
+TEST(GroundLayer, CleanRecheckReturnsBeforeVisitingColumns) {
+  LayerMap map([](double) { return 0.0; });
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({0.1, 0.1, 0.6}, 0);
+  finish(layer);
+  ASSERT_EQ(layer.pendingCount(), 0);
+  const auto rays = map.ray_queries;
+  int checkpoints = 0;
+  PlanningCancellationScope watch([&] { ++checkpoints; return false; });
+  layer.recheck(Clock::now() + std::chrono::seconds(1));
+  EXPECT_EQ(checkpoints, 0);  // Old code visited both whole-grid loops.
+  EXPECT_EQ(map.ray_queries, rays);
+  EXPECT_FALSE(layer.pending(*map.bounds));
+  EXPECT_EQ(layer.pendingCount(), GroundLayerPendingTestPeer::count(layer));
+}
+
+TEST(GroundLayer, PendingCountMatchesDirtyColumnsThroughInterruptedRepairs) {
+  for (bool visible : {true, false}) {
+    LayerMap map([](double) { return 0.0; });
+    map.support_visible = visible;
+    GroundLayer layer(map, planning(), robot());
+    const auto check = [&] {
+      EXPECT_EQ(layer.pendingCount(), GroundLayerPendingTestPeer::count(layer));
+      EXPECT_GE(layer.pendingCount(), 0);
+    };
+    check();
+    layer.reset({0.1, 0.1, 0.6}, 0);
+    check();
+    finish(layer);
+    check();
+    ASSERT_EQ(layer.pendingCount(), 0);
+    MapChange all;
+    all.everything = true;
+    layer.withdraw(all);
+    check();
+    layer.withdraw(all);  // Repeated withdrawal must not double-count.
+    check();
+    int checkpoints = 0;
+    {
+      PlanningCancellationScope cancel([&] { return ++checkpoints >= 450; });
+      EXPECT_THROW(layer.recheck(Clock::now() + std::chrono::seconds(5)), PlanningInterrupted);
+    }
+    check();
+    EXPECT_GT(layer.pendingCount(), 0);
+    finish(layer);
+    check();
+    ASSERT_EQ(layer.pendingCount(), 0);
+    layer.setStandingStart(StandingStart{{0.1, 0.1}, 0.8});
+    check();
+    layer.setStandingStart(StandingStart{{0.3, 0.1}, 0.8});
+    check();
+    layer.recheck(Clock::now());  // Budget interruption before repair begins.
+    check();
+    finish(layer);
+    check();
+    map.bounds->translate(Eigen::Vector3d(0.4, -0.2, 0));
+    layer.recenter({0.5, -0.1, 0.6}, 0);
+    check();
+    finish(layer);
+    check();
+    layer.reset({0.5, -0.1, 0.6}, 0);
+    check();
+    map.bounds = Eigen::AlignedBox3d{};
+    layer.recenter({0.5, -0.1, 0.6}, 0);
+    check();
+    EXPECT_EQ(layer.pendingCount(), 0);
   }
 }
 

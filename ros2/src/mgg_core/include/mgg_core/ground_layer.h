@@ -86,6 +86,7 @@ class GroundLayer {
   void place(const Eigen::Vector3d& robot, double ground_z, bool clear);
   void refreshUnsupportedSeed();
   void markPending(int index);
+  void replaceColumn(int index, const Column& checked);
   void withdrawDescendants();
   const MapInterface& map_;
   const PlanningParams planning_;
@@ -98,6 +99,7 @@ class GroundLayer {
   double seed_ground_hint_ = 0;
   std::optional<StandingStart> standing_;
   int width_ = 0, height_ = 0, seed_ = -1;
+  int pending_count_ = 0;
   // Retained dependency boxes do not move when near-equal grid centres remap.
   // Bound their accumulated XY displacement without adding a spatial index.
   double retained_dependency_drift_ = 0;

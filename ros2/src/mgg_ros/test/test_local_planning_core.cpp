@@ -751,6 +751,30 @@ TEST(LocalPlanningCore, StandingDiskKeepsObservedDrops) {
   }
 }
 
+TEST(LocalPlanningCore, UnchangedOdometrySkipsCompletedGroundWork) {
+  mgg_test::Corridor corridor;
+  const StateVec base = basePose(0.1, 0.1);
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  observe(core, corridor, base);
+  ASSERT_EQ(core.ground().pendingCount(), 0);
+  const auto before = core.ground().occupancy();
+  const auto revision = core.map().revision();
+  int checkpoints = 0;
+  {
+    PlanningCancellationScope probe([&] { ++checkpoints; return false; });
+    for (int i = 0; i < 20; ++i) {
+      const auto change = core.onOdometry(base);
+      EXPECT_FALSE(change.everything);
+      EXPECT_TRUE(change.boxes.empty());
+    }
+  }
+  EXPECT_EQ(checkpoints, 0);  // no ground traversal, even without geometry work
+  EXPECT_EQ(core.map().revision(), revision);
+  EXPECT_EQ(core.ground().pendingCount(), 0);
+  EXPECT_EQ(core.ground().occupancy(), before);
+}
+
 TEST(LocalPlanningCore, UnknownBeyondTheStandingDiskStillRefuses) {
   // A disk smaller than the blind ring: the unseen ground between its edge
   // and the observed floor stays unknown, and nothing crosses it.

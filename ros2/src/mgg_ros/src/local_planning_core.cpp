@@ -265,6 +265,7 @@ std::vector<Eigen::AlignedBox3d> LocalPlanningCore::commitmentDependencies()
 }
 
 void LocalPlanningCore::recheckGround(Clock::time_point deadline) {
+  if (layer_.pendingCount() == 0) return;
   const auto commitment = commitmentDependencies();
   layer_.recheck(std::min(deadline, after(ground_recheck_s_)), commitment);
   // Some of the commitment's columns are reached only late in the flood,

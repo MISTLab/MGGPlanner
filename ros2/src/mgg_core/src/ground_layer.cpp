@@ -79,6 +79,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
   if (bounds) {
     if (bounds->isEmpty()) {
       columns_.clear();
+      pending_count_ = 0;
       retained_dependency_drift_ = 0;
       width_ = height_ = 0;
       seed_ = -1;
@@ -110,6 +111,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
   width_ = width;
   height_ = height;
   columns_.assign(width_ * height_, Column{});
+  pending_count_ = static_cast<int>(columns_.size());
   std::vector<int> remap(old.size(), -1);
   bool retained = false;
   double remap_drift = 0;
@@ -119,7 +121,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
           Eigen::Vector2d(i % old_width + 0.5, i / old_width + 0.5);
       const int j = index(p);
       if (j >= 0 && center(j).isApprox(p, 1e-9)) {
-        columns_[j] = old[i];
+        replaceColumn(j, old[i]);
         remap[i] = j;
         retained = true;
         remap_drift = std::max(remap_drift, (center(j) - p).lpNorm<Eigen::Infinity>());
@@ -190,8 +192,13 @@ void GroundLayer::refreshUnsupportedSeed() {
   withdrawDescendants();
 }
 
+void GroundLayer::replaceColumn(int i, const Column& checked) {
+  pending_count_ += int(checked.dirty) - int(columns_[i].dirty);
+  columns_[i] = checked;
+}
 void GroundLayer::markPending(int i) {
   auto& column = columns_[i];
+  if (!column.dirty) ++pending_count_;
   column.dirty = true;
   if (column.verdict == GroundVerdict::kAdmitted)
     column.verdict = GroundVerdict::kPending;
@@ -245,7 +252,7 @@ void GroundLayer::withdraw(const MapChange& change) {
 void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
                           const std::vector<Eigen::AlignedBox3d>& first) {
   using Clock = std::chrono::steady_clock;
-  if (seed_ < 0 || Clock::now() >= deadline) return;
+  if (pending_count_ == 0 || seed_ < 0 || Clock::now() >= deadline) return;
   const auto* parent_cancelled = planning_cancelled;
   PlanningCancellationScope budget([&] {
     return Clock::now() >= deadline || (parent_cancelled && (*parent_cancelled)());
@@ -323,7 +330,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         checked.dirty = false;
         if (!refused(checked.verdict)) checked.verdict = GroundVerdict::kUnknown;
         planningCheckpoint();
-        columns_[i] = checked;  // complete unknown; retry only after a change
+        replaceColumn(i, checked);  // complete unknown; retry only after a change
         continue;
       }
       checked.standing = status != VoxelStatus::kOccupied;
@@ -358,7 +365,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
           checked.dirty = false;
           if (!refused(checked.verdict)) checked.verdict = GroundVerdict::kUnknown;
           planningCheckpoint();
-          columns_[i] = checked;
+          replaceColumn(i, checked);
           continue;
         }
         checked.ground_z = seed_ground_hint_;
@@ -429,7 +436,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       if (verdict != GroundVerdict::kUnknown || !refused(checked.verdict))
         checked.verdict = verdict;
       checked.dirty = false;
-      columns_[i] = checked;
+      replaceColumn(i, checked);
       neighbours(i, [&](int child) {
         // A completed flood can stop before these columns. Newly observed
         // support now makes them reachable without re-trying already
@@ -443,6 +450,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
     for (auto& column : columns_) {
       planningCheckpoint();
       if (!column.dirty) continue;
+      --pending_count_;
       column.dirty = false;
       column.observed = false;
       column.standing = false;
@@ -457,10 +465,10 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
 }
 
 int GroundLayer::pendingCount() const {
-  return std::count_if(columns_.begin(), columns_.end(),
-                       [](const Column& c) { return c.dirty; });
+  return pending_count_;
 }
 bool GroundLayer::pending(const Eigen::AlignedBox3d& region) const {
+  if (pending_count_ == 0) return false;
   MapChange change;
   change.boxes.push_back(region);
   if (columns_.empty() || region.isEmpty()) return false;
