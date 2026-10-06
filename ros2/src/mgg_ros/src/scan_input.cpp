@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2/exceptions.h>
@@ -18,6 +19,57 @@ bool hasFloatField(const sensor_msgs::msg::PointCloud2& cloud,
 }
 
 }  // namespace
+
+std::optional<sensor_msgs::msg::PointCloud2> depthCloud(
+    const sensor_msgs::msg::Image& image,
+    const sensor_msgs::msg::CameraInfo& info, bool body_frame) {
+  // Simulation's native depth format; hardware is qualified separately.
+  if (image.encoding != "32FC1" || image.header.frame_id.empty() ||
+      image.header.frame_id != info.header.frame_id ||
+      image.width != info.width || image.height != info.height ||
+      image.width == 0 || image.height == 0 ||
+      static_cast<std::uint64_t>(image.width) * image.height > 1920 * 1080 ||
+      image.step < static_cast<std::uint64_t>(image.width) * sizeof(float) ||
+      image.data.size() != static_cast<std::uint64_t>(image.step) * image.height)
+    return std::nullopt;
+  for (double d : info.d)
+    if (d != 0) return std::nullopt;
+  for (double k : info.k)
+    if (!std::isfinite(k)) return std::nullopt;
+  if (info.k[0] <= 0 || info.k[4] <= 0 || info.k[1] != 0 ||
+      info.k[3] != 0 || info.k[6] != 0 || info.k[7] != 0 || info.k[8] != 1)
+    return std::nullopt;
+  const std::uint16_t endian_probe = 1;
+  const bool host_big = *reinterpret_cast<const std::uint8_t*>(&endian_probe) == 0;
+  sensor_msgs::msg::PointCloud2 cloud;
+  cloud.header = image.header;
+  sensor_msgs::PointCloud2Modifier modifier(cloud);
+  modifier.setPointCloud2FieldsByString(1, "xyz");
+  constexpr std::uint32_t stride = 4;
+  modifier.resize(((image.width + stride - 1) / stride) *
+                  ((image.height + stride - 1) / stride));
+  sensor_msgs::PointCloud2Iterator<float> x(cloud, "x"), y(cloud, "y"), z(cloud, "z");
+  std::size_t count = 0;
+  for (std::uint32_t row = 0; row < image.height; row += stride) {
+    for (std::uint32_t col = 0; col < image.width; col += stride) {
+      const auto* bytes = image.data.data() + static_cast<std::size_t>(row) * image.step + col * sizeof(float);
+      std::uint8_t ordered[sizeof(float)];
+      for (std::size_t i = 0; i < sizeof(float); ++i)
+        ordered[i] = bytes[bool(image.is_bigendian) == host_big ? i : sizeof(float) - 1 - i];
+      float forward;
+      std::memcpy(&forward, ordered, sizeof(float));
+      if (!std::isfinite(forward) || forward < 0.05f || forward > 8.0f) continue;
+      const float right = (col - info.k[2]) * forward / info.k[0];
+      const float down = (row - info.k[5]) * forward / info.k[4];
+      *x = body_frame ? forward : right;
+      *y = body_frame ? -right : down;
+      *z = body_frame ? -down : forward;
+      ++x; ++y; ++z; ++count;
+    }
+  }
+  modifier.resize(count);
+  return cloud;
+}
 
 std::optional<OdomScan> scanInOdom(const sensor_msgs::msg::PointCloud2& cloud,
                                    const tf2::BufferCore& buffer,

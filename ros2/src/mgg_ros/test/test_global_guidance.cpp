@@ -63,6 +63,8 @@ TEST(GlobalGuidance, StatusIdentityAndMode) {
   EXPECT_FALSE(guidance.setsTargetAside(status));
   status.guidance_sequence_id = target.sequence_id;
   EXPECT_TRUE(guidance.setsTargetAside(status));
+  status.status = status.NO_LOCAL_TARGET;
+  EXPECT_FALSE(guidance.setsTargetAside(status));
   status.status = status.WAITING_FOR_MAP;
   EXPECT_FALSE(guidance.setsTargetAside(status));
   mode.mode = mode.IDLE;

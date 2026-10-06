@@ -36,12 +36,14 @@ namespace fs = std::filesystem;
 using nlohmann::json;
 using Clock = std::chrono::steady_clock;
 using Cloud = sensor_msgs::msg::PointCloud2;
+using Depth = sensor_msgs::msg::Image;
+using CameraInfo = sensor_msgs::msg::CameraInfo;
 using Odom = nav_msgs::msg::Odometry;
 using TF = tf2_msgs::msg::TFMessage;
 using Guidance = mgg_msgs::msg::GlobalGuidance;
 using Feedback = mgg_msgs::msg::LocalPathFeedback;
 using Zones = geometry_msgs::msg::PoseArray;
-using Message = std::variant<Cloud, Odom, TF, Guidance, Feedback, Zones>;
+using Message = std::variant<Cloud, Depth, CameraInfo, Odom, TF, Guidance, Feedback, Zones>;
 
 void require(bool ok, const std::string& why) {
   if (!ok) throw std::runtime_error(why);
@@ -208,6 +210,8 @@ Bundle load(const fs::path& manifest_path, const fs::path& params_path) {
   const std::string prefix = "/" + robot + "/";
   std::map<std::string, std::string> types{
       {prefix + "scan/points", "sensor_msgs/msg/PointCloud2"},
+      {prefix + "mgg/local_planner/depth_image_used", "sensor_msgs/msg/Image"},
+      {prefix + "camera/camera_info", "sensor_msgs/msg/CameraInfo"},
       {prefix + "odom", "nav_msgs/msg/Odometry"},
       {prefix + "tf", "tf2_msgs/msg/TFMessage"},
       {prefix + "tf_static", "tf2_msgs/msg/TFMessage"},
@@ -232,6 +236,8 @@ Bundle load(const fs::path& manifest_path, const fs::path& params_path) {
       if (it == types.end()) continue;  // Other recorder topics are not local inputs.
       Message value;
       if (it->second == "sensor_msgs/msg/PointCloud2") { value = decode<Cloud>(*m); scans = true; }
+      else if (it->second == "sensor_msgs/msg/Image") value = decode<Depth>(*m);
+      else if (it->second == "sensor_msgs/msg/CameraInfo") value = decode<CameraInfo>(*m);
       else if (it->second == "nav_msgs/msg/Odometry") { value = decode<Odom>(*m); odometry = true; }
       else if (it->second == "tf2_msgs/msg/TFMessage") value = decode<TF>(*m);
       else if (it->second == "mgg_msgs/msg/GlobalGuidance") value = decode<Guidance>(*m);
@@ -329,6 +335,7 @@ struct Replay {
   std::size_t ignored_stale_feedback = 0, callback_count = 0;
   std::size_t unreproduced_feedback = 0;
   bool core_has_scan = false;
+  std::optional<CameraInfo> camera_info;
   double accumulated_ms = 0;
   // One sim-clock tick can stamp a plan and the feedback it caused alike
   // (the recorder stamps callbacks with its latest /clock). Within a tick,
@@ -341,6 +348,7 @@ struct Replay {
   explicit Replay(const Bundle& b) : bundle(b) { newCore(); }
   void newCore() {
     core_has_scan = false;
+    camera_info.reset();
     core = std::make_unique<LocalPlanningCore>(bundle.params);
     core->setFrameLookup([this](const std::string& frame) -> std::optional<Eigen::Isometry3d> {
       if (odom_frame.empty()) return std::nullopt;
@@ -433,6 +441,16 @@ struct Replay {
       ++resets;
       core_has_scan = false;
     }
+  }
+  void applyMessage(const CameraInfo& m, const std::string&) { camera_info = m; }
+  void applyMessage(const Depth& m, const std::string& topic) {
+    // Already sampled and accepted by the live node: never apply a second
+    // independent throttle to this recorded stream.
+    if (!camera_info) { ++dropped_scans; return; }
+    // Simulation recorder inputs use camera body axes, as the sim launch does.
+    const auto cloud = depthCloud(m, *camera_info, true);
+    if (!cloud) { ++dropped_scans; return; }
+    applyMessage(*cloud, topic);
   }
   void applyMessage(const Cloud& m, const std::string&) {
     if (!base || odom_frame.empty()) {

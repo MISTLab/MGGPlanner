@@ -63,6 +63,7 @@ void PlannerNode::guidanceTick() {
     try {
       applyLatestOdometry();
       auto map_read = mapReadLease();
+      const auto map_generation = mola_map_ ? mola_map_->activeGeneration() : 0;
       refreshMapRevision();
       refreshNoGoZones();
       withdrawUnplacedNeighbours();
@@ -89,12 +90,43 @@ void PlannerNode::guidanceTick() {
           std::string tour_reason;
           guidance_target_ = refreshTour(tour_reason);
           reason += tour_reason;
+          bool discovery_target = false;
+          if (!guidance_target_ && (!mola_map_ || have_mapping_snapshot_) &&
+              globalFrontierClusters().empty()) {
+            // Short frontier leaves can be absent from the persistent tour
+            // (principal-path length and visited-vertex thinning). They still
+            // provide destinations; only the rolling grid certifies motion.
+            auto candidates = tourCandidates(mgg::extractFrontierClusters(
+                *local_graph_, fleet_params_.cluster_merge_radius_m,
+                tour_params_.min_cluster_gain, tour_params_.cluster_id_cell_m,
+                [this](const mgg::Vertex& vertex) {
+                  return vertex.id != 0 && vertex.state.allFinite() &&
+                      (vertex.state.head<2>() - current_state_.head<2>()).norm() >
+                          planning_params_.edge_length_min;
+                }));
+            for (const auto& candidate : candidates) {
+              mgg::planningCheckpoint();
+              const auto aside = tour_set_aside_.find(candidate.id);
+              if (aside != tour_set_aside_.end()) {
+                const double elapsed = now().seconds() - aside->second.at_s;
+                if (elapsed >= 0 && elapsed < aside->second.retry_s) continue;
+                tour_set_aside_.erase(aside);
+              }
+              guidance_target_ = candidate;
+              discovery_target = true;
+              reason += "; unclustered frontier target";
+              break;
+            }
+          }
           if (guidance_target_) {
             const auto& p = guidance_target_->position;
             request->goal.position.x = p.x();
             request->goal.position.y = p.y();
             request->goal.position.z = p.z();
-            have_target = true;
+            if (discovery_target)
+              route.push_back(request->goal.position);
+            else
+              have_target = true;
           } else {
             // Set-aside, disconnected or unplaced frontiers are not exhausted.
             complete = guidance_discovery_complete_ && tour_set_aside_.empty() &&
@@ -117,24 +149,47 @@ void PlannerNode::guidanceTick() {
         }
         if (have_target) {
           auto response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
+          const auto cancellations = cancellations_.load();
           onObjectiveRequest(request, response);
           if (!response->reason.empty()) reason += "; " + response->reason;
           if (response->status == response->SUCCEEDED) {
             for (const auto& pose : response->path) route.push_back(pose.position);
-          } else if (mode.mode == mode.EXPLORE && guidance_target_ &&
-                     response->status != response->STALE_REVISION) {
-            // A failed route must not monopolize the tour. This is an
-            // expiring retry, not physical unreachability; stale map authority
-            // is not evidence against the target at all.
-            setTourClusterAside(*guidance_target_, tour_params_.route_retry_s);
-            guidance_target_.reset();
           }
-          // A failed bounded search remains NONE, not COMPLETE/unreachable.
+          if (route.empty() && mode.mode == mode.EXPLORE && guidance_target_ &&
+              (response->status == response->SUCCEEDED ||
+               response->status == response->UNREACHABLE ||
+               response->status == response->BLOCKED) &&
+              cancellations_.load() == cancellations && have_odometry_ &&
+              map_->getStatus() &&
+              std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                  last_odometry_received_).count() <= odometry_stale_s_) {
+            // This single point is destination guidance, not an executable
+            // route. The rolling grid owns local reachability and motion
+            // certification; a failed global route must not starve it.
+            // Only a matching local BLOCKED report sets the target aside.
+            route.push_back(request->goal.position);
+            reason += "; target-only guidance; global route unavailable";
+          }
+          // Stale authority, cancellation and missing observations remain
+          // NONE. None of these failures is evidence of global completion.
         }
+      }
+      // Apply the objective route's authority fence to discovery-only targets
+      // and completion too: a pinned snapshot may have expired while scoring.
+      mgg::planningCheckpoint();
+      if (mola_map_ && (!mola_map_->authorityValid() ||
+                       mola_map_->activeGeneration() != map_generation)) {
+        route.clear();
+        complete = false;
+        guidance_target_.reset();
+        reason = "waiting for current map authority";
       }
     } catch (const tf2::TransformException& ex) {
       reason = std::string("no_transform:") + ex.what();
     } catch (const mgg::PlanningInterrupted&) {
+      route.clear();
+      complete = false;
+      guidance_target_.reset();
       reason = "guidance search interrupted";
     }
   }

@@ -3,6 +3,7 @@
 // stamp is dropped rather than placed with the latest transform.
 
 #include <cmath>
+#include <cstring>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <gtest/gtest.h>
@@ -84,4 +85,93 @@ TEST(ScanInput, TfAtStampAndSensorOrigin) {
   // A zero stamp is TF's "latest": it must not place the cloud with the
   // newest dynamic transform.
   EXPECT_FALSE(scanInOdom(cloudAt(0.0, "lidar"), buffer, "odom"));
+}
+
+namespace {
+std::pair<sensor_msgs::msg::Image, sensor_msgs::msg::CameraInfo> depthInput() {
+  sensor_msgs::msg::Image image;
+  image.header.frame_id = "camera";
+  image.header.stamp = stampAt(10.5);
+  image.width = 8; image.height = 4; image.step = 8 * sizeof(float);
+  image.encoding = "32FC1";
+  image.data.resize(image.step * image.height);
+  for (std::size_t i = 0; i < image.data.size(); i += sizeof(float)) {
+    const float d = 2;
+    std::memcpy(image.data.data() + i, &d, sizeof(d));
+  }
+  sensor_msgs::msg::CameraInfo info;
+  info.header = image.header;
+  info.width = image.width; info.height = image.height;
+  info.k = {4, 0, 2, 0, 4, 2, 0, 0, 1};
+  return {image, info};
+}
+}
+
+TEST(ScanInput, DepthBodyAndOpticalAxesUseCameraCaptureOrigin) {
+  auto [image, info] = depthInput();
+  tf2::BufferCore buffer;
+  geometry_msgs::msg::TransformStamped tf;
+  tf.header.frame_id = "odom"; tf.child_frame_id = "camera";
+  tf.header.stamp = stampAt(10);
+  tf.transform.translation.x = 3; tf.transform.translation.z = 0.8;
+  tf.transform.rotation.w = 1;
+  buffer.setTransform(tf, "test", false);
+  tf.header.stamp = stampAt(11); tf.transform.translation.x = 5;
+  buffer.setTransform(tf, "test", false);
+  const auto body = depthCloud(image, info, true);
+  ASSERT_TRUE(body);
+  const auto scan = scanInOdom(*body, buffer, "odom");
+  ASSERT_TRUE(scan);
+  ASSERT_EQ(scan->points.size(), 2u);
+  EXPECT_TRUE(scan->origin.isApprox(Eigen::Vector3d(4, 0, 0.8)));
+  EXPECT_TRUE(scan->points.front().isApprox(Eigen::Vector3d(6, 1, 1.8)));
+  const auto optical = depthCloud(image, info, false);
+  ASSERT_TRUE(optical);
+  const auto optical_scan = scanInOdom(*optical, buffer, "odom");
+  ASSERT_TRUE(optical_scan);
+  EXPECT_TRUE(optical_scan->points.front().isApprox(Eigen::Vector3d(3, -1, 2.8)));
+  image.header.stamp = stampAt(12);
+  EXPECT_FALSE(scanInOdom(*depthCloud(image, info, true), buffer, "odom"));
+}
+
+TEST(ScanInput, DepthRejectsInvalidCalibrationAndLayout) {
+  auto [image, info] = depthInput();
+  auto wrong = info;
+  wrong.header.frame_id = "lidar";
+  EXPECT_FALSE(depthCloud(image, wrong, true));
+  wrong = info; wrong.width = 1;
+  EXPECT_FALSE(depthCloud(image, wrong, true));
+  wrong = info; wrong.k[0] = 0;
+  EXPECT_FALSE(depthCloud(image, wrong, true));
+  wrong = info; wrong.k[4] = NAN;
+  EXPECT_FALSE(depthCloud(image, wrong, true));
+  wrong = info; wrong.d = {0.1};
+  EXPECT_FALSE(depthCloud(image, wrong, true));
+  image.data.pop_back();
+  EXPECT_FALSE(depthCloud(image, info, true));
+}
+
+TEST(ScanInput, DepthNoReturnsNeverBecomeClearingRays) {
+  for (float value : {0.f, -1.f, 9.f, float(INFINITY), float(NAN)}) {
+    auto [image, info] = depthInput();
+    for (std::size_t i = 0; i < image.data.size(); i += sizeof(float))
+      std::memcpy(image.data.data() + i, &value, sizeof(value));
+    const auto cloud = depthCloud(image, info, true);
+    ASSERT_TRUE(cloud);
+    EXPECT_EQ(cloud->width, 0u);
+  }
+}
+
+TEST(ScanInput, DepthReadsBigEndianAndPaddedRows) {
+  auto [image, info] = depthInput();
+  image.step += 8;
+  image.data.assign(image.step * image.height, 0);
+  image.is_bigendian = true;
+  for (std::uint32_t row = 0; row < image.height; ++row)
+    for (std::uint32_t col = 0; col < image.width; ++col)
+      image.data[row * image.step + col * 4] = 0x40;  // 2.0f big endian.
+  const auto cloud = depthCloud(image, info, true);
+  ASSERT_TRUE(cloud);
+  sensor_msgs::PointCloud2ConstIterator<float> x(*cloud, "x");
+  EXPECT_FLOAT_EQ(*x, 2.f);
 }

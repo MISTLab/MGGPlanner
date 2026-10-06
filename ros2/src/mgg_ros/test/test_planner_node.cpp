@@ -388,6 +388,10 @@ class PlannerNodeTestPeer {
     node.ground_ = std::make_unique<mgg::GroundProjection>(
         *node.map_, node.planning_params_);
   }
+  static void staleGuidanceOdometry(PlannerNode& node) {
+    node.last_odometry_received_ = std::chrono::steady_clock::now() -
+        std::chrono::hours(1);
+  }
   static void guidanceExploreCycle(PlannerNode& node) {
     if (node.guidance_.mode().session_id.empty()) {
       mgg_msgs::srv::SetLocalPlannerMode::Request request;
@@ -412,6 +416,16 @@ class PlannerNodeTestPeer {
     node.guidance_target_ = cluster;
     node.guidance_.message(std::vector<geometry_msgs::msg::Point>(2), false,
                            "world", "target", node.now());
+  }
+  static void localGuidanceStatus(PlannerNode& node,
+      const mgg_msgs::msg::GlobalGuidance& guidance, const std::string& value) {
+    auto status = std::make_shared<mgg_msgs::msg::LocalPlannerStatus>();
+    status->session_id = guidance.session_id;
+    status->request_id = node.guidance_.mode().request_id;
+    status->guidance_sequence_id = guidance.sequence_id;
+    status->stamp = node.now();
+    status->status = value;
+    node.onLocalPlannerStatus(status);
   }
   static bool guidanceStatus(PlannerNode& node, const std::string& session) {
     auto status = std::make_shared<mgg_msgs::msg::LocalPlannerStatus>();
@@ -2542,7 +2556,7 @@ TEST_F(PlannerNodeTest, V2OffsetGuidanceDiscoversFromVisitedStart) {
   EXPECT_EQ(execution_messages, 0);
 }
 
-TEST_F(PlannerNodeTest, GuidanceRouteFailureRetriesAndOffersAnotherTarget) {
+TEST_F(PlannerNodeTest, GuidanceRouteFailureOffersTargetUntilLocalGridBlocks) {
   using namespace std::chrono_literals;
   auto node = makeNode("guidance_failed_route", "world",
       {rclcpp::Parameter("exploration_architecture", "v2"),
@@ -2579,9 +2593,17 @@ TEST_F(PlannerNodeTest, GuidanceRouteFailureRetriesAndOffersAnotherTarget) {
     }
   };
   cycle();
-  EXPECT_GT(PlannerNodeTestPeer::tourAsideRetry(*node, blocked_cluster), 0);
+  EXPECT_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, blocked_cluster), -1);
   ASSERT_FALSE(messages.empty());
-  EXPECT_EQ(messages.back().kind, messages.back().NONE);
+  EXPECT_EQ(messages.back().kind, messages.back().TARGET);
+  ASSERT_EQ(messages.back().route.size(), 1u);
+  EXPECT_NEAR(messages.back().target.x, 3, .001);
+  EXPECT_NE(messages.back().reason.find("target-only guidance"), std::string::npos);
+  const auto target = messages.back();
+  PlannerNodeTestPeer::localGuidanceStatus(*node, target, "waiting_for_map");
+  EXPECT_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, blocked_cluster), -1);
+  PlannerNodeTestPeer::localGuidanceStatus(*node, target, "blocked");
+  EXPECT_GT(PlannerNodeTestPeer::tourAsideRetry(*node, blocked_cluster), 0);
   cycle();
   ASSERT_FALSE(messages.empty());
   EXPECT_EQ(messages.back().kind, messages.back().TARGET) << messages.back().reason;
@@ -12474,17 +12496,54 @@ class GuidanceListener {
   std::optional<mgg_msgs::msg::GlobalGuidance> latest_;
 };
 
-TEST_F(PlannerNodeTest, V2ShortFrontierLeavesWithholdComplete) {
+TEST_F(PlannerNodeTest, GuidanceUnavailableInputsNeverFallbackOrComplete) {
+  for (const std::string failure : {"no_map", "no_odometry", "stale_odometry",
+                                    "interrupted", "expired_authority"}) {
+    auto node = makeNode("guidance_" + failure, "world",
+        {rclcpp::Parameter("exploration_architecture", "v2"),
+         rclcpp::Parameter("fleet.enabled", false)});
+    PlannerNodeTestPeer::observeFloor(*node, -1, 5, -2, 2);
+    if (failure != "no_odometry") {
+      PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
+      PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
+      PlannerNodeTestPeer::setTour(*node, true, 1);
+      const int target = PlannerNodeTestPeer::addGlobalChainToFrontier(
+          *node, {{1, 0}, {2, 0}, {3, 0}});
+      PlannerNodeTestPeer::setVertexGain(*node, target, 1e6);
+    }
+    std::unique_ptr<MolaFloorProduct> product;
+    if (failure == "no_map") PlannerNodeTestPeer::withdrawSceneMap(*node);
+    if (failure == "stale_odometry") PlannerNodeTestPeer::staleGuidanceOdometry(*node);
+    if (failure == "expired_authority") {
+      product = std::make_unique<MolaFloorProduct>(-1, 5, -2, 2);
+      PlannerNodeTestPeer::useMolaMap(*node, product->serve(.02));
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    GuidanceListener listener("listener_" + failure);
+    mgg::PlanningCancellationScope cancellation([&] { return failure == "interrupted"; });
+    const auto message = listener.cycle(*node);
+    EXPECT_EQ(message.kind, message.NONE) << failure << ": " << message.reason;
+    EXPECT_TRUE(message.route.empty()) << failure;
+    if (failure == "expired_authority")
+      EXPECT_NE(message.reason.find("waiting for current"),
+                std::string::npos) << message.reason;
+  }
+}
+
+TEST_F(PlannerNodeTest, V2ShortFrontierLeavesProvideGuidanceWithoutClaimingComplete) {
   // p1a-acc-1 robot_1 and robot_3: every frontier leaf of the discovery
   // lattice lay on a principal path under principle_path_min_length, the
   // clustering dropped them all, and COMPLETE went out at the first tick.
-  // Known unexplored frontiers withhold COMPLETE; once nothing is left
-  // unknown round the robot, COMPLETE does come.
+  // These leaves now supply a destination without requiring a persistent
+  // global path. Once nothing remains unknown, COMPLETE still comes.
   for (const bool explored : {false, true}) {
     auto node = makeNode(explored ? "v2_explored" : "v2_short_leaves", "world",
         {rclcpp::Parameter("exploration_architecture", "v2"),
          rclcpp::Parameter("fleet.enabled", false)});
     PlannerNodeTestPeer::seeAllRound(*node);
+    // The sparse test sensor has far fewer rays than the deployed model;
+    // use the same low gain floor as the other guidance fixtures.
+    PlannerNodeTestPeer::setTour(*node, true, 1);
     if (explored) {
       PlannerNodeTestPeer::observeFloor(*node, -3.5, 7.5, -3.5, 3.5);
     } else {
@@ -12499,7 +12558,15 @@ TEST_F(PlannerNodeTest, V2ShortFrontierLeavesWithholdComplete) {
     if (explored) {
       EXPECT_EQ(message.kind, message.COMPLETE) << message.reason;
     } else {
-      EXPECT_EQ(message.kind, message.NONE) << message.reason;
+      EXPECT_EQ(message.kind, message.TARGET) << message.reason;
+      ASSERT_EQ(message.route.size(), 1u);
+      EXPECT_NE(message.reason.find("unclustered frontier target"), std::string::npos);
+      EXPECT_GT(std::hypot(message.target.x, message.target.y), .2);
+      // One merged local candidate: a matching refusal puts it on the same
+      // expiring retry as a global tour target, never on a completion path.
+      PlannerNodeTestPeer::localGuidanceStatus(*node, message, "blocked");
+      const auto retry = listener.cycle(*node);
+      EXPECT_EQ(retry.kind, retry.NONE) << retry.reason;
     }
   }
 }

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <string>
@@ -96,10 +97,12 @@ struct Harness {
   mgg_test::Corridor corridor;
   double t = 100.0;
 
-  explicit Harness(const std::string& ns) {
+  explicit Harness(const std::string& ns, bool depth = false) {
     rclcpp::NodeOptions options;
     options.arguments({"--ros-args", "-r", "__ns:=/" + ns});
-    options.parameter_overrides(sceneParameters());
+    auto parameters = sceneParameters();
+    parameters.emplace_back("depth.enabled", depth);
+    options.parameter_overrides(parameters);
     options.automatically_declare_parameters_from_overrides(true);
     node = std::make_shared<LocalPlannerNode>(options);
     probe = std::make_shared<rclcpp::Node>(ns + "_probe");
@@ -591,4 +594,56 @@ TEST_F(LocalPlannerNodeTest, SetModeEmitsLocalRequest) {
     EXPECT_EQ(route[i], Eigen::Vector3d(req.route[i].x, req.route[i].y,
                                         req.route[i].z))
         << i;
+}
+
+TEST_F(LocalPlannerNodeTest, DepthCameraFeedsMapAndDropsUnplaceableImages) {
+  Harness h("depth_camera", true);
+  std::vector<sensor_msgs::msg::Image> used;
+  auto used_sub = h.probe->create_subscription<sensor_msgs::msg::Image>(
+      "/depth_camera/depth_image_used", rclcpp::QoS(2).reliable(),
+      [&used](const sensor_msgs::msg::Image& image) { used.push_back(image); });
+  // The accepted-input stream is volatile: wait for DDS matching before
+  // exercising callbacks, otherwise the one publication can predate discovery.
+  const auto discovery_deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(3);
+  while (used_sub->get_publisher_count() == 0 &&
+         std::chrono::steady_clock::now() < discovery_deadline)
+    h.executor.spin_some(std::chrono::milliseconds(5));
+  ASSERT_EQ(used_sub->get_publisher_count(), 1u);
+  h.odometry(basePose(0.1, 0.1));
+  sensor_msgs::msg::Image image;
+  image.header.frame_id = "camera";
+  image.header.stamp = stampAt(100);
+  image.width = image.height = 4;
+  image.step = 4 * sizeof(float); image.encoding = "32FC1";
+  image.data.resize(image.step * image.height);
+  const float depth = 2;
+  std::memcpy(image.data.data(), &depth, sizeof(depth));
+  h.node->onDepth(image);  // No calibration.
+  EXPECT_EQ(h.node->droppedScans(), 1u);
+  sensor_msgs::msg::CameraInfo info;
+  info.header = image.header; info.width = info.height = 4;
+  info.k = {4, 0, 0, 0, 4, 0, 0, 0, 1};
+  h.node->onCameraInfo(info);
+  h.node->onDepth(image);  // No capture-time camera TF.
+  EXPECT_EQ(h.node->droppedScans(), 2u);
+  h.settle();
+  EXPECT_TRUE(used.empty());
+  geometry_msgs::msg::TransformStamped tf;
+  tf.header.frame_id = "odom"; tf.child_frame_id = "camera";
+  tf.transform.rotation.w = 1;
+  tf.transform.translation.x = 1;
+  h.node->tfBuffer().setTransform(tf, "test", true);
+  image.header.stamp = stampAt(101);
+  const auto before = h.node->core().map().revision();
+  h.node->onDepth(image);
+  EXPECT_EQ(h.node->droppedScans(), 2u);
+  EXPECT_GT(h.node->core().map().revision(), before);
+  const auto after = h.node->core().map().revision();
+  h.node->onDepth(image);  // Same frame is not integrated twice.
+  EXPECT_EQ(h.node->core().map().revision(), after);
+  h.settle();
+  ASSERT_EQ(used.size(), 1u);
+  EXPECT_EQ(used.front().header, image.header);
+  EXPECT_EQ(used.front().data, image.data);
 }

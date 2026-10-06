@@ -8,6 +8,9 @@
 #include <openssl/evp.h>
 #include <nlohmann/json.hpp>
 #include <rosbag2_cpp/writer.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <cstring>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -36,7 +39,7 @@ std::string hashFile(const fs::path& file) {
 }
 
 enum class Extra {
-  None, KnownIdle, UnknownIdle, GuidanceAndZones, MissingTf,
+  None, DepthCamera, KnownIdle, UnknownIdle, GuidanceAndZones, MissingTf,
   DroppedInputs, IdleGap, RestartFeedback, LateScans, SameTickFeedback,
   SameTickUnmatchedFeedback, UnreproducedFeedback
 };
@@ -98,6 +101,21 @@ struct Bundle {
     odometry(1, 0.1);
     for (int i = 0; i < 12; ++i)
       scan((extra == Extra::LateScans ? 5.1 : 1.01) + i * 0.05);
+    if (extra == Extra::DepthCamera) {
+      sensor_msgs::msg::Image image;
+      image.header.frame_id = "lidar";
+      image.header.stamp.sec = 1; image.header.stamp.nanosec = 600000000;
+      image.width = image.height = 4; image.step = 16;
+      image.encoding = "32FC1"; image.data.resize(64);
+      const float depth = 2;
+      std::memcpy(image.data.data(), &depth, sizeof(depth));
+      sensor_msgs::msg::CameraInfo info;
+      info.header = image.header; info.width = info.height = 4;
+      info.k = {4, 0, 0, 0, 4, 0, 0, 0, 1};
+      write(info, "camera/camera_info", 1.59);
+      write(image, "mgg/local_planner/depth_image_used", 1.60);
+      write(image, "camera/depth_image", 1.61);  // raw stream is not replay input
+    }
     if (extra == Extra::DroppedInputs) {
       scan(1.65, "unavailable_sensor");
       nav_msgs::msg::Odometry ignored;
@@ -509,3 +527,11 @@ TEST(LocalReplay, InputSymlinkAndEscapingPathFail) {
   EXPECT_NE(mgg::runLocalReplay(b.manifest, b.output, b.params), 0);
 }
 }  // namespace
+
+TEST(LocalReplay, RecordedDepthUsesSharedScanInput) {
+  Bundle lidar(false, false), depth(false, false, Extra::DepthCamera);
+  const auto lidar_rows = lidar.run(), depth_rows = depth.run();
+  EXPECT_EQ(depth_rows.back()["integrated_scans"].get<std::size_t>(),
+            lidar_rows.back()["integrated_scans"].get<std::size_t>() + 1);
+  EXPECT_EQ(depth_rows.back()["dropped_scans"], lidar_rows.back()["dropped_scans"]);
+}

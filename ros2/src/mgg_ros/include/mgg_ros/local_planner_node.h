@@ -7,6 +7,8 @@
 // <robot>/mgg/local_planner. Relative topics: local_path,
 // local_path_feedback, local_path_invalidation, status, traversability,
 // global_guidance, pointcloud, odometry, no_go_zones; service set_mode.
+// With depth.enabled, depth_image and camera_info feed the same rolling map;
+// depth_image_used publishes accepted images for bounded, faithful replay.
 //
 // Callbacks are serialized: one mutex guards the core. A scan without TF at
 // its stamp is dropped and counted. The odometry frame is the first
@@ -38,6 +40,8 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
@@ -55,6 +59,8 @@ class LocalPlannerNode : public rclcpp::Node {
   // The subscription and service callbacks, public so a test can drive
   // them in a chosen order.
   void onPointCloud(const sensor_msgs::msg::PointCloud2& msg);
+  void onDepth(const sensor_msgs::msg::Image& msg);
+  void onCameraInfo(const sensor_msgs::msg::CameraInfo& msg);
   void onOdometry(const nav_msgs::msg::Odometry& msg);
   void onFeedback(const mgg_msgs::msg::LocalPathFeedback& msg);
   void onGuidance(const mgg_msgs::msg::GlobalGuidance& msg);
@@ -71,6 +77,8 @@ class LocalPlannerNode : public rclcpp::Node {
   const LocalPlanningCore& core() const { return core_; }
 
  private:
+  void integrateCloud(const sensor_msgs::msg::PointCloud2& msg,
+                      const sensor_msgs::msg::Image* depth = nullptr);
   LocalPlanningParams loadParameters();
   void runPlan();
   void publishInvalidations(bool plan_after);
@@ -93,6 +101,12 @@ class LocalPlannerNode : public rclcpp::Node {
   std::string robot_id_;
   /// Status, reason, session and request of the last local_status event.
   std::string last_status_event_;
+  std::optional<sensor_msgs::msg::CameraInfo> camera_info_;
+  bool depth_body_frame_ = false;
+  std::int64_t last_depth_ns_ = 0;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr depth_used_pub_;
+  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
 
   rclcpp::Publisher<mgg_msgs::msg::LocalPath>::SharedPtr path_pub_;
   rclcpp::Publisher<mgg_msgs::msg::LocalPathInvalidation>::SharedPtr

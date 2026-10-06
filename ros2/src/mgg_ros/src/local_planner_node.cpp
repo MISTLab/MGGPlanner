@@ -47,6 +47,21 @@ LocalPlannerNode::LocalPlannerNode(const rclcpp::NodeOptions& options)
       [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
         onPointCloud(*msg);
       });
+  if (mgg_ros::declareOrGet<bool>(this, "depth.enabled", false)) {
+    const auto convention = mgg_ros::declareOrGet<std::string>(
+        this, "depth.frame_convention", "optical");
+    if (convention != "body" && convention != "optical")
+      throw std::invalid_argument("depth.frame_convention must be body or optical");
+    depth_body_frame_ = convention == "body";
+    depth_used_pub_ = create_publisher<sensor_msgs::msg::Image>(
+        "depth_image_used", rclcpp::QoS(2).reliable());
+    camera_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+        "camera_info", rclcpp::QoS(1).best_effort(),
+        [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { onCameraInfo(*msg); });
+    depth_sub_ = create_subscription<sensor_msgs::msg::Image>(
+        "depth_image", rclcpp::QoS(1).best_effort(),
+        [this](sensor_msgs::msg::Image::ConstSharedPtr msg) { onDepth(*msg); });
+  }
   odometry_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       "odometry", rclcpp::QoS(10),
       [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) {
@@ -177,6 +192,29 @@ void LocalPlannerNode::onOdometry(const nav_msgs::msg::Odometry& msg) {
 
 void LocalPlannerNode::onPointCloud(const sensor_msgs::msg::PointCloud2& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  integrateCloud(msg);
+}
+
+void LocalPlannerNode::onCameraInfo(const sensor_msgs::msg::CameraInfo& msg) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  camera_info_ = msg;
+}
+
+void LocalPlannerNode::onDepth(const sensor_msgs::msg::Image& msg) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  const std::int64_t ns = static_cast<std::int64_t>(msg.header.stamp.sec) *
+                             1000000000LL + msg.header.stamp.nanosec;
+  if (ns > 0 && last_depth_ns_ > 0 && ns >= last_depth_ns_ &&
+      ns - last_depth_ns_ < 500000000LL) return;  // At most 2 Hz.
+  if (!camera_info_) { ++dropped_scans_; return; }
+  const auto cloud = depthCloud(msg, *camera_info_, depth_body_frame_);
+  if (!cloud) { ++dropped_scans_; return; }
+  last_depth_ns_ = ns;
+  integrateCloud(*cloud, &msg);
+}
+
+void LocalPlannerNode::integrateCloud(const sensor_msgs::msg::PointCloud2& msg,
+                                      const sensor_msgs::msg::Image* depth) {
   if (odom_frame_.empty() || !base_) {
     ++dropped_scans_;
     return;
@@ -191,7 +229,12 @@ void LocalPlannerNode::onPointCloud(const sensor_msgs::msg::PointCloud2& msg) {
         msg.header.frame_id.c_str(), odom_frame_.c_str());
     return;
   }
+  const auto dropped_before = core_.droppedScans();
   core_.onScan(*scan, *base_);
+  // Record the bounded input actually inserted, before any resulting replan.
+  // Camera calibration is static in simulation and recorded separately.
+  if (depth && depth_used_pub_ && core_.droppedScans() == dropped_before)
+    depth_used_pub_->publish(*depth);
   publishGrid();
   publishInvalidations(true);
 }
