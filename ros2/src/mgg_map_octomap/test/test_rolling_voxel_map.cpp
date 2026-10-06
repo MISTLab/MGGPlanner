@@ -5,6 +5,10 @@
 #include <gtest/gtest.h>
 
 #include <vector>
+#include <map>
+#include <random>
+
+#include "mgg_core/voxel_walk.h"
 
 #include "mgg_core/dirty_region.h"
 #include "mgg_map_octomap/rolling_voxel_map.h"
@@ -270,5 +274,195 @@ TEST(RollingVoxelMap, MapInterfaceQueries) {
   // Mutations outside a scan would bypass MapChange and stay unsupported.
   EXPECT_FALSE(map.augmentFreeBox(kRobot, Eigen::Vector3d::Constant(1.0)));
 }
+
+// Independent scan integration oracle: always walks the whole capped ray,
+// then restricts observations to the window. No early-exit predicate here.
+using ScanCell = std::array<std::int64_t, 3>;
+struct FullWalkScanOracle {
+  struct Cell { float odds = 0; VoxelStatus status = VoxelStatus::kUnknown; };
+  std::map<ScanCell, Cell> cells;
+  Eigen::AlignedBox3d window;
+  double resolution;
+  std::uint64_t revision;
+  std::size_t visits = 0;
+
+  MapChange insert(const std::vector<Eigen::Vector3d>& points,
+                   const Eigen::Vector3d& origin) {
+    std::map<ScanCell, bool> observations;
+    for (const auto& point : points) {
+      if (!point.allFinite()) continue;
+      const auto ray = (point - origin).eval();
+      const double length = ray.norm();
+      if (!std::isfinite(length) || length <= 0) continue;
+      const bool hit = length <= 20.0;
+      const Eigen::Vector3d end = hit ? point : origin + ray * (20.0 / length);
+      mgg::walkVoxels(origin, end, resolution, 1u << 22,
+                     [&](const mgg::VoxelIndex& v) {
+        ++visits;
+        const Eigen::Vector3d lo = resolution * Eigen::Vector3d(v.x, v.y, v.z);
+        if (!window.contains(lo + Eigen::Vector3d::Constant(resolution * .5)))
+          return true;
+        if ((end.array() >= lo.array()).all() &&
+            (end.array() <= (lo.array() + resolution)).all()) return true;
+        observations.try_emplace({v.x, v.y, v.z}, false);
+        return true;
+      });
+      if (hit && window.contains(end)) {
+        mgg::VoxelIndex key;
+        mgg::voxelIndexOf(end, resolution, key);
+        ScanCell at{key.x, key.y, key.z};
+        for (int axis = 0; axis < 3; ++axis)
+          at[axis] = std::clamp(at[axis],
+              std::int64_t(std::llround(window.min()[axis] / resolution)),
+              std::int64_t(std::llround(window.max()[axis] / resolution)) - 1);
+        observations[at] = true;
+      }
+    }
+    std::map<ScanCell, Eigen::AlignedBox3d> blocks;
+    for (const auto& [at, hit] : observations) {
+      auto& cell = cells[at];
+      cell.odds = std::clamp(cell.odds + float(std::log(hit ? .7 / .3 : .4 / .6)),
+                            float(std::log(.12 / .88)), float(std::log(.97 / .03)));
+      const auto next = cell.odds >= 0 ? VoxelStatus::kOccupied : VoxelStatus::kFree;
+      if (next == cell.status) continue;
+      cell.status = next;
+      const Eigen::Vector3d lo = resolution * Eigen::Vector3d(at[0], at[1], at[2]);
+      const Eigen::AlignedBox3d bounds(lo, lo + Eigen::Vector3d::Constant(resolution));
+      ScanCell block;
+      for (int axis = 0; axis < 3; ++axis)
+        block[axis] = std::int64_t(std::floor(double(at[axis]) / 4));
+      auto [it, added] = blocks.emplace(block, bounds);
+      if (!added) it->second.extend(bounds);
+    }
+    MapChange result;
+    if (!blocks.empty()) ++revision;
+    result.revision = revision;
+    for (const auto& [block, bounds] : blocks) result.boxes.push_back(bounds);
+    return result;
+  }
+};
+
+TEST(RollingVoxelMap, ScanInsertionMatchesFullWalkThroughScrollingWindows) {
+  std::mt19937 random(73821);
+  std::uniform_real_distribution<double> coordinate(-25, 25);
+  for (double resolution : {.2, 1.0}) {
+    for (const Eigen::Vector3d& robot : {Eigen::Vector3d(.1, .1, .1),
+                                        Eigen::Vector3d(-5.1, 3.1, -2.1)}) {
+      SCOPED_TRACE(::testing::Message() << resolution << " robot " << robot.transpose());
+      RollingWindowParams params;
+      params.resolution = resolution;
+      params.window_size_m = {4, 4, 4};
+      RollingVoxelMap map(params);
+      map.reset(robot);
+      FullWalkScanOracle oracle{{}, map.window(), resolution, map.revision()};
+      Eigen::Vector3d current_robot = robot;
+      for (int scan = 0; scan < 90; ++scan) {
+        SCOPED_TRACE(scan);
+        if (scan % 10 == 0) {
+          // Scroll through positive/negative ring residues, retaining only
+          // observations still inside the window; revisit evicted regions.
+          current_robot = robot + resolution * Eigen::Vector3d(
+              (scan / 10 % 3 - 1) * 7, (scan / 10 % 4 - 2) * 5, 0);
+          map.recenter(current_robot);
+          oracle.window = map.window();
+          oracle.revision = map.revision();
+          for (auto it = oracle.cells.begin(); it != oracle.cells.end();) {
+            const auto& key = it->first;
+            if (!oracle.window.contains(resolution * Eigen::Vector3d(
+                    key[0] + .5, key[1] + .5, key[2] + .5)))
+              it = oracle.cells.erase(it);
+            else
+              ++it;
+          }
+        }
+        const auto center = map.window().center().eval();
+        Eigen::Vector3d origin = center;
+        if (scan % 3 == 0)
+          origin += Eigen::Vector3d(coordinate(random), coordinate(random), coordinate(random));
+        else if (scan % 3 == 1) origin = map.window().min();
+        std::vector<Eigen::Vector3d> points;
+        for (int i = 0; i < 7; ++i) {
+          Eigen::Vector3d delta(coordinate(random), coordinate(random), coordinate(random));
+          if (scan % 2 == 0) delta = (delta / resolution).array().round().matrix() * resolution;
+          points.push_back(center + delta);
+        }
+        // Exact face/corner returns, stationary planes, entering rays and
+        // mixed signs; endpoints just below/at/above the 20 m hit cutoff.
+        points.push_back(map.window().min());
+        points.push_back(map.window().max());
+        points.push_back(center);
+        for (int axis = 0; axis < 3; ++axis)
+          for (double distance : {-30., -20., -19.999, 19.999, 20., 30.}) {
+            Eigen::Vector3d end = origin;
+            end[axis] += distance;
+            points.push_back(end);
+          }
+        if (scan % 5 == 0) points.push_back(origin);
+        const auto expected = oracle.insert(points, origin);
+        const auto actual = map.insertScan(points, origin, current_robot);
+        ASSERT_EQ(actual.revision, expected.revision);
+        ASSERT_EQ(actual.everything, expected.everything);
+        ASSERT_EQ(actual.boxes.size(), expected.boxes.size());
+        for (std::size_t i = 0; i < expected.boxes.size(); ++i) {
+          EXPECT_TRUE(actual.boxes[i].min().isApprox(expected.boxes[i].min()));
+          EXPECT_TRUE(actual.boxes[i].max().isApprox(expected.boxes[i].max()));
+        }
+        const Eigen::Vector3d low = (map.window().min() / resolution).array().round();
+        const int n = int(std::llround(4 / resolution));
+        for (int x = 0; x < n; ++x)
+          for (int y = 0; y < n; ++y)
+            for (int z = 0; z < n; ++z) {
+              const ScanCell key{std::int64_t(low.x()) + x,
+                                 std::int64_t(low.y()) + y,
+                                 std::int64_t(low.z()) + z};
+              const auto found = oracle.cells.find(key);
+              const auto state = found == oracle.cells.end() ? VoxelStatus::kUnknown : found->second.status;
+              EXPECT_EQ(map.getVoxelStatus(resolution * Eigen::Vector3d(
+                            key[0] + .5, key[1] + .5, key[2] + .5)), state);
+            }
+      }
+    }
+  }
+}
+
+TEST(RollingVoxelMap, ScanInsertionKeepsNearPlaneEndpointCleanup) {
+  // The walk's boundary tolerance can expand an initial negative-side
+  // cell twice below the low face, then visit the low-face cell during
+  // endpoint cleanup. A one-cell exit halo would drop that final miss.
+  for (double resolution : {.2, 1.0}) {
+    for (double robot_coordinate : {2.1, -1.9}) {
+      for (int axis = 0; axis < 3; ++axis) {
+        for (bool high : {false, true}) {
+          RollingWindowParams params;
+          params.resolution = resolution;
+          params.window_size_m = {4, 4, 4};
+          const Eigen::Vector3d robot = Eigen::Vector3d::Constant(robot_coordinate);
+          RollingVoxelMap map(params);
+          map.reset(robot);
+          FullWalkScanOracle oracle{{}, map.window(), resolution, map.revision()};
+          const double face = high ? map.window().max()[axis] : map.window().min()[axis];
+          const double toward = high ? INFINITY : -INFINITY;
+          Eigen::Vector3d a = robot, b = robot;
+          a[axis] = face == 0 ? (high ? 1e-16 : -1e-16) : std::nextafter(face, toward);
+          b[axis] = face == 0 ? 2 * a[axis] : std::nextafter(a[axis], toward);
+          SCOPED_TRACE(::testing::Message() << resolution << " " << a.transpose()
+                       << " -> " << b.transpose());
+          const auto expected = oracle.insert({b}, a);
+          const auto actual = map.insertScan({b}, a, robot);
+          ASSERT_EQ(actual.revision, expected.revision);
+          ASSERT_EQ(actual.boxes.size(), expected.boxes.size());
+          for (std::size_t i = 0; i < expected.boxes.size(); ++i) {
+            EXPECT_TRUE(actual.boxes[i].min().isApprox(expected.boxes[i].min()));
+            EXPECT_TRUE(actual.boxes[i].max().isApprox(expected.boxes[i].max()));
+          }
+          for (const auto& [key, cell] : oracle.cells)
+            EXPECT_EQ(map.getVoxelStatus(resolution * Eigen::Vector3d(
+                          key[0] + .5, key[1] + .5, key[2] + .5)), cell.status);
+        }
+      }
+    }
+  }
+}
+
 
 }  // namespace

@@ -233,9 +233,20 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
   MapChange change = recenter(robot);
   if (!placed_ || !origin.allFinite()) return change;
   enum : std::uint8_t { kUntouched = 0, kMissed = 1, kHit = 2 };
+  const std::array<std::int64_t, 3> ring_origin{
+      positiveMod(origin_.x, dims_[0]), positiveMod(origin_.y, dims_[1]),
+      positiveMod(origin_.z, dims_[2])};
   const auto mark = [&](std::int64_t x, std::int64_t y, std::int64_t z,
                         std::uint8_t what) {
-    const std::size_t s = slot(x, y, z);
+    // Both callers supply in-window cells: relative index plus origin's
+    // residue spans less than two periods, so one subtraction wraps it.
+    const auto wrap = [](std::int64_t index, std::int64_t count) {
+      return index >= count ? index - count : index;
+    };
+    const std::size_t s = std::size_t(
+        (wrap(x - origin_.x + ring_origin[0], dims_[0]) * dims_[1] +
+         wrap(y - origin_.y + ring_origin[1], dims_[1])) * dims_[2] +
+        wrap(z - origin_.z + ring_origin[2], dims_[2]));
     if (scan_mark_[s] == kUntouched)
       scan_touched_.emplace_back(
           s, VoxelKey{std::int32_t(x), std::int32_t(y), std::int32_t(z)});
