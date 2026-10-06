@@ -16,17 +16,13 @@
 namespace mgg {
 inline constexpr double kLocalPlanningPeriodS = 0.5;
 inline constexpr double kLocalPlanningBudgetS = 0.3;
-/// Spec §4.3 as amended (v2-motionfix): a path of 6-10 m is preferred.
-/// Without one, the best-ranked certified path at least one commitment long.
-inline constexpr double kPreferredPathM = 6;
 inline constexpr double kMaxPathM = 10;
 /// Why the routed candidates of one search were not published. Telemetry,
 /// not policy.
 struct CandidateRefusals {
-  /// No turn-compliant route reached the candidate.
+  /// The reconstructed Dijkstra path failed the turn check.
   std::size_t unrouted = 0;
-  /// Shorter than one commitment, or shorter than 6 m once a shorter
-  /// certified path was kept.
+  /// Shorter than one commitment without reaching the final goal.
   std::size_t too_short = 0;
   /// Its route did not pass the final certificate.
   std::size_t uncertified = 0;
@@ -45,10 +41,8 @@ struct LocalPlanInputs {
   double goal_tolerance_m = 0.2;
   NoGoZones no_go_zones;
   BrakingBounds braking;
-  /// The driver's cycle deadline; the search also keeps its own budget
-  /// (kLocalPlanningBudgetS). Both are budgets: a certified shorter path in
-  /// hand is still published when either runs out. A cancellation scope
-  /// around plan() (planning_cancelled) is external and publishes nothing.
+  /// The driver's cycle deadline, capped by kLocalPlanningBudgetS.
+  /// An interrupted search publishes no uncertified path.
   std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max();
 };
@@ -61,18 +55,16 @@ struct LocalPlanResult {
   // Driver exposes this cap through its feedback/control boundary. It does
   // not replace the executor's instantaneous remaining-distance fence.
   std::optional<double> speed_cap_mps;
-  // Destinations considered (the goal, or scored gain viewpoints); set only
-  // when the search reached candidate selection. Telemetry, not policy.
+  // Reachable grid destinations making progress toward the global aim.
   std::optional<std::size_t> candidate_count;
-  // Gain viewpoints the search would score, and how many it scored within
-  // its scoring slice; set only when gain scoring ran. Telemetry, not
-  // policy: fewer scored than offered is "not every viewpoint scored".
+  // Legacy telemetry fields, left unset: local planning no longer scores gain.
   std::optional<std::size_t> viewpoints_offered, viewpoints_scored;
   // Set when the search reached candidate routing.
   std::optional<CandidateRefusals> refusals;
 };
 class LocalPlanner {
  public:
+  // Sensor argument retained for existing callers; local planning does not score gain.
   LocalPlanner(const MapInterface&, const GroundLayer&, CertificationCache&,
                const PlanningParams&, const RobotParams&, const SensorParams&);
   LocalPlanResult plan(const LocalPlanInputs&, const MapChange&);
@@ -118,7 +110,6 @@ class LocalPlanner {
   /// ground layer exports as refused.
   bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
   Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
-  double localGain(const StateVec&, const Eigen::AlignedBox3d&) const;
   /// Whether a root at `pose` departs as a hanging root: in the standing
   /// start's disk, where the lidar sees neither the ground nor the body
   /// band near the robot, whether or not some ground under it is observed.
@@ -133,16 +124,11 @@ class LocalPlanner {
   CertificationCache& cache_;
   PlanningParams planning_;
   RobotParams robot_;
-  /// The sensor's gain-only copy (groundGainSensor); visibility policy
-  /// never reads it.
-  SensorParams gain_sensor_;
   std::optional<StandingStart> standing_;
   DependencyHalos halos_;
   RecentTrack track_;
   NoGoZones zones_;
   uint64_t sequence_ = 0;
-  /// plan()'s caller's cancellation, while plan() runs.
-  const std::function<bool()>* external_cancelled_ = nullptr;
 };
 }  // namespace mgg
 #endif

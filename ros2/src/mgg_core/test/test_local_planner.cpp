@@ -50,94 +50,12 @@ TEST(LocalPlanner, StatusCompleteness) {
   EXPECT_FALSE(pending.checks_complete);
   s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
   in.target.reset();
-  // Scoring its 1368 viewpoints takes about 60 ms of the 100 ms wall-clock
-  // scoring slice here; a loaded gate machine can run out of it. A cycle
-  // that did must say so (below), never "no local target"; the empty
-  // window is judged on the first cycle that scored every viewpoint.
-  LocalPlanResult empty;
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    empty = planner.plan(in, {});
-    ASSERT_TRUE(empty.viewpoints_offered && empty.viewpoints_scored);
-    if (*empty.viewpoints_scored == *empty.viewpoints_offered) break;
-    EXPECT_EQ(empty.reason, "not every viewpoint was scored");
-    EXPECT_FALSE(empty.checks_complete);
-  }
-  EXPECT_EQ(empty.status, LocalStatus::kNoLocalTarget) << empty.reason;
-  EXPECT_TRUE(empty.checks_complete);
-  in.target = Eigen::Vector3d(7, 0, 0.5);
-  s.map.wall = true;
-  auto wall = planner.plan(in, MapChange{1, {}, true});
-  EXPECT_EQ(wall.status, LocalStatus::kBlocked) << wall.reason;
-  EXPECT_FALSE(wall.reason.empty());
-  in.target.reset();
-  {
-    // Unobserved startup: nothing round the robot is observed, so nothing
-    // was searched. Never "observed and empty".
-    mgg_test::LocalScene blind;
-    blind.map.blind_radius = 1.5;
-    blind.layer.reset({0, 0, 0.5}, 0);
-    blind.layer.recheck(std::chrono::steady_clock::now() +
-                        std::chrono::seconds(20));
-    LocalPlanner blind_planner(blind.map, blind.layer, blind.cache,
-                               blind.planning, blind.robot, blind.sensor);
-    auto unobserved = blind_planner.plan(in, MapChange{1, {}, true});
-    EXPECT_EQ(unobserved.status, LocalStatus::kWaitingForMap)
-        << unobserved.reason;
-    EXPECT_FALSE(unobserved.checks_complete);
-  }
-  {
-    // Not every viewpoint scored within the slice: not exhausted.
-    mgg_test::LocalScene slow;
-    slow.map.delay_voxel_queries = true;
-    slow.sensor.max_range = 20;
-    slow.sensor.fov = {2 * M_PI, M_PI / 6};
-    slow.sensor.resolution = {M_PI / 36, M_PI / 36};
-    slow.sensor.update();
-    LocalPlanner slow_planner(slow.map, slow.layer, slow.cache, slow.planning,
-                              slow.robot, slow.sensor);
-    auto unscored = slow_planner.plan(in, {});
-    EXPECT_EQ(unscored.status, LocalStatus::kWaitingForMap) << unscored.reason;
-    EXPECT_EQ(unscored.reason, "not every viewpoint was scored");
-    EXPECT_FALSE(unscored.checks_complete);
-    ASSERT_TRUE(unscored.viewpoints_offered && unscored.viewpoints_scored);
-    EXPECT_LT(*unscored.viewpoints_scored, *unscored.viewpoints_offered);
-  }
-  {
-    // Fully observed and enclosed: walls round the robot, every cell seen.
-    mgg_test::LocalScene closed;
-    for (const double side : {-1.0, 1.0}) {
-      closed.map.solids.emplace_back(Eigen::Vector3d(side * 0.75 - 0.1, -1, 0.1),
-                                     Eigen::Vector3d(side * 0.75 + 0.1, 1, 0.9));
-      closed.map.solids.emplace_back(Eigen::Vector3d(-1, side * 0.4 - 0.1, 0.1),
-                                     Eigen::Vector3d(1, side * 0.4 + 0.1, 0.9));
-    }
-    LocalPlanner closed_planner(closed.map, closed.layer, closed.cache,
-                                closed.planning, closed.robot, closed.sensor);
-    auto enclosed = closed_planner.plan(in, {});
-    EXPECT_EQ(enclosed.status, LocalStatus::kNoLocalTarget) << enclosed.reason;
-    EXPECT_TRUE(enclosed.checks_complete);
-    ASSERT_TRUE(enclosed.viewpoints_offered && enclosed.viewpoints_scored);
-    EXPECT_EQ(*enclosed.viewpoints_scored, *enclosed.viewpoints_offered);
-  }
-  {
-    // Gain beyond reach of a useful path: blocked, not "no gain".
-    mgg_test::LocalScene boxed;
-    boxed.map.unknown_beside_corridor = true;
-    boxed.map.solids.emplace_back(Eigen::Vector3d(1.6, -1, 0.1),
-                                  Eigen::Vector3d(1.8, 1, 0.9));
-    boxed.map.solids.emplace_back(Eigen::Vector3d(-1.8, -1, 0.1),
-                                  Eigen::Vector3d(-1.6, 1, 0.9));
-    LocalPlanner boxed_planner(boxed.map, boxed.layer, boxed.cache,
-                               boxed.planning, boxed.robot, boxed.sensor);
-    auto short_gain = boxed_planner.plan(in, {});
-    EXPECT_FALSE(short_gain.path);
-    ASSERT_TRUE(short_gain.candidate_count);
-    EXPECT_GT(*short_gain.candidate_count, 0u);
-    EXPECT_EQ(short_gain.status, LocalStatus::kBlocked) << short_gain.reason;
-    EXPECT_EQ(short_gain.reason.rfind("gain candidates", 0), 0u)
-        << short_gain.reason;
-  }
+  const auto waiting = planner.plan(in, {});
+  EXPECT_EQ(waiting.status, LocalStatus::kBlocked);
+  EXPECT_EQ(waiting.reason, "waiting for global target");
+  EXPECT_FALSE(waiting.checks_complete);  // no assertion of exploration completion
 }
+
 TEST(LocalPlanner, PendingElsewhereStillMoves) {
   mgg_test::LocalScene s;
   MapChange change{2,
@@ -286,29 +204,16 @@ TEST(LocalPlanner, EndpointBeyondGoalToleranceIsNotTerminal) {
   EXPECT_TRUE(at.path->reaches_goal);
 }
 
-TEST(LocalPlanner, LocalGainIsUncachedAndNotWindowBoundary) {
+TEST(LocalPlanner, LocalGainCannotOverrideGlobalTarget) {
   mgg_test::LocalScene s;
-  s.sensor.max_range = 2;
-  s.sensor.update();
   s.map.interior_unknown = true;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
   auto in = s.inputs();
-  in.target.reset();
-  auto frontier = planner.plan(in, {});
-  EXPECT_EQ(frontier.reason, "certified local path");
-  ASSERT_TRUE(frontier.path) << frontier.reason;
-  EXPECT_EQ(frontier.status, LocalStatus::kMoving);
-  EXPECT_GE(pathLength(*frontier.path), 6);
-  EXPECT_LE(pathLength(*frontier.path), 10);
-  s.map.interior_unknown = false;
-  s.map.boundary_unknown = true;
-  // No withdrawal/flush is needed to refresh gain: it is not cached.
-  const auto warm_edges = s.cache.edges().size();
-  ASSERT_GT(warm_edges, 0u);
-  auto observed = planner.plan(in, {});
-  EXPECT_GE(s.cache.edges().size(), warm_edges);
-  EXPECT_FALSE(observed.path);
-  EXPECT_EQ(observed.status, LocalStatus::kNoLocalTarget) << observed.reason;
+  in.target = Eigen::Vector3d(-6, 0, .5);
+  auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_LT(result.path->poses.back().x(), -5.5);
+  EXPECT_FALSE(result.viewpoints_scored);
 }
 
 TEST(LocalPlanner, StationaryTerminalWhileSlowingDown) {
@@ -336,31 +241,17 @@ TEST(LocalPlanner, StationaryTerminalWhileSlowingDown) {
   }
 }
 
-TEST(LocalPlanner, ScoringBudgetKeepsCertifiedCandidate) {
+TEST(LocalPlanner, ExpiredBudgetPublishesNothing) {
   mgg_test::LocalScene s;
-  s.map.unknown_beside_corridor = true;
-  s.map.delay_voxel_queries = true;
-  s.sensor.max_range = 20;
-  s.sensor.fov = {2 * M_PI, M_PI / 6};
-  s.sensor.resolution = {M_PI / 36, M_PI / 36};
-  s.sensor.frontier_percentage_threshold = .05;
-  s.sensor.update();
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
   auto in = s.inputs();
-  in.target.reset();
+  in.deadline = std::chrono::steady_clock::now();
   auto result = planner.plan(in, {});
-  EXPECT_EQ(result.status, LocalStatus::kMoving) << result.reason;
-  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_FALSE(result.path);
   EXPECT_FALSE(result.checks_complete);
-  EXPECT_GE(pathLength(*result.path), 6);
-  EXPECT_LE(pathLength(*result.path), 10);
-  EXPECT_LT(result.cycle_ms,
-            350);  // Cooperative checks, not an Orin qualification.
-  s.map.delay_voxel_queries = false;
-  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
 }
 
-TEST(LocalPlanner, ScoringDoesNotSwallowCancellation) {
+TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {
   mgg_test::LocalScene s;
   s.map.interior_unknown = true;
   s.map.delay_voxel_queries = true;
@@ -368,10 +259,10 @@ TEST(LocalPlanner, ScoringDoesNotSwallowCancellation) {
   s.sensor.update();
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
   auto in = s.inputs();
-  in.target.reset();
   bool cancelled = false;
+  size_t checkpoints = 0;
   PlanningCancellationScope cancellation([&] {
-    if (!cancelled && s.map.voxel_queries >= 1024) {
+    if (!cancelled && ++checkpoints >= 100) {
       cancelled = true;
       return true;
     }
@@ -430,55 +321,18 @@ TEST(LocalPlanner, GlobalGroundEstimateDiffersFromLocal) {
             0.2);
 }
 
-TEST(LocalPlanner, UnknownGoalGroundWaitsForMap) {
+TEST(LocalPlanner, UnknownGoalGroundAllowsOnlyCertifiedPartialProgress) {
   mgg_test::LocalScene s;
   s.map.unknown_ground = true;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(5.5, 2.5, 0.1);
-  auto unknown = planner.plan(in, {});
-  EXPECT_FALSE(unknown.path);
-  EXPECT_EQ(unknown.status, LocalStatus::kWaitingForMap);
-  EXPECT_EQ(unknown.reason, "goal_ground_unknown");
-  // A route aim on unobserved ground falls back to the farthest observed one.
-  in.target = Eigen::Vector3d(20, 0, 0.5);
-  in.coarse_route = {{7, 0, 0.5}, {5.5, 2.5, 0.5}, {20, 0, 0.5}};
-  auto aim = planner.plan(in, {});
-  ASSERT_TRUE(aim.path) << aim.reason;
-  EXPECT_LT((aim.path->poses.back().head<2>() - Eigen::Vector2d(7, 0)).norm(),
-            0.2);
-  in.coarse_route = {{5.5, 2.5, 0.5}, {20, 0, 0.5}};
-  auto none = planner.plan(in, {});
-  EXPECT_FALSE(none.path);
-  EXPECT_EQ(none.status, LocalStatus::kWaitingForMap);
-  EXPECT_EQ(none.reason, "goal_ground_unknown");
-}
-
-TEST(LocalPlanner, RealSensorBandUnknownIsGain) {
-  // The deployed VLP16 and ground gain model: unknown confined to the floor
-  // band beyond 4 m to either side is a frontier (0.5 m of unknown), not
-  // a fraction of the sensor's full 360 x 45 degree, 20 m ray table.
-  mgg_test::LocalScene s;
-  s.map.band_unknown_beyond_y = 4;
-  s.sensor = SensorParams();
-  s.sensor.type = SensorType::kLidar;
-  s.sensor.fov = {2 * M_PI, 0.7854};
-  s.sensor.resolution = {5 * M_PI / 180, 5 * M_PI / 180};
-  s.sensor.max_range = 20;
-  s.sensor.frontier_percentage_threshold = 0.05;
-  s.sensor.mount_height = 0.72;
-  s.sensor.update();
-  s.planning.ground_gain_angular_resolution_deg = 7.5;
-  s.planning.ground_gain_max_range = 10;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
-  auto in = s.inputs();
-  in.target.reset();
-  auto result = planner.plan(in, {});
-  ASSERT_TRUE(result.candidate_count);
-  EXPECT_GT(*result.candidate_count, 0u) << result.reason;
-  ASSERT_TRUE(result.path) << result.reason;
-  EXPECT_EQ(result.status, LocalStatus::kMoving);
-  EXPECT_GE(pathLength(*result.path), 6);
+  auto partial = planner.plan(in, {});
+  ASSERT_TRUE(partial.path) << partial.reason;
+  EXPECT_FALSE(partial.path->reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(*partial.path, 0));
+  EXPECT_LT((partial.path->poses.back().head<2>() - in.target->head<2>()).norm(),
+            (in.pose.head<2>() - in.target->head<2>()).norm());
 }
 
 TEST(LocalPlanner, StandingStartDepartsAcrossItsBlindDisk) {
@@ -502,7 +356,12 @@ TEST(LocalPlanner, StandingStartDepartsAcrossItsBlindDisk) {
   // Legacy's first-goal arrival protection: never stop in the disk.
   auto inside = in;
   inside.target = Eigen::Vector3d(1.7, 0, 0.5);
-  EXPECT_FALSE(planner.plan(inside, {}).path);
+  const auto partial = planner.plan(inside, {});
+  ASSERT_TRUE(partial.path) << partial.reason;
+  EXPECT_FALSE(partial.path->reaches_goal);
+  EXPECT_TRUE(standing.admitsGoal(partial.path->poses.back().head<2>(),
+                                 inside.goal_tolerance_m));
+  EXPECT_TRUE(planner.pathStillCertified(*partial.path, 0));
   // An occupied obstacle in the unseen body band blocks the departure.
   s.map.solids.emplace_back(Eigen::Vector3d(0.9, -8, 0.3),
                             Eigen::Vector3d(1.1, 8, 0.5));
@@ -705,9 +564,7 @@ TEST(LocalPlanner, SuffixLossKeepsTheCommitment) {
   if (broken.path) EXPECT_EQ(broken.path->kind, LocalPathKind::kBreak);
 }
 
-// Spec §4.3 as amended (v2-motionfix): 6-10 m is preferred, not a veto. With
-// no 6 m path (p1a-acc-2 robot_2: 208 routes to gain, all under 5.03 m),
-// the best-ranked certified one of at least a commitment is published.
+// A blocked distant target still gets the nearest useful, certified progress.
 TEST(LocalPlanner, ShorterCertifiedPathWhenNoSixMetreOne) {
   mgg_test::LocalScene s;
   s.map.unknown_beside_corridor = true;
@@ -717,18 +574,17 @@ TEST(LocalPlanner, ShorterCertifiedPathWhenNoSixMetreOne) {
                             Eigen::Vector3d(-2.8, 1, 0.9));
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
   auto in = s.inputs();
-  in.target.reset();
+  in.target = Eigen::Vector3d(20, 0, .5);
   const auto result = planner.plan(in, {});
   ASSERT_TRUE(result.path) << result.reason;
   EXPECT_EQ(result.status, LocalStatus::kMoving);
   EXPECT_EQ(result.reason, "certified local path");
   EXPECT_FALSE(result.path->reaches_goal);
   const double length = pathLength(*result.path);
-  EXPECT_LT(length, kPreferredPathM);
+  EXPECT_LT(length, 6.0);
   EXPECT_GE(length + 1e-9, commitmentLength(in.speed_mps, in.braking));
   ASSERT_TRUE(result.refusals);
   EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
-  // With a 6 m path available, it is preferred (CorridorAndSplice).
 }
 
 // MGG is the single terrain authority (v2-motionfix): Nav2's costmap carries
@@ -782,62 +638,96 @@ TEST(LocalPlanner, CertifiedFootprintsStayOffRefusedTerrain) {
       }));
 }
 
-// review-r0 finding 4: the budget running out after a shorter path was
-// certified publishes that path, with selection incomplete; an external
-// cancellation publishes nothing. Deterministic: the caller's cancellation
-// is consulted at every checkpoint, so its count places the budget's end
-// (a 0.4 s stall) after the fallback's certificate.
-TEST(LocalPlanner, BudgetKeepsACertifiedShorterPath) {
-  const auto scene = [] {
-    auto s = std::make_unique<mgg_test::LocalScene>();
-    s->map.unknown_beside_corridor = true;
-    s->map.solids.emplace_back(Eigen::Vector3d(2.8, -1, 0.1),
-                               Eigen::Vector3d(3.0, 1, 0.9));
-    s->map.solids.emplace_back(Eigen::Vector3d(-3.0, -1, 0.1),
-                               Eigen::Vector3d(-2.8, 1, 0.9));
-    return s;
-  };
-  std::size_t checkpoints = 0;
-  {
-    auto s = scene();
-    LocalPlanner planner(s->map, s->layer, s->cache, s->planning, s->robot,
-                         s->sensor);
-    auto in = s->inputs();
-    in.target.reset();
-    PlanningCancellationScope count([&] {
-      ++checkpoints;
-      return false;
-    });
-    const auto whole = planner.plan(in, {});
-    ASSERT_TRUE(whole.path) << whole.reason;
-    ASSERT_LT(pathLength(*whole.path), kPreferredPathM);
-    ASSERT_TRUE(whole.checks_complete);
-  }
-  ASSERT_GT(checkpoints, 2u);
-  for (const bool external : {false, true}) {
-    SCOPED_TRACE(external);
-    auto s = scene();
-    LocalPlanner planner(s->map, s->layer, s->cache, s->planning, s->robot,
-                         s->sensor);
-    auto in = s->inputs();
-    in.target.reset();
-    std::size_t calls = 0;
-    PlanningCancellationScope late([&] {
-      if (++calls < checkpoints - 1) return false;
-      if (external) return true;
-      if (calls == checkpoints - 1)
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-      return false;
-    });
-    const auto result = planner.plan(in, {});
-    if (external) {
-      EXPECT_FALSE(result.path);
-    } else {
-      ASSERT_TRUE(result.path) << result.reason;
-      EXPECT_EQ(result.status, LocalStatus::kMoving);
-      EXPECT_FALSE(result.checks_complete);
-      EXPECT_LT(pathLength(*result.path), kPreferredPathM);
-      EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
-    }
-  }
+TEST(LocalPlanner, DijkstraDistantTargetNeedsNoRouteOrGainSensor) {
+  mgg_test::LocalScene s;
+  SensorParams unused;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, unused);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(30, 0, .5);
+  in.coarse_route.clear();
+  auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().x(), 7.0);
+  EXPECT_NEAR(result.path->poses.back().y(), 0, .21);
+  EXPECT_FALSE(result.path->reaches_goal);
+  EXPECT_FALSE(result.viewpoints_scored);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
+}
+
+TEST(LocalPlanner, DijkstraStopsAtClosestReachableCellBeforeWall) {
+  mgg_test::LocalScene s;
+  s.map.wall = true;
+  s.map.wall_x = 4;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(7, 0, .5);
+  auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().x(), 2.5);
+  EXPECT_LT(result.path->poses.back().x(), 4);
+  EXPECT_FALSE(result.path->reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
+  in.pose = result.path->poses.back();
+  auto stopped = planner.plan(in, {});
+  EXPECT_FALSE(stopped.path) << stopped.reason;
+  EXPECT_NE(stopped.status, LocalStatus::kNoLocalTarget);
+}
+
+TEST(LocalPlanner, DijkstraUsesGlobalRouteToGoAwayFromFinalGoal) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(30, 0, .5);
+  in.coarse_route = {{0, 0, .5}, {-6, 0, .5}, {-12, 0, .5}, {30, 0, .5}};
+  auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_LT(result.path->poses.back().x(), -5.5);
+  EXPECT_FALSE(result.path->reaches_goal);
+}
+
+TEST(LocalPlanner, DijkstraMissingTargetWaitsForGuidanceWithoutGainScoring) {
+  mgg_test::LocalScene s;
+  s.map.interior_unknown = true;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target.reset();
+  auto result = planner.plan(in, {});
+  EXPECT_FALSE(result.path);
+  EXPECT_EQ(result.status, LocalStatus::kBlocked);
+  EXPECT_EQ(result.reason, "waiting for global target");
+  EXPECT_FALSE(result.checks_complete);
+  EXPECT_FALSE(result.viewpoints_scored);
+}
+
+
+TEST(LocalPlanner, DijkstraEqualTargetDistancePrefersShorterPath) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  // y=0 and y=.4 are equally close; the straight route to y=0 is shorter.
+  in.target = Eigen::Vector3d(30, .2, .5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().x(), 7.0);
+  EXPECT_NEAR(result.path->poses.back().y(), 0, 1e-9);
+}
+
+TEST(LocalPlanner, DijkstraMakesCertifiedProgressAroundObstacle) {
+  mgg_test::LocalScene s;
+  s.map.solids.emplace_back(Eigen::Vector3d(2, -.6, .1),
+                            Eigen::Vector3d(3, .6, .9));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(6, 0, .5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  // The rectangle's geometric shortest path turns too close to its corner.
+  // A different endpoint gives a certified detour; partial progress is not arrival.
+  EXPECT_FALSE(result.path->reaches_goal);
+  EXPECT_GT(result.path->poses.back().x(), 3.0);
+  EXPECT_LT((result.path->poses.back().head<2>() - in.target->head<2>()).norm(),
+            (in.pose.head<2>() - in.target->head<2>()).norm());
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
+  EXPECT_TRUE(std::any_of(result.path->poses.begin(), result.path->poses.end(),
+                          [](const StateVec& p) { return std::abs(p.y()) > .6; }));
 }

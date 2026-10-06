@@ -3,14 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
-#include <unordered_set>
+#include <tuple>
 
 #include "mgg_core/departure.h"
-#include "mgg_core/gain.h"
 #include "mgg_core/grid_graph.h"
 #include "mgg_core/local_route.h"
 #include "mgg_core/planning_cancellation.h"
-#include "mgg_core/voxel_walk.h"
 namespace mgg {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -38,13 +36,12 @@ bool groundObserved(const GroundProjection& ground, const Eigen::Vector3d& p) {
 LocalPlanner::LocalPlanner(const MapInterface& map, const GroundLayer& layer,
                            CertificationCache& cache,
                            const PlanningParams& planning,
-                           const RobotParams& robot, const SensorParams& sensor)
+                           const RobotParams& robot, const SensorParams&)
     : map_(map),
       layer_(layer),
       cache_(cache),
       planning_(planning),
       robot_(robot),
-      gain_sensor_(groundGainSensor(sensor, planning).value_or(sensor)),
       halos_(dependencyHalos(
           robot, planning, map.getResolution(),
           GroundProjection(map, planning).max_projection_length)) {
@@ -238,43 +235,6 @@ bool LocalPlanner::commitmentStillCertified(const LocalPathPlan& path,
   auto remaining = remainingCommitment(path, progress);
   return certify(remaining, zones_);
 }
-double LocalPlanner::localGain(const StateVec& state,
-                               const Eigen::AlignedBox3d& window) const {
-  Eigen::Vector3d origin = state.head<3>();
-  std::vector<Eigen::Vector3d> endpoints;
-  if (gain_sensor_.mount_height > 0) {
-    gain_sensor_.getMountedFrustumEndpoints(
-        state, state.z() - planning_.max_ground_height, origin, endpoints);
-  } else {
-    gain_sensor_.getFrustumEndpoints(state, endpoints);
-  }
-  std::unordered_set<VoxelKey, VoxelKeyHash> unknown;
-  PlanningCheckpointThrottle checkpoint;
-  for (const auto& end : endpoints) {
-    planningCheckpoint();
-    walkVoxels(origin, end, map_.getResolution(), 100000,
-               [&](const VoxelIndex& k) {
-                 checkpoint.check();
-                 const VoxelKey key{static_cast<int32_t>(k.x),
-                                    static_cast<int32_t>(k.y),
-                                    static_cast<int32_t>(k.z)};
-                 auto p = centerOf(key, map_.getResolution());
-                 if (!window.contains(p)) return false;
-                 auto status = map_.getVoxelStatus(p);
-                 if (status == VoxelStatus::kOccupied) return false;
-                 if (status == VoxelStatus::kUnknown && interior(window, p) &&
-                     p.z() >= state.z() - planning_.max_ground_height &&
-                     p.z() <= state.z() - planning_.max_ground_height +
-                                  robot_.size.z() +
-                                  planning_.ground_frontier_height_margin)
-                   unknown.insert(key);
-                 return true;
-               });
-  }
-  return groundGainFrontier(unknown.size(), map_.getResolution())
-             ? unknown.size()
-             : 0;
-}
 LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
                                    const MapChange& change) {
   const auto start = Clock::now();
@@ -293,7 +253,6 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
   track_.add(in.pose);
   LocalPlanResult result;
   const auto* parent = planning_cancelled;
-  external_cancelled_ = parent;
   PlanningCancellationScope scope(
       [&] { return Clock::now() >= deadline || (parent && (*parent)()); });
   try {
@@ -378,7 +337,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       if (!certify(prefix, in.no_go_zones)) prefix = LocalPathPlan{};
     }
   }
-  bool selection_complete = true;
+  bool search_complete = true;
   const double speed = std::abs(in.speed_mps);
   const double stopping =
       speed * speed / (2 * in.braking.deceleration_mps2) +
@@ -422,7 +381,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     result.status = LocalStatus::kMoving;
     result.reason = result.path->reaches_goal ? "final goal certified"
                                               : "certified local path";
-    result.checks_complete = selection_complete;
+    result.checks_complete = search_complete;
   };
   auto publish = [&](LocalPathPlan path) -> bool {
     if (!admissible(path)) return false;
@@ -466,38 +425,22 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     result.reason = "all departures depend on pending map";
     return result;
   }
-  std::optional<Eigen::Vector3d> aim;
-  bool aim_ground_unknown = false;
-  if (in.target && interior(window, *in.target)) {
-    aim = target;
-    aim_ground_unknown = !aim;
-  } else {
-    // The farthest route point in the window with local ground under it.
+  // Global guidance owns destination selection. A route waypoint can lead
+  // away from the final goal to get around an obstacle beyond this window.
+  // Otherwise even an out-of-window target directly guides the local grid.
+  std::optional<Eigen::Vector3d> aim = in.target;
+  if (!in.target || !interior(window, *in.target)) {
     for (auto p = in.coarse_route.rbegin(); p != in.coarse_route.rend(); ++p) {
-      if (!p->allFinite() || !interior(window, *p)) continue;
-      aim = onLocalGround(*p);
-      aim_ground_unknown = !aim;
-      if (aim) break;
+      if (p->allFinite() && interior(window, *p) &&
+          (p->head<2>() - root.head<2>()).norm() > in.goal_tolerance_m) {
+        aim = *p;
+        break;
+      }
     }
   }
-  if (aim_ground_unknown) {
-    // Blocks only this target; the guidance planner may select elsewhere.
-    result.status = LocalStatus::kWaitingForMap;
-    result.reason = "goal_ground_unknown";
+  if (!aim) {
+    result.reason = "waiting for global target";
     return result;
-  }
-  if (!aim && !gain_sensor_.isReady()) {
-    result.reason = "gain sensor has no configured rays";
-    return result;
-  }
-  if (aim) {
-    StateVec goal;
-    goal << *aim, root[3];
-    if (layer_.pending(dependency(goal, goal))) {
-      result.status = LocalStatus::kWaitingForMap;
-      result.reason = "target dependency is pending";
-      return result;
-    }
   }
   ExpandContext ctx;
   ctx.map = &map_;
@@ -561,6 +504,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   root_vertex->is_hanging = hanging_root;
   graph.addVertex(root_vertex);
   const auto lattice = buildGridGraph(graph, root, grid, ctx, 0);
+  search_complete = !lattice.hit_limit;
   auto room = cache_.turnRoom([&](const StateVec& p) {
     return roomToTurn(map_, robot_, planning_, p,
                       standing_ ? &*standing_ : nullptr,
@@ -571,178 +515,106 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   });
   PathTurnCheck turns(graph, robot_, room, slope);
   turns.setUnmeasuredSlope(standingSlope());
-  struct Candidate {
-    int id;
-    double score;
-  };
-  std::vector<Candidate> candidates;
-  if (aim) {
-    StateVec goal;
-    goal << *aim, root[3];
-    auto* exact =
+  // Add a locally observed exact endpoint so goal tolerance is independent
+  // of grid spacing. A failed connector never prevents partial progress.
+  if (interior(window, *aim)) {
+    if (const auto local = onLocalGround(*aim)) {
+      StateVec goal;
+      goal << *local, root[3];
+      if (!layer_.pending(dependency(goal, goal)))
         linkGoalToLattice(graph, goal, ctx, [](const Vertex&) { return true; });
-    if (exact) candidates.push_back({exact->id, 0});
-  } else {
-    // Score useful-length candidates first, then keep the best *completed*
-    // scores within a soft slice. Leave time to route and certify them.
-    std::vector<Vertex*> viewpoints;
-    for (const auto& entry : graph.vertices_map_) {
-      const auto& v = *entry.second;
-      if (v.id != 0 && interior(window, v.state.head<3>()) &&
-          !layer_.pending(dependency(v.state, v.state)))
-        viewpoints.push_back(entry.second);
     }
-    const double retained_length = pathLength(prefix);
-    const auto priority = [&](const Vertex* v) {
-      const Eigen::Vector2d delta = (v->state - root).head<2>();
-      const double turn = std::abs(
-          std::remainder(std::atan2(delta.y(), delta.x()) - root[3], 2 * M_PI));
-      return std::abs(delta.norm() + retained_length - 7.0) + .25 * turn;
-    };
-    std::sort(viewpoints.begin(), viewpoints.end(),
-              [&](const Vertex* a, const Vertex* b) {
-                const double pa = priority(a), pb = priority(b);
-                return pa == pb ? a->id < b->id : pa < pb;
-              });
-    const auto scoring_deadline =
-        std::min(Clock::now() + std::chrono::milliseconds(100),
-                 deadline - std::chrono::milliseconds(100));
-    const auto* parent = planning_cancelled;
-    bool parent_interrupted = false;
-    std::size_t scored = 0;
-    {
-      PlanningCancellationScope scoring_scope([&] {
-        if (parent && (*parent)()) {
-          parent_interrupted = true;
-          return true;
-        }
-        return Clock::now() >= scoring_deadline;
-      });
-      try {
-        for (const Vertex* v : viewpoints) {
-          planningCheckpoint();
-          const double gain = localGain(v->state, window);
-          ++scored;
-          if (gain > 0) candidates.push_back({v->id, -gain});
-        }
-      } catch (const PlanningInterrupted&) {
-        if (parent_interrupted) throw;
-        selection_complete = false;
-      }
-    }
-    result.viewpoints_offered = viewpoints.size();
-    result.viewpoints_scored = scored;
-    // Only the scoring slice may be recovered. Never swallow cancellation or
-    // the outer cycle deadline and publish a partial safety certificate.
-    planningCheckpoint();
-    std::sort(candidates.begin(), candidates.end(),
-              [](const auto& a, const auto& b) {
-                return a.score == b.score ? a.id < b.id : a.score < b.score;
-              });
   }
-  result.candidate_count = candidates.size();
-  std::vector<int> destinations;
-  for (const auto& c : candidates) destinations.push_back(c.id);
-  auto routes = findTurnCompliantRoutes(
-      graph, root[3], turns.window(), destinations,
-      [&](const Vertex& v) {
-        return turns.sharpTurnAllowedAt(v.state.head<3>());
-      },
-      20000);
-  CandidateRefusals refusals;
-  // The best-ranked certified path shorter than 6 m, published only when no
-  // candidate gives a 6 m one.
-  std::optional<LocalPathPlan> shorter;
-  try {
-    for (const auto& candidate : candidates) {
-      planningCheckpoint();
-      auto found = routes.to.find(candidate.id);
-      if (found == routes.to.end() || !turns(found->second.path)) {
-        ++refusals.unrouted;
-        continue;
-      }
-      auto path = identity;
-      path.poses = {root};
-      path.reverse = {false};
-      // Shortcut only when the whole candidate and native-spacing terrain
-      // checks still pass; no sharp-turn fallback to a geometric shortest path.
-      std::vector<StateVec> route;
-      for (const auto* v : found->second.path) route.push_back(v->state);
-      // Each shortcut certifies only its new leg, with the pose before it
-      // for the turn and the terrain windows across the joint: the path built
-      // so far is certified, and the whole path is certified again before
-      // publication. (Certifying the whole path for every j was the search's
-      // hot spot: v2-motionfix.)
-      for (size_t i = 0; i + 1 < route.size();) {
-        size_t next = i + 1;
-        for (size_t j = route.size() - 1; j > i + 1; --j) {
-          LocalPathPlan leg = path;
-          const size_t joint = std::min<size_t>(2, path.poses.size());
-          leg.poses.assign(path.poses.end() - joint, path.poses.end());
-          leg.poses.push_back(route[j]);
-          leg.reverse.assign(leg.poses.size(), false);
-          if (certify(leg, in.no_go_zones)) {
-            next = j;
-            break;
-          }
-        }
-        const StateVec start = path.poses.back();
-        const auto end = route[next];
-        const double distance = (end - start).head<3>().norm();
-        const int steps =
-            std::max(1, static_cast<int>(std::ceil(distance / 0.25)));
-        for (int k = 1; k <= steps; ++k) {
-          StateVec p = start + (end - start) * (double(k) / steps);
-          p[3] = std::atan2(end.y() - start.y(), end.x() - start.x());
-          path.poses.push_back(p);
-          path.reverse.push_back(false);
-        }
-        i = next;
-      }
-      if (!prefix.poses.empty()) path = splicePath(prefix, path);
-      if (pathLength(path) > kMaxPathM) {
-        // Clip only the newly generated tail, never the exact retained prefix.
-        double along = 0;
-        size_t keep = 1;
-        for (; keep < path.poses.size(); ++keep) {
-          along += (path.poses[keep] - path.poses[keep - 1]).head<3>().norm();
-          if (along > kMaxPathM) break;
-        }
-        if (keep < path.prefix_length) continue;
-        path.poses.resize(keep);
-        path.reverse.resize(keep);
-      }
-      path.reaches_goal =
-          target && (path.poses.back().head<3>() - *target).norm() <=
-                        in.goal_tolerance_m + 1e-9;
-      if (!path.reaches_goal && pathLength(path) < kPreferredPathM) {
-        // Never a margin-only escape: at least one whole commitment.
-        if (shorter || pathLength(path) + 1e-9 < commit) {
-          ++refusals.too_short;
-        } else if (admissible(path)) {
-          shorter = std::move(path);
-        } else {
-          ++refusals.uncertified;
-        }
-        continue;
-      }
-      if (publish(path)) {
-        result.refusals = refusals;
-        return result;
-      }
-      ++refusals.uncertified;
-    }
-  } catch (const PlanningInterrupted&) {
-    // The budget ran out with a certified shorter path in hand: publish it
-    // rather than nothing, never past an external cancellation.
-    if (!shorter || (external_cancelled_ && (*external_cancelled_)())) throw;
-    selection_complete = false;
-  }
-  result.refusals = refusals;
-  if (shorter) {
-    emit(std::move(*shorter));
+  ShortestPathsReport shortest;
+  if (!graph.findShortestPaths(0, shortest, deadline) || !shortest.status) {
+    result.reason = shortest.cut_short ? "local Dijkstra budget exhausted"
+                                      : "local grid has no reachable departure";
     return result;
   }
+  struct Candidate {
+    int id;
+    double gap, cost;
+  };
+  std::vector<Candidate> candidates;
+  const double root_gap = (root.head<2>() - aim->head<2>()).norm();
+  for (const auto& entry : graph.vertices_map_) {
+    planningCheckpoint();
+    const auto& v = *entry.second;
+    const auto parent = shortest.parent_id_map.find(v.id);
+    const auto cost = shortest.distance_map.find(v.id);
+    if (v.id == 0 || parent == shortest.parent_id_map.end() ||
+        parent->second == v.id || cost == shortest.distance_map.end() ||
+        !std::isfinite(cost->second) || !interior(window, v.state.head<3>()))
+      continue;
+    const double gap = (v.state.head<2>() - aim->head<2>()).norm();
+    // Once the nearest reachable point is reached, wait for new guidance or
+    // observations instead of wandering sideways and declaring arrival.
+    if (gap + 1e-6 >= root_gap) continue;
+    candidates.push_back({v.id, gap, cost->second});
+  }
+  std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.gap, a.cost, a.id) < std::tie(b.gap, b.cost, b.id);
+  });
+  result.candidate_count = candidates.size();
+  CandidateRefusals refusals;
+  for (const auto& candidate : candidates) {
+    planningCheckpoint();
+    std::vector<Vertex*> vertices;
+    graph.getShortestPath(candidate.id, shortest, true, vertices);
+    // Dijkstra is geometric; certification remains the authority for
+    // heading-dependent turns. Reject an unsafe shortest path, never
+    // replace it with an unchecked fallback or a second route search.
+    if (vertices.size() < 2 || !turns(vertices)) {
+      ++refusals.unrouted;
+      continue;
+    }
+    auto path = identity;
+    path.poses = {root};
+    path.reverse = {false};
+    std::vector<StateVec> route;
+    for (const auto* v : vertices) route.push_back(v->state);
+    // Preserve Dijkstra's checked edges. Only resample for the controller.
+    for (size_t i = 0; i + 1 < route.size(); ++i) {
+      const size_t next = i + 1;
+      const StateVec start = path.poses.back();
+      const auto end = route[next];
+      const double distance = (end - start).head<3>().norm();
+      const int steps =
+          std::max(1, static_cast<int>(std::ceil(distance / 0.25)));
+      for (int k = 1; k <= steps; ++k) {
+        StateVec p = start + (end - start) * (double(k) / steps);
+        p[3] = std::atan2(end.y() - start.y(), end.x() - start.x());
+        path.poses.push_back(p);
+        path.reverse.push_back(false);
+      }
+    }
+    if (!prefix.poses.empty()) path = splicePath(prefix, path);
+    if (pathLength(path) > kMaxPathM) {
+      // Clip only the newly generated tail, never the exact retained prefix.
+      double along = 0;
+      size_t keep = 1;
+      for (; keep < path.poses.size(); ++keep) {
+        along += (path.poses[keep] - path.poses[keep - 1]).head<3>().norm();
+        if (along > kMaxPathM) break;
+      }
+      if (keep < path.prefix_length) continue;
+      path.poses.resize(keep);
+      path.reverse.resize(keep);
+    }
+    path.reaches_goal =
+        target && (path.poses.back().head<3>() - *target).norm() <=
+                      in.goal_tolerance_m + 1e-9;
+    if (!path.reaches_goal && pathLength(path) + 1e-9 < commit) {
+      ++refusals.too_short;
+      continue;
+    }
+    if (publish(path)) {
+      result.refusals = refusals;
+      return result;
+    }
+    ++refusals.uncertified;
+  }
+  result.refusals = refusals;
   // Reverse is an escape to the first turn refuge, never a new reverse plan
   // through unexplored space. Validate all of it against today's map.
   if (planning_.departure_reverse_allowed && !room(in.pose)) {
@@ -759,50 +631,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       }
     }
   }
-  result.checks_complete = selection_complete && !lattice.hit_limit &&
-                           !routes.capped && layer_.pendingCount() == 0;
-  // Exhaustion needs evidence: every viewpoint scored, none with gain, and
-  // a lattice that left the root unless observed space encloses it.
-  const auto unknown_departures =
-      lattice.no_ground + lattice.unknown_cells +
-      lattice.projected_endpoint_unknown +
-      lattice.edge_status[static_cast<int>(ProjectedEdgeStatus::kUnknown)] +
-      lattice.edge_status[static_cast<int>(ProjectedEdgeStatus::kHanging)] +
-      lattice.edge_status[static_cast<int>(
-          ProjectedEdgeStatus::kGroundUnobserved)];
-  const bool unobserved_surroundings =
-      graph.getNumVertices() == 1 &&
-      (hanging_root || unknown_departures > 0 ||
-       layer_.verdict(root.head<2>()) != GroundVerdict::kAdmitted);
-  if (!in.target && layer_.pendingCount() > 0) {
-    result.status = LocalStatus::kWaitingForMap;
-    result.reason = "pending map prevents exhaustion";
-  } else if (!in.target && !candidates.empty()) {
-    // Gain remains: a route or length refusal is not an empty window.
-    result.status = LocalStatus::kBlocked;
-    // Only when length alone refused every routed candidate.
-    result.reason = refusals.too_short > 0 && refusals.uncertified == 0
-                        ? "gain candidates are shorter than a useful path"
-                        : "gain candidates have no certified local route";
-  } else if (!in.target && !selection_complete) {
-    result.status = LocalStatus::kWaitingForMap;
-    result.reason = "not every viewpoint was scored";
-  } else if (!in.target && unobserved_surroundings) {
-    result.status = LocalStatus::kWaitingForMap;
-    result.reason = "no certified ground around the robot";
-    result.checks_complete = false;
-  } else if (!in.target && result.checks_complete) {
-    result.status = LocalStatus::kNoLocalTarget;
-    result.reason = graph.getNumVertices() == 1
-                        ? "observed surroundings enclose the robot"
-                        : "observed local window has no gain";
-  } else {
-    result.status = LocalStatus::kBlocked;
-    result.reason =
-        result.checks_complete
-            ? "target has no certified local route"
-            : "bounded search incomplete; not physical unreachability";
-  }
+  result.checks_complete = !lattice.hit_limit && layer_.pendingCount() == 0;
+  result.status = LocalStatus::kBlocked;
+  result.reason = result.checks_complete
+                      ? "no certified local progress toward global target"
+                      : "bounded search incomplete; not physical unreachability";
   return result;
 }
 }  // namespace mgg

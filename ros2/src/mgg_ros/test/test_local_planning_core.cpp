@@ -295,7 +295,7 @@ TEST(LocalPlanningCore, GlobalGroundEstimateDiffersFromLocal) {
   EXPECT_NEAR(goal.path->poses.back().z(), mgg_test::kDrivingZ, 1e-9);
 }
 
-TEST(LocalPlanningCore, UnobservedGoalGroundWaitsForMap) {
+TEST(LocalPlanningCore, UnobservedGoalAllowsOnlyCertifiedPartialProgress) {
   mgg_test::Corridor corridor;
   const StateVec base = basePose(0.1, 0.1);
   LocalPlanningCore core(mgg_test::sceneParams());
@@ -305,9 +305,9 @@ TEST(LocalPlanningCore, UnobservedGoalGroundWaitsForMap) {
                                   Eigen::Vector3d(3.1, 4.1, mgg_test::kBaseZ)))
                   .accepted);
   const auto result = core.plan(soon());
-  EXPECT_FALSE(result.path);
-  EXPECT_EQ(result.status, LocalStatus::kWaitingForMap);
-  EXPECT_EQ(result.reason, "goal_ground_unknown");
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_FALSE(result.path->reaches_goal);
+  EXPECT_LT(result.path->poses.back().y(), 4.1);
 }
 
 TEST(LocalPlanningCore, ObstacleOnRetainedPathInvalidates) {
