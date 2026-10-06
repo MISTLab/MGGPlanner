@@ -350,8 +350,32 @@ TEST(LocalReplay, RealSearchAndTimingScope) {
     EXPECT_GE(callbacks, 0);
     EXPECT_GE(overhead, 0);
     EXPECT_NEAR(callbacks + phases + overhead, row.at("duration_ms").get<double>(), 1e-8);
+    const auto& callback = row.at("callback_profile");
+    ASSERT_EQ(callback.at("enabled"), true);
+    double callback_phases = 0, types_ms = 0;
+    size_t bag_calls = 0;
+    for (const auto& ms : callback.at("phase_ms")) {
+      EXPECT_GE(ms.get<double>(), 0);
+      callback_phases += ms.get<double>();
+    }
+    for (const auto& item : callback.at("callback_types_inclusive").items()) {
+      types_ms += item.value().at("ms").get<double>();
+      if (item.key() != "request") bag_calls += item.value().at("calls").get<size_t>();
+    }
+    EXPECT_NEAR(callback_phases, callbacks, 1e-8);
+    EXPECT_NEAR(types_ms, callbacks, 1e-8);
+    EXPECT_EQ(bag_calls, row.at("callback_count").get<size_t>());
+    EXPECT_LE(callback.at("core_inputs_inclusive").at("ms").get<double>(), callbacks);
+
   }
   EXPECT_GT(rows[2]["input_callbacks_ms"].get<double>(), 0);
+  EXPECT_EQ(rows[0]["callback_profile"]["callback_types_inclusive"]["request"]["calls"], 1);
+  EXPECT_EQ(rows[1]["callback_profile"]["callback_types_inclusive"]["feedback"]["calls"], 1);
+  EXPECT_EQ(rows[2]["callback_profile"]["callback_types_inclusive"]["scan"]["calls"], 4);
+  EXPECT_EQ(rows[3]["callback_profile"]["callback_types_inclusive"].size(), 1u);
+  EXPECT_EQ(rows[3]["callback_profile"]["callback_types_inclusive"]["request"]["calls"], 1);
+  EXPECT_EQ(rows[3]["callback_profile"]["core_inputs_inclusive"]["calls"], 1);
+  EXPECT_EQ(rows[3]["callback_profile"]["scan_decode_transform_calls"], 0);
   EXPECT_GT(rows[0]["phase_ms"]["ground"].get<double>(), 0);
   EXPECT_GT(rows[0]["counts"]["certification_calls"].get<size_t>(), 0);
 }
@@ -362,6 +386,7 @@ TEST(LocalReplay, RequestsFromEvents) {
   EXPECT_EQ(rows.back()["core_sessions"], json::array({"s1", "s2"}));
   EXPECT_EQ(rows[0]["grid_work_inclusive"]["enabled"], false);
   EXPECT_EQ(rows[0]["grid_work_inclusive"], json({{"enabled", false}}));
+  EXPECT_EQ(rows[0]["callback_profile"], json({{"enabled", false}}));
   EXPECT_EQ(rows[0]["session_id"], "s1");
   EXPECT_EQ(rows[3]["session_id"], "s2");
   EXPECT_EQ(rows[0]["input_seq"], 1);
@@ -441,9 +466,13 @@ TEST(LocalReplay, SameTickFeedbackWithoutItsPublicationFails) {
 // (SameTickFeedbackWithoutItsPublicationFails).
 TEST(LocalReplay, FeedbackOnAnUnreproducedPathIsCounted) {
   Bundle b(true, true, Extra::UnreproducedFeedback);
-  const auto rows = b.run();
+  const auto rows = b.run(true);
   ASSERT_EQ(rows.size(), 6u);
   EXPECT_TRUE(rows[3]["path"].is_null());
+  EXPECT_EQ(rows[3]["input_callbacks_ms"], 0);
+  EXPECT_EQ(rows[3]["callback_profile"]["core_inputs_inclusive"]["calls"], 0);
+  for (const auto& ms : rows[3]["callback_profile"]["phase_ms"])
+    EXPECT_EQ(ms.get<double>(), 0);
   EXPECT_EQ(rows.back()["unreproduced_feedback"], 1);
   EXPECT_EQ(rows.back()["failures"], 0);
 }
@@ -496,7 +525,7 @@ TEST(LocalReplay, ProductionDropsAreCountedWithoutAborting) {
 }
 TEST(LocalReplay, PreSessionAndIdleWorkIsNotBilledToCycles) {
   Bundle b(false, false, Extra::IdleGap);
-  const auto rows = b.run();
+  const auto rows = b.run(true);
   ASSERT_EQ(rows.size(), 5u);
   // Initial 12 scans and the 20 scans in IDLE are really integrated, but only
   // the scan after the second active request belongs to that cold cycle.
@@ -505,6 +534,11 @@ TEST(LocalReplay, PreSessionAndIdleWorkIsNotBilledToCycles) {
   EXPECT_EQ(rows[1]["callback_count"], 0);
   EXPECT_EQ(rows[2]["callback_count"], 0);
   EXPECT_EQ(rows[3]["callback_count"], 1);
+  const auto& profile = rows[3]["callback_profile"];
+  EXPECT_EQ(profile["callback_types_inclusive"]["scan"]["calls"], 1);
+  EXPECT_EQ(profile["callback_types_inclusive"]["request"]["calls"], 1);
+  EXPECT_EQ(profile["core_inputs_inclusive"]["calls"], 2);
+  EXPECT_EQ(profile["scan_decode_transform_calls"], 1);
 }
 TEST(LocalReplay, TrailingScansCannotQualifyUnobservedCycles) {
   Bundle b(false, false, Extra::LateScans);
@@ -538,11 +572,15 @@ TEST(LocalReplay, HashOnlyInputsAreNotReportedAsConsumed) {
 }
 TEST(LocalReplay, KnownForeignEpochAfterRestartIsIgnored) {
   Bundle b(true, false, Extra::RestartFeedback);
-  const auto rows = b.run();
+  const auto rows = b.run(true);
   ASSERT_EQ(rows.size(), 5u);
   EXPECT_EQ(rows[3]["session_id"], "s1");
   EXPECT_EQ(rows[3]["progress_m"], 0.0);
   EXPECT_EQ(rows.back()["ignored_stale_feedback"], 1);
+  EXPECT_EQ(rows[3]["callback_profile"]["core_inputs_inclusive"]["calls"], 2);
+  EXPECT_EQ(rows[3]["callback_profile"]["callback_types_inclusive"]["request"]["calls"], 1);
+  EXPECT_EQ(rows[3]["callback_profile"]["callback_types_inclusive"]["feedback"]["calls"], 1);
+  EXPECT_EQ(rows[3]["callback_profile"]["scan_decode_transform_calls"], 0);
   EXPECT_TRUE(rows[3]["path"].is_null());
 }
 TEST(LocalReplay, InputSymlinkAndEscapingPathFail) {

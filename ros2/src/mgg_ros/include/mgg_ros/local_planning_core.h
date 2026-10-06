@@ -126,6 +126,16 @@ struct LocalPlanningParams {
 using FrameLookup =
     std::function<std::optional<Eigen::Isometry3d>(const std::string& frame)>;
 
+/// Input callback work only; subphases are disjoint, and total includes
+/// preparation/recentering and bookkeeping not assigned to a subphase.
+struct LocalCallbackProfile {
+  ProfileCounter total, scan_insertion, withdrawal, ground_repair, retained_validation;
+  double inputPrepMs() const {
+    return std::max(0.0, total.ms() - scan_insertion.ms() - withdrawal.ms() -
+                            ground_repair.ms() - retained_validation.ms());
+  }
+};
+
 class LocalPlanningCore {
  public:
   /// Throws std::invalid_argument unless params.robot is a ground robot.
@@ -164,6 +174,8 @@ class LocalPlanningCore {
   void setGroundRecheckBudget(double seconds);
   /// Offline diagnostics only; live execution leaves nested geometry timers off.
   void setGridProfiling(bool enabled) { profile_grid_ = enabled; }
+  const LocalCallbackProfile& callbackProfile() const { return callback_profile_; }
+  void clearCallbackProfile() { callback_profile_ = {}; }
   /// One planning cycle. A path it returns carries the epoch, the next
   /// sequence id and the session; the core then treats it as executing
   /// (onFeedback). It first centres the standing disk on the robot
@@ -256,6 +268,7 @@ class LocalPlanningCore {
                                            std::string& failed) const;
 
   bool profile_grid_ = false;
+  LocalCallbackProfile callback_profile_;
   LocalPlanningParams params_;
   RollingVoxelMap map_;
   GroundLayer layer_;

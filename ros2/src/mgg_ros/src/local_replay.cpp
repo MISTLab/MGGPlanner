@@ -338,6 +338,14 @@ struct Replay {
   bool core_has_scan = false;
   std::optional<CameraInfo> camera_info;
   double accumulated_ms = 0;
+  std::map<std::string, ProfileCounter> callback_types;
+  ProfileCounter scan_decode_transform;
+  void recordCallbackType(const std::string& type, Clock::duration elapsed) {
+    if (!profile_grid) return;
+    auto& counter = callback_types[type];
+    ++counter.calls;
+    counter.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+  }
   // One sim-clock tick can stamp a plan and the feedback it caused alike
   // (the recorder stamps callbacks with its latest /clock). Within a tick,
   // EXECUTING or REFUSED feedback waits for the local_plan event it names;
@@ -373,6 +381,9 @@ struct Replay {
   void clearTiming() {
     accumulated_ms = 0;
     callback_count = 0;
+    callback_types.clear();
+    scan_decode_transform = {};
+    core->clearCallbackProfile();
   }
   /// Starts the tick of events[first], whose local_plan identities a
   /// same-tick feedback may wait for.
@@ -421,8 +432,16 @@ struct Replay {
     // Integrate even while idle, as production does, but bill only callbacks
     // in the active cycle window, not pre-session or IDLE background work.
     if (measured) {
-      accumulated_ms += milliseconds(Clock::now() - start);
+      const auto elapsed = Clock::now() - start;
+      accumulated_ms += milliseconds(elapsed);
+      // One inclusive total per delivered bag message; depth's synthesized
+      // cloud is part of depth, never a second delivered scan callback.
+      static constexpr const char* types[] = {
+          "scan", "depth", "camera_info", "odometry", "tf", "guidance", "feedback", "zones"};
+      recordCallbackType(types[input.message.index()], elapsed);
       ++callback_count;
+    } else {
+      core->clearCallbackProfile();  // Idle integration is not billed.
     }
     count(input.topic);
   }
@@ -450,7 +469,10 @@ struct Replay {
     // independent throttle to this recorded stream.
     if (!camera_info) { ++dropped_scans; return; }
     // Simulation recorder inputs use camera body axes, as the sim launch does.
-    const auto cloud = depthCloud(m, *camera_info, true);
+    const auto cloud = [&] {
+      ProfileScope timed(profile_grid && active() ? &scan_decode_transform : nullptr);
+      return depthCloud(m, *camera_info, true);
+    }();
     if (!cloud) { ++dropped_scans; return; }
     applyMessage(*cloud, topic);
   }
@@ -459,7 +481,10 @@ struct Replay {
       ++dropped_scans;
       return;
     }
-    const auto scan = scanInOdom(m, tf, odom_frame);
+    const auto scan = [&] {
+      ProfileScope timed(profile_grid && active() ? &scan_decode_transform : nullptr);
+      return scanInOdom(m, tf, odom_frame);
+    }();
     if (!scan) {
       ++dropped_scans;
       return;
@@ -551,7 +576,13 @@ struct Replay {
             "local_request continuation mismatch");
     const auto result = core->setMode(recorded.request);
     require(result.accepted, "local_request rejected: " + result.reason);
-    if (active()) accumulated_ms += milliseconds(Clock::now() - start);
+    if (active()) {
+      const auto elapsed = Clock::now() - start;
+      accumulated_ms += milliseconds(elapsed);
+      recordCallbackType("request", elapsed);
+    } else {
+      clearTiming();  // An IDLE local_plan must not inherit setMode timing.
+    }
     sessions.push_back(core->sessionId());
     count("local_request");
   }
@@ -570,6 +601,9 @@ struct Replay {
     const double duration = accumulated_ms + milliseconds(Clock::now() - start);
     const double input_callbacks_ms = accumulated_ms;
     const auto measured_callbacks = callback_count;
+    const auto callback_work = core->callbackProfile();
+    const auto measured_types = callback_types;
+    const auto measured_decode = scan_decode_transform;
     clearTiming();
     if (p.contains("sequence_id") && p.contains("epoch")) {
       const Identity key{core->sessionId(), p.at("epoch").get<std::uint64_t>(),
@@ -609,6 +643,33 @@ struct Replay {
     row["core_plan_ms"] = result.cycle_ms;
     row["replay_overhead_ms"] = std::max(0.0, duration - input_callbacks_ms - result.cycle_ms);
     row.update(localPlanProfilePayload(result.profile));
+    row["callback_profile"] = {{"enabled", false}};
+    if (profile_grid) {
+      const auto counter = [](const ProfileCounter& p) {
+        return json{{"calls", p.calls}, {"ms", p.ms()}};
+      };
+      json types = json::object();
+      for (const auto& [type, measured] : measured_types) types[type] = counter(measured);
+      const auto& w = callback_work;
+      require(w.scan_insertion.ns + w.withdrawal.ns + w.ground_repair.ns +
+                  w.retained_validation.ns <= w.total.ns,
+              "callback profile core phases overlap");
+      require(w.total.ms() + measured_decode.ms() <= input_callbacks_ms + 1e-8,
+              "callback profile includes work outside the active window");
+      row["callback_profile"] = {
+          {"enabled", true},
+          {"timing_semantics", "phase_ms_disjoint_types_inclusive"},
+          {"phase_ms", {{"input_prep_recenter", w.inputPrepMs()},
+                         {"scan_insertion", w.scan_insertion.ms()},
+                         {"ground_cache_withdrawal", w.withdrawal.ms()},
+                         {"ground_repair", w.ground_repair.ms()},
+                         {"retained_validation", w.retained_validation.ms()},
+                         {"scan_decode_transform", measured_decode.ms()},
+                         {"outer_other", std::max(0.0, input_callbacks_ms - w.total.ms() - measured_decode.ms())}}},
+          {"core_inputs_inclusive", counter(w.total)},
+          {"callback_types_inclusive", types},
+          {"scan_decode_transform_calls", measured_decode.calls}};
+    }
     if (result.viewpoints_offered && result.viewpoints_scored) {
       row["viewpoints_offered"] = *result.viewpoints_offered;
       row["viewpoints_scored"] = *result.viewpoints_scored;

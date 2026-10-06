@@ -142,6 +142,42 @@ int admittedCells(const LocalPlanningCore& core) {
 
 }  // namespace
 
+TEST(LocalPlanningCore, CallbackProfilePartitionsInputsAndExcludesPlan) {
+  LocalPlanningCore core(mgg_test::sceneParams());
+  mgg_test::Corridor corridor;
+  const auto base = basePose(0.1, 0.1);
+  core.onOdometry(base);
+  ASSERT_TRUE(core.setMode(follow("s", "r", drivingPoint(6.1, 0.1))).accepted);
+  EXPECT_EQ(core.callbackProfile().total.calls, 0u);  // Live default is off.
+  core.setGridProfiling(true);
+  core.onScan(corridor.odomScan(base), base);
+  const auto before = core.callbackProfile();
+  EXPECT_EQ(before.total.calls, 1u);
+  EXPECT_EQ(before.scan_insertion.calls, 1u);
+  EXPECT_GT(before.scan_insertion.ns, 0u);
+  EXPECT_GT(before.withdrawal.ns, 0u);
+  EXPECT_GT(before.ground_repair.ns, 0u);
+  EXPECT_LE(before.scan_insertion.ns + before.withdrawal.ns +
+                before.ground_repair.ns + before.retained_validation.ns,
+            before.total.ns);
+  EXPECT_NEAR(before.inputPrepMs() + before.scan_insertion.ms() +
+                  before.withdrawal.ms() + before.ground_repair.ms() +
+                  before.retained_validation.ms(), before.total.ms(), 1e-8);
+  core.plan(soon());
+  const auto after = core.callbackProfile();
+  EXPECT_EQ(after.total.ns, before.total.ns);
+  EXPECT_EQ(after.scan_insertion.ns, before.scan_insertion.ns);
+  EXPECT_EQ(after.withdrawal.ns, before.withdrawal.ns);
+  EXPECT_EQ(after.ground_repair.ns, before.ground_repair.ns);
+  EXPECT_EQ(after.retained_validation.ns, before.retained_validation.ns);
+  core.clearCallbackProfile();
+  EXPECT_EQ(core.callbackProfile().total.ns, 0u);
+  EXPECT_EQ(core.callbackProfile().ground_repair.calls, 0u);
+  core.onOdometry(base);
+  EXPECT_EQ(core.callbackProfile().total.calls, 1u);
+  EXPECT_EQ(core.callbackProfile().scan_insertion.calls, 0u);
+}
+
 TEST(LocalPlanningCore, FeedbackIsSessionFenced) {
   LocalPlanningCore core(mgg_test::sceneParams());
   ASSERT_TRUE(

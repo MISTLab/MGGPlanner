@@ -126,6 +126,7 @@ MapChange LocalPlanningCore::place(const StateVec& anchor, bool* reset) {
 }
 
 MapChange LocalPlanningCore::onOdometry(const StateVec& robot) {
+  ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   if (!robot.allFinite()) return MapChange{map_.revision(), {}, false};
   const StateVec anchor = anchorOf(robot);
   bool reset = false;
@@ -141,6 +142,7 @@ MapChange LocalPlanningCore::onOdometry(const StateVec& robot) {
 
 MapChange LocalPlanningCore::onScan(const OdomScan& scan,
                                     const StateVec& robot) {
+  ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   if (!robot.allFinite() || !scan.origin.allFinite()) {
     ++dropped_scans_;
     return MapChange{map_.revision(), {}, false};
@@ -152,7 +154,10 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
   points.reserve(scan.points.size());
   for (const auto& p : scan.points)
     if (p.allFinite()) points.push_back(p);
-  merge(change, map_.insertScan(points, scan.origin, anchor.head<3>()));
+  {
+    ProfileScope timed(profile_grid_ ? &callback_profile_.scan_insertion : nullptr);
+    merge(change, map_.insertScan(points, scan.origin, anchor.head<3>()));
+  }
   layer_.recenter(anchor.head<3>(), floorUnder(anchor));
   afterChange(change);
   return change;
@@ -161,13 +166,18 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
 void LocalPlanningCore::afterChange(const MapChange& change) {
   const bool changed = change.everything || !change.boxes.empty();
   if (changed) {
+    ProfileScope timed(profile_grid_ ? &callback_profile_.withdrawal : nullptr);
     layer_.withdraw(change);
     cache_.withdraw(change);
   }
   // Recheck now, so retained paths are judged on completed certification
   // where the budget allows, under the executing commitment first; whatever
   // stays pending fails them below.
-  recheckGround(Clock::time_point::max());
+  {
+    ProfileScope timed(profile_grid_ ? &callback_profile_.ground_repair : nullptr);
+    recheckGround(Clock::time_point::max());
+  }
+  ProfileScope validation_time(profile_grid_ ? &callback_profile_.retained_validation : nullptr);
   // Ground withdrawals reach beyond the change: a withdrawn flood parent
   // withdraws its descendants, and so does a scroll or a re-seed. Whatever
   // is still pending counts as changed for the paths depending on it.
@@ -328,6 +338,7 @@ void LocalPlanningCore::clearSession() {
 }
 
 LocalModeResponse LocalPlanningCore::setMode(const LocalModeRequest& request) {
+  ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   LocalModeResponse response;
   response.epoch = params_.epoch;
   if (request.session_id.empty() || request.request_id.empty()) {
@@ -362,6 +373,7 @@ LocalModeResponse LocalPlanningCore::setMode(const LocalModeRequest& request) {
 }
 
 void LocalPlanningCore::setGuidance(const LocalGuidance& guidance) {
+  ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   if (guidance.session_id.empty()) return;
   if (guidance.session_id != session_id_) {
     early_guidance_ = guidance;
@@ -372,9 +384,11 @@ void LocalPlanningCore::setGuidance(const LocalGuidance& guidance) {
 
 void LocalPlanningCore::setNoGoZones(const NoGoZones& zones,
                                      const std::string& frame_id) {
+  ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   zones_ = zones;
   zones_frame_ = frame_id;
   std::string failed;
+  ProfileScope validation_time(profile_grid_ ? &callback_profile_.retained_validation : nullptr);
   withdrawAgainstZones(zonesInOdom(failed), failed);
 }
 
@@ -412,6 +426,7 @@ void LocalPlanningCore::withdrawAgainstZones(
 }
 
 void LocalPlanningCore::onFeedback(const LocalFeedback& feedback) {
+  ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   if (session_id_.empty() || feedback.session_id != session_id_ ||
       feedback.epoch != params_.epoch || !std::isfinite(feedback.progress_m) ||
       feedback.progress_m < 0)
