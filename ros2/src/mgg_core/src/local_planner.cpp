@@ -537,6 +537,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   };
   std::vector<Candidate> candidates;
   const double root_gap = (root.head<2>() - aim->head<2>()).norm();
+  // The blind standing root is a virtual graph attachment, not an observed
+  // grid destination. Reach certified support even if that first departure
+  // must move away from a target in that same blind disk. Observed or distant
+  // targets, and supported roots, still require progress.
+  const bool blind_target_departure =
+      hanging_root && !groundObserved(ground, root.head<3>()) &&
+      standing_->covers(aim->head<2>()) && !groundObserved(ground, *aim);
   for (const auto& entry : graph.vertices_map_) {
     planningCheckpoint();
     const auto& v = *entry.second;
@@ -549,7 +556,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     const double gap = (v.state.head<2>() - aim->head<2>()).norm();
     // Once the nearest reachable point is reached, wait for new guidance or
     // observations instead of wandering sideways and declaring arrival.
-    if (gap + 1e-6 >= root_gap) continue;
+    if (gap + 1e-6 >= root_gap && !blind_target_departure) continue;
+    if (blind_target_departure && !groundObserved(ground, v.state.head<3>())) continue;
     candidates.push_back({v.id, gap, cost->second});
   }
   std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {

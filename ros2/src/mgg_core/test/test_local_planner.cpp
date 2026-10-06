@@ -385,6 +385,74 @@ TEST(LocalPlanner, StandingStartDepartsAcrossItsBlindDisk) {
   EXPECT_FALSE(planner.pathStillCertified(*departure.path, 0));
 }
 
+TEST(LocalPlanner, BlindRootReachesObservedGridBeforeDemandingTargetProgress) {
+  mgg_test::LocalScene s;
+  s.map.blind_radius = 1.5;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  planner.setStandingStart(StandingStart{Eigen::Vector2d::Zero(), 2.0});
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(.4, .4, .5);
+  const auto departure = planner.plan(in, MapChange{1, {}, true});
+  ASSERT_TRUE(departure.path) << departure.reason;
+  EXPECT_FALSE(departure.path->reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(*departure.path, 0));
+  const StateVec supported = departure.path->poses.back();
+  const double supported_gap = (supported.head<2>() - in.target->head<2>()).norm();
+  EXPECT_GT(supported_gap, (in.pose.head<2>() - in.target->head<2>()).norm());
+  GroundProjection ground(s.map, s.planning, true);
+  ground.setSupportedGroundOnly(true);
+  Eigen::Vector3d sample = supported.head<3>();
+  VoxelStatus status;
+  ground.projectSample(sample, status);
+  EXPECT_EQ(status, VoxelStatus::kOccupied);
+
+  // The standing disk follows odometry, so being inside it is insufficient
+  // for the exception. An observed root must never walk farther away.
+  in.pose = supported;
+  in.speed_mps = 0;
+  planner.setStandingStart(StandingStart{supported.head<2>(), 2.0});
+  s.cache.flushAll();
+  const auto next = planner.plan(in, MapChange{2, {}, true});
+  if (next.path) {
+    EXPECT_LT((next.path->poses.back().head<2>() - in.target->head<2>()).norm(),
+              supported_gap);
+  }
+
+  // Keeping the executing commitment must not extend the exception from
+  // its already supported splice root, even while the segment is moving.
+  in.executing_path = departure.path;
+  in.progress_m = std::max(0.0, pathLength(*departure.path) - .25);
+  in.pose = departure.path->poses[departure.path->poses.size() - 2];
+  in.speed_mps = .6;
+  const auto retained = planner.plan(in, {});
+  if (retained.path) {
+    EXPECT_LT((retained.path->poses.back().head<2>() - in.target->head<2>()).norm(),
+              supported_gap);
+    EXPECT_TRUE(planner.pathStillCertified(*retained.path, 0));
+  }
+  in.executing_path.reset();
+  in.progress_m = 0;
+
+  // Withdrawal of every observed endpoint gives no departure certificate.
+  in.pose = s.inputs().pose;
+  planner.setStandingStart(StandingStart{Eigen::Vector2d::Zero(), 2.0});
+  s.map.blind_radius = 4.0;
+  s.cache.flushAll();
+  EXPECT_FALSE(planner.plan(in, MapChange{3, {}, true}).path);
+  EXPECT_FALSE(planner.pathStillCertified(*departure.path, 0));
+
+  // Observed support is not sufficient when the endpoint body is occupied.
+  s.map.blind_radius = 1.5;
+  // Keep the robot's starting body clear, but occupy all support beyond it.
+  s.map.solids.emplace_back(Eigen::Vector3d(1, -8, .3), Eigen::Vector3d(8, 8, .8));
+  s.map.solids.emplace_back(Eigen::Vector3d(-8, -8, .3), Eigen::Vector3d(-1, 8, .8));
+  s.map.solids.emplace_back(Eigen::Vector3d(-1, 1, .3), Eigen::Vector3d(1, 8, .8));
+  s.map.solids.emplace_back(Eigen::Vector3d(-1, -8, .3), Eigen::Vector3d(1, -1, .8));
+  s.cache.flushAll();
+  EXPECT_FALSE(planner.plan(in, MapChange{4, {}, true}).path);
+  EXPECT_FALSE(planner.pathStillCertified(*departure.path, 0));
+}
+
 TEST(LocalPlanner, StandingStartUnknownBodyStaysInItsDisk) {
   // The disk is fixed round where the robot started (0, 0), radius 2; the
   // robot has since moved to x = 1.5, still in it. Its hanging departure
