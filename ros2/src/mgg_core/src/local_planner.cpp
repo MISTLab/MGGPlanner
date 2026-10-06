@@ -20,6 +20,14 @@ struct PhaseTimer {
     elapsed += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
   }
 };
+// Restore the previous observer on both normal return and cancellation.
+struct GridProfileScope {
+  GroundProjection& ground;
+  PlanProfile* previous;
+  GridProfileScope(GroundProjection& ground, PlanProfile* profile)
+      : ground(ground), previous(ground.profile()) { ground.setProfile(profile); }
+  ~GridProfileScope() { ground.setProfile(previous); }
+};
 std::vector<Eigen::Vector3d> points(const LocalPathPlan& path) {
   std::vector<Eigen::Vector3d> out;
   for (const auto& p : path.poses) out.push_back(p.head<3>());
@@ -261,6 +269,7 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
   track_.add(in.pose);
   LocalPlanResult result;
   LocalPlanProfile profile;
+  profile.grid_profile_enabled = in.profile_grid;
   const auto* parent = planning_cancelled;
   PlanningCancellationScope scope(
       [&] { return Clock::now() >= deadline || (parent && (*parent)()); });
@@ -471,22 +480,28 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   ctx.strict_projected_endpoint = true;
   ctx.projected_edge_admissible =
       [&](const std::vector<Eigen::Vector3d>& edge) {
+        ProfileScope timed(in.profile_grid ? &profile.edge_admissibility : nullptr);
         if (!in.no_go_zones.pathAdmissible(edge)) return false;
         for (size_t i = 1; i < edge.size(); ++i) {
           StateVec a, b;
           a << edge[i - 1], 0;
           b << edge[i], 0;
-          if (layer_.pending(dependency(a, b))) return false;
+          {
+            ProfileScope timed_pending(in.profile_grid ? &profile.edge_pending_queries : nullptr);
+            if (layer_.pending(dependency(a, b))) return false;
+          }
           // Routes keep the body off refused terrain, as certification
           // does, so the search goes round a refused ring.
           const Eigen::Vector3d step = edge[i] - edge[i - 1];
           const double heading = std::atan2(step.y(), step.x());
           const int samples = std::max(
               1, static_cast<int>(std::ceil(step.head<2>().norm() / 0.2)));
-          for (int k = i == 1 ? 0 : 1; k <= samples; ++k)
+          for (int k = i == 1 ? 0 : 1; k <= samples; ++k) {
+            ProfileScope timed_footprint(in.profile_grid ? &profile.edge_refused_footprints : nullptr);
             if (!footprintOffRefusedTerrain(
                     edge[i - 1] + step * (double(k) / samples), heading))
               return false;
+          }
         }
         return true;
       };
@@ -523,6 +538,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   graph.addVertex(root_vertex);
   const auto lattice = [&] {
     PhaseTimer timer{profile.lattice_ms};
+    ProfileScope timed_build(in.profile_grid ? &profile.grid_build_total : nullptr);
+    GridProfileScope observer(ground, in.profile_grid ? &profile.grid_work : nullptr);
     return buildGridGraph(graph, root, grid, ctx, 0);
   }();
   search_complete = !lattice.hit_limit;
@@ -540,6 +557,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // of grid spacing. A failed connector never prevents partial progress.
   if (interior(window, *aim)) {
     PhaseTimer timer{profile.lattice_ms};
+    ProfileScope timed_link(in.profile_grid ? &profile.grid_goal_link_total : nullptr);
+    GridProfileScope observer(ground, in.profile_grid ? &profile.grid_work : nullptr);
     if (const auto local = onLocalGround(*aim)) {
       StateVec goal;
       goal << *local, root[3];

@@ -288,8 +288,8 @@ struct Bundle {
                              {"sha256", hashFile(root / "events.jsonl")}});
     std::ofstream(manifest) << data.dump();
   }
-  std::vector<json> run() {
-    EXPECT_EQ(mgg::runLocalReplay(manifest, output, params), 0);
+  std::vector<json> run(bool profile_grid = false) {
+    EXPECT_EQ(mgg::runLocalReplay(manifest, output, params, profile_grid), 0);
     std::ifstream stream(output);
     std::vector<json> rows;
     for (std::string line; std::getline(stream, line);) rows.push_back(json::parse(line));
@@ -300,7 +300,7 @@ int Bundle::serial = 0;
 
 TEST(LocalReplay, RealSearchAndTimingScope) {
   Bundle wall, clear(true, false);
-  const auto rows = wall.run(), open = clear.run();
+  const auto rows = wall.run(true), open = clear.run(true);
   ASSERT_EQ(rows.size(), 5u); ASSERT_EQ(open.size(), 5u);
   EXPECT_FALSE(rows[0]["path"].is_null());
   EXPECT_NE(rows[2]["output_digest"], open[2]["output_digest"]);
@@ -336,6 +336,15 @@ TEST(LocalReplay, RealSearchAndTimingScope) {
       phases += ms.get<double>();
     }
     EXPECT_NEAR(phases, row.at("core_plan_ms").get<double>(), 1e-8);
+    const auto& grid = row.at("grid_work_inclusive");
+    EXPECT_EQ(grid.at("timing_semantics"), "inclusive_nonadditive");
+    EXPECT_EQ(grid.at("enabled"), true);
+    EXPECT_LE(grid.at("build_total").at("ms").get<double>() +
+                  grid.at("goal_link_total").at("ms").get<double>(),
+              row.at("phase_ms").at("lattice").get<double>());
+    EXPECT_LE(grid.at("edge_pending_queries").at("ms").get<double>() +
+                  grid.at("edge_refused_footprints").at("ms").get<double>(),
+              grid.at("edge_admissibility").at("ms").get<double>() + 1e-8);
     const double callbacks = row.at("input_callbacks_ms").get<double>();
     const double overhead = row.at("replay_overhead_ms").get<double>();
     EXPECT_GE(callbacks, 0);
@@ -351,6 +360,8 @@ TEST(LocalReplay, RequestsFromEvents) {
   const auto rows = bundle.run();
   ASSERT_EQ(rows.size(), 5u);
   EXPECT_EQ(rows.back()["core_sessions"], json::array({"s1", "s2"}));
+  EXPECT_EQ(rows[0]["grid_work_inclusive"]["enabled"], false);
+  EXPECT_EQ(rows[0]["grid_work_inclusive"], json({{"enabled", false}}));
   EXPECT_EQ(rows[0]["session_id"], "s1");
   EXPECT_EQ(rows[3]["session_id"], "s2");
   EXPECT_EQ(rows[0]["input_seq"], 1);

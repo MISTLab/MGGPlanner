@@ -12,6 +12,7 @@
 #include "mgg_core/local_planner_status.h"
 #include "mgg_core/no_go_zones.h"
 #include "mgg_core/path_turns.h"
+#include "mgg_core/plan_profile.h"
 #include "mgg_core/recent_track.h"
 #include "mgg_core/sensor_params.h"
 namespace mgg {
@@ -29,6 +30,8 @@ struct CandidateRefusals {
   std::size_t uncertified = 0;
 };
 struct LocalPlanInputs {
+  /// Expensive nested geometry timers are opt-in for offline diagnosis.
+  bool profile_grid = false;
   // All positions are driving-height references in the same odometry frame.
   StateVec pose = StateVec::Zero();
   double speed_mps = 0, progress_m = 0;
@@ -56,6 +59,14 @@ struct LocalPlanProfile {
          certification_ms = 0, other_ms = 0;
   std::size_t lattice_vertices = 0, lattice_edges = 0,
               certification_calls = 0, certification_poses = 0;
+  /// Inclusive, overlapping work ONLY inside lattice construction/goal linking.
+  /// These counters are children of lattice_ms, never additional phases.
+  /// grid_work.lattice starts after buildGridGraph's column setup/sort;
+  /// grid_build_total covers that upfront work as well.
+  bool grid_profile_enabled = false;
+  PlanProfile grid_work;
+  ProfileCounter grid_build_total, grid_goal_link_total;
+  ProfileCounter edge_admissibility, edge_pending_queries, edge_refused_footprints;
   void finish(double cycle_ms) {
     other_ms = std::max(0.0, cycle_ms - ground_ms - lattice_ms -
                                 dijkstra_ms - certification_ms);

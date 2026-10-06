@@ -48,9 +48,42 @@ std::string modeName(LocalMode mode) {
 }  // namespace
 
 nlohmann::json localPlanProfilePayload(const LocalPlanProfile& p) {
+  const auto counter = [](const ProfileCounter& c) {
+    return nlohmann::json{{"calls", c.calls}, {"ms", c.ms()}};
+  };
+  const auto& g = p.grid_work;
+  nlohmann::json grid = {{"enabled", false}};
+  if (p.grid_profile_enabled) grid = {
+      {"enabled", true},
+      {"timing_semantics", "inclusive_nonadditive"},
+      {"build_total", counter(p.grid_build_total)},
+      {"goal_link_total", counter(p.grid_goal_link_total)},
+      {"build_after_column_sort", counter(g.lattice)},
+      {"projection", counter(g.projection)},
+      {"ground_rays", counter(g.ground_rays)},
+      {"edge_checks", counter(g.edge_checks)},
+      {"body_sweeps", counter(g.body_sweeps)},
+      {"cross_slope", counter(g.cross_slope)},
+      {"footprint", counter(g.footprint)},
+      {"ground_ahead", counter(g.ground_ahead)},
+      {"clearance", counter(g.clearance)},
+      {"cell_prechecks", counter(g.cell_prechecks)},
+      {"edge_admissibility", counter(p.edge_admissibility)},
+      {"edge_pending_queries", counter(p.edge_pending_queries)},
+      {"edge_refused_footprints", counter(p.edge_refused_footprints)},
+      {"projection_cache_hits", g.projection_cache_hits},
+      {"footprint_cache_hits", g.footprint_cache_hits},
+      {"ground_ahead_cache_hits", g.ground_ahead_cache_hits},
+      {"precheck_cache_hits", g.precheck_cache_hits},
+      {"edge_cache_hits", g.edge_cache_hits},
+      {"prefilter_rejects", g.prefilter_rejects},
+      {"retries", g.retries}, {"nudges", g.nudges},
+      {"alternate_parents", g.alternate_parents},
+      {"budget_exhausted", g.budget_exhausted}};
   return {{"phase_ms", {{"ground", p.ground_ms}, {"lattice", p.lattice_ms},
                         {"dijkstra", p.dijkstra_ms},
                         {"certification", p.certification_ms}, {"other", p.other_ms}}},
+          {"grid_work_inclusive", grid},
           {"counts", {{"lattice_vertices", p.lattice_vertices},
                       {"lattice_edges", p.lattice_edges},
                       {"certification_calls", p.certification_calls},

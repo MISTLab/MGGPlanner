@@ -11,6 +11,7 @@ int runLocalReplay(const std::filesystem::path& manifest,
                    const std::filesystem::path& output);
 int runLocalReplay(const std::filesystem::path& manifest,
                    const std::filesystem::path& output,
-                   const std::filesystem::path& local_params);
+                   const std::filesystem::path& local_params,
+                   bool profile_grid = false);
 }  // namespace mgg
 #endif

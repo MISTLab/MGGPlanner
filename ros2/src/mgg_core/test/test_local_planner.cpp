@@ -29,6 +29,14 @@ TEST(LocalPlanner, ProfilePartitionsSuccessfulAndEarlyReturnWork) {
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
   auto in = s.inputs();
+  const auto unprofiled = planner.plan(in, {});
+  ASSERT_TRUE(unprofiled.path) << unprofiled.reason;
+  EXPECT_FALSE(unprofiled.profile.grid_profile_enabled);
+  EXPECT_EQ(unprofiled.profile.grid_work.projection.calls, 0u);
+  EXPECT_EQ(unprofiled.profile.grid_build_total.calls, 0u);
+  EXPECT_EQ(unprofiled.profile.edge_admissibility.calls, 0u);
+  planner.reset();  // Exercise cold geometry, not the previous edge cache.
+  in.profile_grid = true;
   const auto moving = planner.plan(in, {});
   ASSERT_TRUE(moving.path) << moving.reason;
   expectProfilePartition(moving);
@@ -40,6 +48,32 @@ TEST(LocalPlanner, ProfilePartitionsSuccessfulAndEarlyReturnWork) {
   EXPECT_GT(moving.profile.lattice_edges, 0u);
   EXPECT_GT(moving.profile.certification_calls, 0u);
   EXPECT_GE(moving.profile.certification_poses, moving.path->poses.size());
+  const auto& p = moving.profile;
+  EXPECT_EQ(p.grid_build_total.calls, 1u);
+  EXPECT_EQ(p.grid_goal_link_total.calls, 1u);
+  EXPECT_EQ(p.grid_work.lattice.calls, 1u);
+  EXPECT_LE(p.grid_work.lattice.ns, p.grid_build_total.ns);
+  EXPECT_LE(p.grid_build_total.ms() + p.grid_goal_link_total.ms(), p.lattice_ms);
+  EXPECT_GT(p.grid_work.projection.calls, 0u);
+  EXPECT_GT(p.grid_work.ground_rays.calls, 0u);
+  EXPECT_GT(p.grid_work.edge_checks.calls, 0u);
+  EXPECT_GT(p.edge_admissibility.calls, 0u);
+  EXPECT_GT(p.edge_pending_queries.calls, 0u);
+  EXPECT_GT(p.edge_refused_footprints.calls, 0u);
+  EXPECT_LE(p.edge_pending_queries.ns + p.edge_refused_footprints.ns,
+            p.edge_admissibility.ns);
+  for (const auto* counter : {&p.grid_work.projection, &p.grid_work.ground_rays,
+                             &p.grid_work.edge_checks, &p.edge_admissibility})
+    EXPECT_LE(counter->ms(), p.lattice_ms);
+  // Terminal certification projects ground, but must not leak into grid work.
+  in.target = in.pose.head<3>();
+  const auto terminal = planner.plan(in, {});
+  ASSERT_TRUE(terminal.path) << terminal.reason;
+  ASSERT_TRUE(terminal.path->reaches_goal);
+  EXPECT_GT(terminal.profile.certification_calls, 0u);
+  EXPECT_EQ(terminal.profile.grid_work.projection.calls, 0u);
+  EXPECT_EQ(terminal.profile.grid_build_total.calls, 0u);
+  EXPECT_EQ(terminal.profile.edge_admissibility.calls, 0u);
   in.target.reset();
   const auto waiting = planner.plan(in, {});
   expectProfilePartition(waiting);
@@ -297,6 +331,7 @@ TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {
   s.sensor.update();
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
   auto in = s.inputs();
+  in.profile_grid = true;
   bool cancelled = false;
   size_t checkpoints = 0;
   PlanningCancellationScope cancellation([&] {
@@ -310,6 +345,10 @@ TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {
   EXPECT_TRUE(cancelled);
   expectProfilePartition(result);
   EXPECT_GT(result.profile.lattice_ms, 0);
+  EXPECT_EQ(result.profile.grid_build_total.calls, 1u);
+  EXPECT_GT(result.profile.grid_build_total.ns, 0u);
+  EXPECT_GT(result.profile.grid_work.projection.calls, 0u);
+  EXPECT_LE(result.profile.grid_work.lattice.ns, result.profile.grid_build_total.ns);
   EXPECT_FALSE(result.path);
   EXPECT_FALSE(result.checks_complete);
 }

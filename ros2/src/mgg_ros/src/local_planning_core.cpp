@@ -473,6 +473,7 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   const auto finish = [&]() -> LocalPlanResult {
     result.cycle_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    result.profile.grid_profile_enabled = profile_grid_;
     result.profile.ground_ms += ground_ms;
     result.profile.finish(result.cycle_ms);
     return result;
@@ -529,6 +530,7 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     in.coarse_route = transformed(*guidance_T, guidance_->route);
   }
 
+  in.profile_grid = profile_grid_;
   in.pose = anchor_;
   in.speed_mps = speed_mps_;
   in.session_id = session_id_;

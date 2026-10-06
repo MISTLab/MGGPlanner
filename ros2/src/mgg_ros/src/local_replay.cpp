@@ -318,6 +318,7 @@ json pathOutput(const std::optional<LocalPathPlan>& plan) {
 
 struct Replay {
   const Bundle& bundle;
+  bool profile_grid = false;
   std::unique_ptr<LocalPlanningCore> core;
   tf2::BufferCore tf;
   std::optional<StateVec> base;
@@ -345,11 +346,12 @@ struct Replay {
   std::set<Identity> tick_publications;  // recorded, not yet replayed
   std::deque<BagInput> deferred_feedback;
 
-  explicit Replay(const Bundle& b) : bundle(b) { newCore(); }
+  Replay(const Bundle& b, bool profile) : bundle(b), profile_grid(profile) { newCore(); }
   void newCore() {
     core_has_scan = false;
     camera_info.reset();
     core = std::make_unique<LocalPlanningCore>(bundle.params);
+    core->setGridProfiling(profile_grid);
     core->setFrameLookup([this](const std::string& frame) -> std::optional<Eigen::Isometry3d> {
       if (odom_frame.empty()) return std::nullopt;
       if (frame == odom_frame) return Eigen::Isometry3d::Identity();
@@ -624,12 +626,12 @@ int runLocalReplay(const fs::path& manifest, const fs::path& output) {
   return runLocalReplay(manifest, output, {});
 }
 int runLocalReplay(const fs::path& manifest, const fs::path& output,
-                   const fs::path& local_params) {
+                   const fs::path& local_params, bool profile_grid) {
   try {
     const auto started = Clock::now();
     const Bundle b = load(manifest, local_params);
     const double load_ms = milliseconds(Clock::now() - started);
-    Replay replay(b);
+    Replay replay(b, profile_grid);
     std::vector<json> rows;
     std::size_t bag_index = 0;
     // Stable bag receipt order, then exported event order at a tie. Nothing
