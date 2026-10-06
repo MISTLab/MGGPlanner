@@ -41,12 +41,37 @@ bool interior(const Eigen::AlignedBox3d& window, const Eigen::Vector3d& p,
          p.y() <= window.max().y() - margin && p.z() >= window.min().z() &&
          p.z() <= window.max().z();
 }
+// Use identical controller samples for search connectors and published paths.
+void appendDrivingSegment(LocalPathPlan& path, const StateVec& end) {
+  const StateVec start = path.poses.back();
+  const double distance = (end - start).head<3>().norm();
+  const int steps = std::max(1, static_cast<int>(std::ceil(distance / 0.25)));
+  for (int k = 1; k <= steps; ++k) {
+    StateVec pose = start + (end - start) * (double(k) / steps);
+    pose[3] = std::atan2(end.y() - start.y(), end.x() - start.x());
+    path.poses.push_back(pose);
+    path.reverse.push_back(false);
+  }
+}
 /// Whether ground is observed under `p`, at driving height.
 bool groundObserved(const GroundProjection& ground, const Eigen::Vector3d& p) {
   Eigen::Vector3d sample = p;
   VoxelStatus status = VoxelStatus::kUnknown;
   ground.projectSample(sample, status);
   return status == VoxelStatus::kOccupied;
+}
+// Until a path exits the root radius, its whole prefix may hang. After
+// that first exit, appending a suffix cannot change this boundary.
+std::size_t hangingDepartureEnd(const std::vector<Eigen::Vector3d>& pts,
+                                const GroundProjection& ground, double radius) {
+  std::size_t reach = 1;
+  while (reach < pts.size() &&
+         (pts[reach] - pts.front()).norm() <= radius + 1e-9)
+    ++reach;
+  if (reach == pts.size()) return reach - 1;
+  for (std::size_t k = reach - 1; k > 0; --k)
+    if (groundObserved(ground, pts[k])) return k;
+  return 0;
 }
 }  // namespace
 LocalPlanner::LocalPlanner(const MapInterface& map, const GroundLayer& layer,
@@ -151,13 +176,7 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   const auto pts = points(path);
   std::size_t hanging_end = 0;
   if (!reversing && hangingRoot(path.poses.front())) {
-    std::size_t reach = 1;
-    while (reach < pts.size() &&
-           (pts[reach] - pts.front()).norm() <= standing_->radius + 1e-9)
-      ++reach;
-    if (reach == pts.size()) hanging_end = reach - 1;
-    for (std::size_t k = reach - 1; k > 0 && hanging_end == 0; --k)
-      if (groundObserved(ground, pts[k])) hanging_end = k;
+    hanging_end = hangingDepartureEnd(pts, ground, standing_->radius);
     if (hanging_end == 0) return false;
     for (std::size_t k = 1; k < hanging_end; ++k)
       if (!standing_->covers(pts[k].head<2>()) &&
@@ -542,6 +561,38 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // survived. The ground layer can withdraw descendants beyond changed voxels.
     if (layer_.pending(dependency(from, to))) return std::nullopt;
     if (!localGridEdgeTraversable(ctx, from, to, root_edge)) return std::nullopt;
+    if (root_edge) {
+      // Every descendant shares this connector. Check its actual controller
+      // samples, including the retained prefix, before choosing a predecessor.
+      // Whole-path turns, arrival and terrain checks remain at publication:
+      // their lookahead can change when a suffix is appended.
+      auto departure = identity;
+      departure.poses = {from};
+      departure.reverse = {false};
+      appendDrivingSegment(departure, to);
+      if (!prefix.poses.empty()) departure = splicePath(prefix, departure);
+      if (!footprintsOffRefusedTerrain(departure)) return std::nullopt;
+      const auto pts = points(departure);
+      std::size_t hanging_end = 0;
+      if (hangingRoot(departure.poses.front())) {
+        hanging_end = hangingDepartureEnd(pts, ground, standing_->radius);
+        if (hanging_end == 0) return std::nullopt;
+      }
+      // Match final certification, which checks the sampled path directly
+      // and has no additional projected-curve admission callback.
+      ExpandContext segment_ctx = ctx;
+      segment_ctx.projected_edge_admissible = {};
+      for (std::size_t i = 1; i < departure.poses.size(); ++i) {
+        planningCheckpoint();
+        if (layer_.pending(dependency(departure.poses[i - 1], departure.poses[i])))
+          return std::nullopt;
+        if (!groundShortcutSegmentAdmissible(
+                segment_ctx, pts[i - 1], pts[i], true, i <= hanging_end,
+                i == 1 && hanging_end > 0 ? &pts.front() : nullptr,
+                i <= hanging_end ? &*standing_ : nullptr))
+          return std::nullopt;
+      }
+    }
     return planning_.path_clearance_margin > 0
         ? ground.clearanceCost(from.head<3>(), to.head<3>(), ctx.robot_box_size)
         : (to.head<3>() - from.head<3>()).norm();
@@ -613,20 +664,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     path.poses = {root};
     path.reverse = {false};
     // Preserve Dijkstra's checked edges. Only resample for the controller.
-    for (size_t i = 0; i + 1 < route.size(); ++i) {
-      const size_t next = i + 1;
-      const StateVec start = path.poses.back();
-      const auto end = route[next];
-      const double distance = (end - start).head<3>().norm();
-      const int steps =
-          std::max(1, static_cast<int>(std::ceil(distance / 0.25)));
-      for (int k = 1; k <= steps; ++k) {
-        StateVec p = start + (end - start) * (double(k) / steps);
-        p[3] = std::atan2(end.y() - start.y(), end.x() - start.x());
-        path.poses.push_back(p);
-        path.reverse.push_back(false);
-      }
-    }
+    for (size_t i = 1; i < route.size(); ++i)
+      appendDrivingSegment(path, route[i]);
     if (!prefix.poses.empty()) path = splicePath(prefix, path);
     if (pathLength(path) > kMaxPathM) {
       // Clip only the newly generated tail, never the exact retained prefix.

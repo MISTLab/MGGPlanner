@@ -989,3 +989,54 @@ TEST(LocalPlanner, ScrolledUnknownWindowCannotReusePreviousFloorSearch) {
   EXPECT_TRUE(returned.path->reaches_goal);
   EXPECT_TRUE(planner.pathStillCertified(*returned.path, 0));
 }
+
+TEST(LocalPlanner, DepartureAvoidsAnUnobservedPatchAtTheStandingDiskEdge) {
+  mgg_test::LocalScene s;
+  // Floor in x(5,6), y(2,3) is unseen; body space remains observed free.
+  // The robot is near the standing disk's edge, with observed ground below
+  // it and room to depart diagonally below the unseen patch.
+  s.map.unknown_ground = true;
+  const StateVec root(4.6, 2.1, .5, 0);
+  const StandingStart standing{Eigen::Vector2d(2.8, 2.1), 2.0};
+  s.layer.setStandingStart(standing);
+  s.layer.reset(root.head<3>(), 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  planner.setStandingStart(standing);
+
+  // A long hanging connector checks front support only at its observed
+  // endpoint. The controller's intermediate samples expose the unseen
+  // patch beyond the disk, so this apparent shortcut is not executable.
+  GroundProjection ground(s.map, s.planning, true);
+  ground.setSupportedGroundOnly(true);
+  ground.setStandingStart(standing);
+  ExpandContext ctx;
+  ctx.map = &s.map;
+  ctx.ground = &ground;
+  ctx.planning = &s.planning;
+  ctx.robot = &s.robot;
+  ctx.robot_box_size = s.robot.getPlanningSize();
+  ctx.stop_at_unknown = true;
+  ctx.strict_projected_endpoint = true;
+  ctx.root_is_robot = true;
+  ctx.preserve_hanging_root_start_height = true;
+  ctx.hanging_root_edge_length_max = standing.radius;
+  ctx.hanging_root_unknown_body_disk = standing;
+  const StateVec across(6.4, 2.1, .5, 0);
+  ASSERT_TRUE(localGridEdgeTraversable(ctx, root, across, true));
+  LocalPathPlan shortcut;
+  for (int i = 0; i <= 8; ++i)
+    shortcut.poses.push_back(root + (across - root) * (double(i) / 8));
+  shortcut.reverse.assign(shortcut.poses.size(), false);
+  ASSERT_FALSE(planner.pathStillCertified(shortcut, 0));
+
+  auto in = s.inputs();
+  in.pose = root;
+  in.target = Eigen::Vector3d(7, 2.1, .5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_TRUE(result.path->reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
+  EXPECT_TRUE(std::any_of(result.path->poses.begin(), result.path->poses.end(),
+                         [](const StateVec& p) { return p.y() < 1.9; }));
+}
