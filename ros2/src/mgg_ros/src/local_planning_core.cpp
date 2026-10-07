@@ -601,6 +601,23 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   // Both searches share the first search's absolute cap. A retry must not
   // restart the planner's budget or alter the publication identity.
   in.deadline = std::min(deadline, after(kLocalPlanningBudgetS));
+  if (!in.target && in.coarse_route.empty() && ground_recheck_s_ > 0 &&
+      layer_.pendingCount() > 0 && Clock::now() < in.deadline &&
+      (!planning_cancelled || !(*planning_cancelled)())) {
+    // No route search is requested yet. Use its remaining budget to finish
+    // actual ground work, rather than leaving a cold map pending while idle.
+    const auto repair_start = Clock::now();
+    try {
+      layer_.recheck(in.deadline, commitmentDependencies());
+    } catch (const PlanningInterrupted&) {
+      ground_ms += std::chrono::duration<double, std::milli>(
+          Clock::now() - repair_start).count();
+      result.reason = "ground repair interrupted while waiting for global target";
+      return finish();
+    }
+    ground_ms += std::chrono::duration<double, std::milli>(
+        Clock::now() - repair_start).count();
+  }
   result = planner_.plan(in, MapChange{map_.revision(), {}, false});
   if (!result.path && in.target && layer_.pendingCount() > 0 &&
       Clock::now() < in.deadline &&

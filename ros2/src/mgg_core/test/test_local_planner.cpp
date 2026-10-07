@@ -125,7 +125,7 @@ TEST(LocalPlanner, StatusCompleteness) {
   const auto waiting = planner.plan(in, {});
   EXPECT_EQ(waiting.status, LocalStatus::kBlocked);
   EXPECT_EQ(waiting.reason, "waiting for global target");
-  EXPECT_FALSE(waiting.checks_complete);  // no assertion of exploration completion
+  EXPECT_TRUE(waiting.checks_complete);  // completed work, still no exploration completion
 }
 
 TEST(LocalPlanner, PendingElsewhereStillMoves) {
@@ -142,7 +142,10 @@ TEST(LocalPlanner, PendingElsewhereStillMoves) {
   EXPECT_EQ(result.status, LocalStatus::kMoving);
   auto in = s.inputs();
   in.target.reset();
-  EXPECT_NE(planner.plan(in, {}).status, LocalStatus::kNoLocalTarget);
+  const auto waiting = planner.plan(in, {});
+  EXPECT_NE(waiting.status, LocalStatus::kNoLocalTarget);
+  EXPECT_FALSE(waiting.path);
+  EXPECT_FALSE(waiting.checks_complete);  // Pending work elsewhere is still measured.
 }
 TEST(LocalPlanner, CertificationNotFallback) {
   mgg_test::LocalScene s;
@@ -842,7 +845,7 @@ TEST(LocalPlanner, DijkstraMissingTargetWaitsForGuidanceWithoutGainScoring) {
   EXPECT_FALSE(result.path);
   EXPECT_EQ(result.status, LocalStatus::kBlocked);
   EXPECT_EQ(result.reason, "waiting for global target");
-  EXPECT_FALSE(result.checks_complete);
+  EXPECT_EQ(result.checks_complete, s.layer.pendingCount() == 0);
   EXPECT_FALSE(result.viewpoints_scored);
 }
 

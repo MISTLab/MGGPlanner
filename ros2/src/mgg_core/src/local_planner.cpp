@@ -482,6 +482,10 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   if (!aim) {
     result.reason = "waiting for global target";
+    // Completion describes this cycle's work, never exploration exhaustion.
+    // Without an aim no route search is requested, but pending ground still
+    // makes the measured map/ground cycle incomplete.
+    result.checks_complete = layer_.pendingCount() == 0;
     return result;
   }
   ExpandContext ctx;
