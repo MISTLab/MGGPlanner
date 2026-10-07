@@ -14,6 +14,11 @@
 #include <nlohmann/json.hpp>
 
 namespace mgg_ros {
+inline std::string robotIdFromNamespace(const std::string& ns,
+                                        const std::string& fallback) {
+  return ns.size() > 1 ? ns.substr(1, ns.find('/', 1) - 1) : fallback;
+}
+
 namespace exploration_event_detail {
 inline std::string uuid4() {
   std::random_device random;

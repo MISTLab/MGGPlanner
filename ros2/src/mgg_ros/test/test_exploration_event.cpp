@@ -32,3 +32,9 @@ TEST(ExplorationEvent, ReservesLogTransportHeadroom) {
   EXPECT_LE(line.size() + 1024, 16384u);
   EXPECT_EQ(nlohmann::json::parse(line.substr(7))["payload"], payload);
 }
+
+TEST(ExplorationEvent, RobotIdFromNamespace) {
+  EXPECT_EQ(mgg_ros::robotIdFromNamespace("/robot_4/mgg", "planner"), "robot_4");
+  EXPECT_EQ(mgg_ros::robotIdFromNamespace("/robot_4", "planner"), "robot_4");
+  EXPECT_EQ(mgg_ros::robotIdFromNamespace("/", "planner"), "planner");
+}

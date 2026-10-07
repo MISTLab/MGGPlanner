@@ -2,8 +2,55 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 namespace mgg_ros {
+
+SelectorParams loadSelectorParams(rclcpp::Node& node) {
+  const std::string p = "viewpoint_selector.";
+  SelectorParams params;
+  auto& selector = params.selector;
+  mgg::DroneViewpointParams& view = selector.viewpoint;
+  view.band_low_m = declareOrGet<double>(&node, p + "band_low_m", view.band_low_m);
+  view.band_high_m =
+      declareOrGet<double>(&node, p + "band_high_m", view.band_high_m);
+  view.dwell_clearance_m = declareOrGet<double>(
+      &node, p + "dwell_clearance_m", view.dwell_clearance_m);
+  view.vertical_fov_rad = declareOrGet<double>(
+      &node, p + "vertical_fov_rad", view.vertical_fov_rad);
+  view.horizontal_fov_rad = declareOrGet<double>(
+      &node, p + "horizontal_fov_rad", view.horizontal_fov_rad);
+  view.gain_range_m =
+      declareOrGet<double>(&node, p + "gain_range_m", view.gain_range_m);
+  // No defaults: the deployment sets them from the drone's EGO lookahead,
+  // cruise speed and yaw rate; DroneSelector refuses them unset.
+  const double unset = std::numeric_limits<double>::quiet_NaN();
+  selector.handover_distance_m =
+      declareOrGet<double>(&node, p + "handover_distance_m", unset);
+  selector.v_max_mps = declareOrGet<double>(&node, p + "v_max_mps", unset);
+  selector.yaw_rate_max_rps =
+      declareOrGet<double>(&node, p + "yaw_rate_max_rps", unset);
+  selector.retire_radius_m = declareOrGet<double>(
+      &node, p + "retire_radius_m", selector.retire_radius_m);
+  selector.deadline_ms =
+      declareOrGet<double>(&node, p + "deadline_ms", selector.deadline_ms);
+
+  // The drone's window: 20 x 20 x 8 m of 0.2 m voxels, following z.
+  auto& window = params.window;
+  const auto size = declareOrGet<std::vector<double>>(
+      &node, p + "window_size_m", std::vector<double>{20.0, 20.0, 8.0});
+  if (size.size() != 3) {
+    throw std::invalid_argument(
+        "viewpoint_selector.window_size_m must have three values");
+  }
+  window.window_size_m = Eigen::Vector3d(size[0], size[1], size[2]);
+  window.resolution = declareOrGet<double>(&node, p + "resolution", 0.2);
+  window.follow_vertical =
+      declareOrGet<bool>(&node, p + "follow_vertical", true);
+  return params;
+}
+
 namespace {
 
 /// Maps the ROS 1 config spellings onto the mgg_core enums. Unknown values are

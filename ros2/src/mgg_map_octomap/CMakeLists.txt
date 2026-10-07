@@ -28,7 +28,8 @@ find_package(Eigen3 REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(OpenSSL REQUIRED)
 add_library(${PROJECT_NAME} src/native_mola_grid.cpp src/mola_map.cpp
-  src/rolling_voxel_map.cpp)
+  src/rolling_voxel_map.cpp src/drone_frontiers.cpp src/drone_viewpoints.cpp
+  src/drone_selector.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -76,6 +77,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_native_gain_memory ${PROJECT_NAME})
   ament_add_gtest(test_rolling_voxel_map test/test_rolling_voxel_map.cpp)
   target_link_libraries(test_rolling_voxel_map ${PROJECT_NAME})
+  ament_add_gtest(test_drone_frontiers test/test_drone_frontiers.cpp)
+  target_link_libraries(test_drone_frontiers ${PROJECT_NAME})
+  ament_add_gtest(test_drone_viewpoints test/test_drone_viewpoints.cpp)
+  target_link_libraries(test_drone_viewpoints ${PROJECT_NAME})
+  ament_add_gtest(test_drone_selector test/test_drone_selector.cpp)
+  target_link_libraries(test_drone_selector ${PROJECT_NAME})
 endif()
 
 ament_package()

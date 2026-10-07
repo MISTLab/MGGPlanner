@@ -30,14 +30,23 @@
 #include <std_msgs/msg/u_int64.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
+#include <mgg_msgs/msg/identified_path.hpp>
+#include <mgg_msgs/srv/pci_identified_trigger.hpp>
 #include <mgg_msgs/srv/planner_srv.hpp>
 
 namespace mgg_pci {
 
+struct PlanIdentity {
+  std::string session_id;
+  std::string request_id;
+  bool continuation = false;
+};
+
 double boundedRetryDelaySeconds(int attempt, double initial, double maximum);
 std::string retryStatusReason(const std::string& reason, double delay_seconds);
 std::string statusJson(const std::string& state, std::int64_t stamp_ns,
-                       const std::string& reason = "");
+                       const std::string& reason = "",
+                       const PlanIdentity& identity = {});
 
 class StallBudget {
  public:
@@ -57,9 +66,11 @@ class PciNode : public rclcpp::Node {
 
  private:
   void onTrigger(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
-                 std::shared_ptr<std_srvs::srv::Trigger::Response> response);
+                 std::shared_ptr<std_srvs::srv::Trigger::Response> response,
+                 const PlanIdentity& identity = {});
   void onReplan(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
-                std::shared_ptr<std_srvs::srv::Trigger::Response> response);
+                std::shared_ptr<std_srvs::srv::Trigger::Response> response,
+                const PlanIdentity& identity = {});
   void onStop(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
               std::shared_ptr<std_srvs::srv::Trigger::Response> response);
   void onOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg);
@@ -67,16 +78,19 @@ class PciNode : public rclcpp::Node {
 
   /// Asks the planner for a path. Blocks until it answers or the timeout
   /// expires, which is only safe because of the executor arrangement above.
-  bool requestPlan(std::vector<geometry_msgs::msg::Pose>& path,
+  bool requestPlan(const PlanIdentity& identity,
+                   mgg_msgs::srv::PlannerSrv::Response& response,
                    std::string& error);
 
   void publishStatus(const std::string& state,
                      const std::string& reason = "");
-  void publishPath(const std::vector<geometry_msgs::msg::Pose>& path);
+  void publishPath(const std::vector<geometry_msgs::msg::Pose>& path,
+                   uint64_t goal_id = 0, bool continuation = false);
   bool pathEndpointMakesExternalProgress(
       const std::vector<geometry_msgs::msg::Pose>& path) const;
   void deferExternalRetry(const std::string& reason);
-  void planAndPublish();
+  void planAndPublish(std::unique_lock<std::mutex> lock,
+                      bool explicit_request = false);
   bool executeBootstrap();
 
   rclcpp::Client<mgg_msgs::srv::PlannerSrv>::SharedPtr planner_client_;
@@ -84,8 +98,11 @@ class PciNode : public rclcpp::Node {
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr trigger_srv_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr replan_srv_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr stop_srv_;
+  rclcpp::Service<mgg_msgs::srv::PciIdentifiedTrigger>::SharedPtr identified_trigger_srv_;
+  rclcpp::Service<mgg_msgs::srv::PciIdentifiedTrigger>::SharedPtr identified_replan_srv_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
+  rclcpp::Publisher<mgg_msgs::msg::IdentifiedPath>::SharedPtr identified_path_pub_;
   rclcpp::TimerBase::SharedPtr auto_timer_;
   rclcpp::CallbackGroup::SharedPtr callback_group_;
 
@@ -100,7 +117,7 @@ class PciNode : public rclcpp::Node {
   static constexpr int kPlannerStatusComplete = -3;
   /// mgg_ros::PlannerNode::kStatusPlanningBlocked: recovery must replan.
   static constexpr int kPlannerStatusPlanningBlocked = -6;
-  int plan_status_ = -1;
+  PlanIdentity identity_;
   StallBudget stall_budget_;
   uint64_t generation_ = 0;
   bool running_ = false;

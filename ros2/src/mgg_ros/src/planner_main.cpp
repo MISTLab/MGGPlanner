@@ -33,9 +33,16 @@ int main(int argc, char** argv) {
   rclcpp::executors::SingleThreadedExecutor inputs;
   node->addInputCallbackGroupsTo(inputs);
   std::thread input_thread([&inputs] { inputs.spin(); });
+  // Scan integration and selector odometry must progress even with a saturated
+  // planner pool, without delaying the separate authority/cancel input thread.
+  rclcpp::executors::SingleThreadedExecutor selector;
+  node->addSelectorCallbackGroupsTo(selector);
+  std::thread selector_thread([&selector] { selector.spin(); });
   executor.spin();
   inputs.cancel();
+  selector.cancel();
   input_thread.join();
+  selector_thread.join();
 
   rclcpp::shutdown();
   return 0;

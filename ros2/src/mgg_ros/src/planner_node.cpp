@@ -284,10 +284,6 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
   if (exploration_architecture_ != "legacy" && exploration_architecture_ != "v2") {
     throw std::invalid_argument("exploration_architecture must be legacy or v2");
   }
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-    exploration_architecture_ = "legacy";
-    set_parameter(rclcpp::Parameter("exploration_architecture", "legacy"));
-  }
 
   // Persistent MOLA products are placed in the planning frame by snapshot heartbeats.
   const double map_resolution = declareOrGet<double>(this, "map.resolution", 0.2);
@@ -880,6 +876,7 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
       [this]() { expandGlobalGraphTimerCallback(); }, callback_group_);
 
   if (objectiveRouteIsGuidance()) setupGuidance();
+  if (droneExplorationV2()) setupSelectorDriver();
 
   // The one way that choice bites: use_sim_time true with nothing publishing
   // /clock leaves ROS time pinned at zero, so the timer never fires and the
@@ -903,6 +900,10 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
               planning_params_.robot_id, world_frame_.c_str(),
               grid_params_.resolution.x(), grid_params_.resolution.y(),
               grid_params_.resolution.z());
+}
+
+void PlannerNode::addSelectorCallbackGroupsTo(rclcpp::Executor& executor) {
+  if (selector_driver_) selector_driver_->addCallbackGroupTo(executor);
 }
 
 void PlannerNode::addInputCallbackGroupsTo(rclcpp::Executor& executor) {
@@ -1174,6 +1175,7 @@ void PlannerNode::demoteFleetCoveredFrontiers() {
 }
 
 std::vector<mgg::FrontierCluster> PlannerNode::liftedPeerFrontiers() {
+  if (droneExplorationV2()) return {};
   auto map_read = mapReadLease();
   if (lifted_target_graph_.lock() != global_graph_) {
     lifted_target_vertices_.clear();
@@ -1423,6 +1425,7 @@ double PlannerNode::aerialPeerProgress(int sender) {
 }
 
 double PlannerNode::aerialFleetFront() {
+  if (droneExplorationV2()) return 0.0;
   double front = -1.0;
   aerial_front_peer_ = -1;
   aerial_front_is_lower_bound_ = false;
@@ -1497,7 +1500,7 @@ std::vector<mgg::FrontierCluster> PlannerNode::tourCandidates(
           link->id, current_state_[3], clusters, tour_params_.heading_weight);
       const auto before_cap = costs.from_robot;
       const std::vector<double> back = homeDistances(clusters);
-      mgg::capTourCostsByReach(costs, back, flight_reach_m_);
+      if (!droneExplorationV2()) mgg::capTourCostsByReach(costs, back, flight_reach_m_);
       const auto before_value_cap = costs.from_robot;
       capTourValues(costs, clusters);
       std::vector<mgg::FrontierCluster> reachable;
@@ -1522,7 +1525,7 @@ std::vector<mgg::FrontierCluster> PlannerNode::tourCandidates(
     const auto others = [own_id](const mgg::FrontierCluster& cluster) {
       return cluster.owner_robot_id != own_id;
     };
-    const bool aerial = robot_params_.type == mgg::RobotType::kAerialRobot;
+    const bool aerial = robot_params_.type == mgg::RobotType::kAerialRobot && !droneExplorationV2();
     if (!std::all_of(clusters.begin(), clusters.end(), others) ||
         (aerial && aerialLocalFrontiers())) {
       if (aerial) aerial_counters_.gate_own_or_local +=
@@ -1694,7 +1697,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   // no longer worth its distance is not kept, nor one now worth it left
   // out, while the graph stays as it is (review r0, I-2).
   const int own_id = static_cast<int>(planning_params_.robot_id);
-  if (!fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot) {
+  if (!droneExplorationV2() && !fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot) {
     const double front = aerialFleetFront();
     if (front != aerial_front_m_) {
       aerial_front_m_ = front;
@@ -1731,7 +1734,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
         current_state_[3], clusters, tour_params_.heading_weight);
     const auto before_reach_cap = costs.from_robot;
     const std::vector<double> back = homeDistances(clusters);
-    mgg::capTourCostsByReach(costs, back, flight_reach_m_);
+    if (!droneExplorationV2()) mgg::capTourCostsByReach(costs, back, flight_reach_m_);
     if (fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot) {
       for (std::size_t i = 0; i < clusters.size(); ++i) {
         if (clusters[i].owner_robot_id == own_id && !std::isfinite(costs.from_robot[i])) {
@@ -1772,7 +1775,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
         }
       }
     }
-    biasAerialTourCosts(costs, clusters);
+    if (!droneExplorationV2()) biasAerialTourCosts(costs, clusters);
     tour_planner_->solve(clusters, costs, graph_revision_,
                          tour_assignment_version_, now_s);
     if (robot_params_.type == mgg::RobotType::kAerialRobot) {
@@ -2246,7 +2249,9 @@ mgg::TourBidData PlannerNode::ownTourBid() {
                                   tour_distances_, link->id,
                                   current_state_[3], clusters,
                                   /*heading_weight=*/0.0);
-    mgg::capTourCostsByReach(costs, homeDistances(clusters), flight_reach_m_);
+    if (!droneExplorationV2()) {
+      mgg::capTourCostsByReach(costs, homeDistances(clusters), flight_reach_m_);
+    }
   } else {
     costs.from_robot.assign(clusters.size(), mgg::kUnreachableCost);
     costs.between.assign(clusters.size(),
@@ -2675,6 +2680,11 @@ mgg::RecomputeGainFn PlannerNode::globalFrontierGain() {
           : 0.0;
       return;
     }
+    // v2 own gains come only from ray-verified selector exports. Preserve
+    // their historical evidence outside the rolling window; never rescore
+    // them with the legacy volumetric model. Peer owner evidence above is
+    // still subject to its existing locally-explored/ownership rules.
+    if (droneExplorationV2()) return;
     // Upstream scored global frontiers against the world-fixed global bound
     // (computeVolumetricGainRayModelNoBound, rrg.cpp:3767). This port centres
     // its gain volume on the robot every cycle, so a frontier a street away
@@ -2865,6 +2875,7 @@ void PlannerNode::onNoGoZones(
   if (centres != no_go_zones_) {
     no_go_zones_ = std::move(centres);
     refreshNoGoZones();
+    updateSelectorExclusions();
     // Route costs change with the edges the searches leave out.
     ++graph_revision_;
     RCLCPP_INFO(get_logger(), "%zu no-go zone(s) of %.2f m radius",
@@ -2901,6 +2912,7 @@ void PlannerNode::onNoGoDiscs(
     no_go_disc_centres_ = std::move(centres);
     no_go_disc_reaches_ = std::move(reaches);
     refreshNoGoZones();
+    updateSelectorExclusions();
     ++graph_revision_;
   }
 }
@@ -2941,6 +2953,7 @@ void PlannerNode::onScoutingExclusions(
   scouting_exclusion_centres_ = std::move(centres);
   scouting_exclusion_reaches_ = std::move(reaches);
   scouting_zones_.set(scouting_exclusion_centres_, scouting_exclusion_reaches_);
+  updateSelectorExclusions();
   // The tour's candidates change: solve again.
   ++tour_assignment_version_;
   publishScoutingRevision();
@@ -2963,12 +2976,40 @@ void PlannerNode::refreshScoutingExclusions() {
   scouting_exclusion_centres_.clear();
   scouting_exclusion_reaches_.clear();
   scouting_zones_.set({}, std::vector<double>{});
+  updateSelectorExclusions();
   ++scouting_counters_.lapsed;
   ++tour_assignment_version_;
   publishScoutingRevision();
   RCLCPP_WARN(get_logger(),
               "scouting exclusions lapsed: none received for %.1f s",
               scouting_exclusion_ttl_s_);
+}
+
+void PlannerNode::setupSelectorDriver() {
+  const auto params = loadSelectorParams(*this);
+  const auto& selector = params.selector;
+  const auto& window = params.window;
+  const auto& size = window.window_size_m;
+  try {
+    selector_driver_ = std::make_unique<DroneSelectorDriver>(
+        *this, world_frame_, selector, window);
+  } catch (const std::invalid_argument& error) {
+    throw std::invalid_argument(
+        std::string("viewpoint_selector: ") + error.what() +
+        " (handover_distance_m, v_max_mps and yaw_rate_max_rps must be set)");
+  }
+  selector_export_timer_ = create_timer(std::chrono::seconds(2),
+      [this] { exportSelectorFrontiersTick(); }, callback_group_);
+  RCLCPP_INFO(get_logger(),
+              "viewpoint selector in '%s': window %.1f x %.1f x %.1f m at "
+              "%.2f m, handover %.2f m, v_max %.2f m/s, yaw rate %.2f rad/s",
+              world_frame_.c_str(), size[0], size[1], size[2],
+              window.resolution, selector.handover_distance_m,
+              selector.v_max_mps, selector.yaw_rate_max_rps);
+}
+
+void PlannerNode::updateSelectorExclusions() {
+  if (selector_driver_) selector_driver_->setExclusions(scouting_zones_, no_go_);
 }
 
 bool PlannerNode::scoutingPathAdmissible(const std::vector<mgg::StateVec>& path) {
@@ -5405,7 +5446,8 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
       ++scouting_counters_.targets_refused;
       return false;
     }
-    return !reverseExitEndpointExcluded(vertex.state) &&
+    return (!droneExplorationV2() || explorationEndpointProgress(vertex.state.head<3>())) &&
+           !reverseExitEndpointExcluded(vertex.state) &&
            (!exploration_region_ || exploration_region_->isInsideSpace(vertex.state.head<3>()));
   };
   if (target_id >= 0) {
@@ -5459,7 +5501,8 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
         static_cast<int>(planning_params_.robot_id), globalFrontierGain(),
         excluded, exclusion_radius,
         exploration_target_.has_value() ? &*exploration_target_ : nullptr,
-        planning_params_.global_search_time_budget_s, &robot_position,
+        planning_params_.global_search_time_budget_s,
+        droneExplorationV2() ? nullptr : &robot_position,
         reach_distance_, inside_region,
         lattice_deadline_ ? std::optional(innerDeadline(lattice_deadline_,
             planning_params_.global_search_time_budget_s)) : std::nullopt);
@@ -5620,16 +5663,14 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
   }
   // Check the final end, after shortcutting and all viewpoint cutbacks.
   // Run 11: a nearby high-gain tour target repeatedly replaced a useful
-  // local path with a route PCI rejected as already reached. The same
-  // planar tolerance applies to non-tour repositioning as well.
+  // local path with a route PCI rejected as already reached. Legacy uses
+  // planar progress; the identified v2 drone uses 3D endpoint progress.
   if (best_path_.empty() ||
-      (best_path_.back().head<2>() - current_state_.head<2>()).norm() <=
-          reach_distance_) {
+      !explorationEndpointProgress(best_path_.back().head<3>())) {
     best_path_.clear();
     global_frontier_not_routed_ = true;
     global_route_at_target_ =
-        (target_state.head<2>() - current_state_.head<2>()).norm() <=
-            reach_distance_;
+        !explorationEndpointProgress(target_state.head<3>());
     global_exploration_ongoing_ = false;
     current_global_vertex_id_ = -1;
     reason = "the global route makes no progress beyond the controller goal "
@@ -5711,6 +5752,8 @@ void PlannerNode::onPlanRequest(
     std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> response) {
   const auto generation = request_generation_.load();
   const auto exploration_generation = exploration_generation_.load();
+  response->session_id = request->session_id;
+  response->request_id = request->request_id;
   const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
   applyPendingCancel();
   RequestActivity activity(request_active_);
@@ -5868,13 +5911,15 @@ bool PlannerNode::onPlanRequestImpl(
   refreshScoutingExclusions();
   withdrawUnplacedNeighbours();
   response->planning_bound_mode = request->bound_mode;
+  response->session_id = request->session_id;
+  response->request_id = request->request_id;
   if (home_state_wait_started_) {
     response->status = kStatusNotReady;
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                          "plan request refused: waiting for flight_state");
     return false;
   }
-  if (!have_odometry_ || !map_->getStatus()) {
+  if (!have_odometry_ || (!droneExplorationV2() && !map_->getStatus())) {
     response->status = kStatusNotReady;
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                          "plan request refused: %s",
@@ -5890,6 +5935,7 @@ bool PlannerNode::onPlanRequestImpl(
                 secondsSince(last_odometry_received_));
     return false;
   }
+  if (droneExplorationV2()) return answerDronePlanRequest(request, response);
   const auto scouting_before = scouting_counters_;
   ++plan_requests_;
   expireReverseExitExclusions();

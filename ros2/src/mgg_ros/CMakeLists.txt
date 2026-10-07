@@ -44,6 +44,8 @@ find_package(OpenSSL REQUIRED)
 add_library(${PROJECT_NAME}
   src/param_loader.cpp
   src/conversions.cpp
+  src/drone_selector_driver.cpp
+  src/drone_plan_request.cpp
   src/fleet_conversions.cpp
   src/global_guidance.cpp
   src/planner_guidance.cpp
@@ -151,6 +153,29 @@ if(BUILD_TESTING)
     TIMEOUT 600)
   target_link_libraries(test_fleet_exploration ${PROJECT_NAME})
   ament_target_dependencies(test_fleet_exploration rclcpp mgg_msgs)
+  # The drone selector uses the rolling voxel map and a MOLA planner.
+  ament_add_gtest(test_drone_selector_driver
+    test/test_drone_selector_driver.cpp TIMEOUT 300)
+  target_link_libraries(test_drone_selector_driver ${PROJECT_NAME})
+  ament_target_dependencies(test_drone_selector_driver rclcpp mgg_msgs
+    geometry_msgs sensor_msgs nav_msgs)
+  # The selector replay runner (C5 component selector, selector_replay.cpp):
+  # recorded bags through the production DroneSelectorDriver, at
+  # build/mgg_ros/mgg_selector_replay.
+  find_package(rosbag2_cpp REQUIRED)
+  find_package(OpenSSL REQUIRED)
+  add_executable(mgg_selector_replay test/selector_replay.cpp)
+  target_link_libraries(mgg_selector_replay ${PROJECT_NAME} OpenSSL::Crypto)
+  ament_target_dependencies(mgg_selector_replay rclcpp rosbag2_cpp
+    geometry_msgs sensor_msgs nav_msgs)
+  ament_add_gtest(test_selector_replay test/test_selector_replay.cpp
+    TIMEOUT 600)
+  target_link_libraries(test_selector_replay ${PROJECT_NAME} OpenSSL::Crypto)
+  ament_target_dependencies(test_selector_replay rclcpp rosbag2_cpp
+    geometry_msgs sensor_msgs nav_msgs)
+  ament_add_gtest(test_drone_plan_request test/test_drone_plan_request.cpp TIMEOUT 300)
+  target_link_libraries(test_drone_plan_request ${PROJECT_NAME})
+  ament_target_dependencies(test_drone_plan_request rclcpp mgg_msgs sensor_msgs)
 endif()
 
 ament_package()
