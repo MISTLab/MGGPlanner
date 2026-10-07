@@ -1809,6 +1809,10 @@ class PlannerNodeTestPeer {
     node.tour_params_.min_cluster_gain = min_cluster_gain;
     node.tour_planner_ = std::make_unique<mgg::TourPlanner>(node.tour_params_);
   }
+  static int capTourValues(PlannerNode& node, mgg::TourCostMatrix& costs,
+                           const std::vector<mgg::FrontierCluster>& clusters) {
+    return node.capTourValues(costs, clusters);
+  }
   /// A tour that solves on any change at once.
   static void solveTourOnEveryChange(PlannerNode& node) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
@@ -11246,9 +11250,10 @@ TEST_F(PlannerNodeTest, AClusterBehindTheRobotWithinReachStaysInTheTour) {
 /// its own chain of the roadmap from home. `fleet` sets fleet assignment.
 std::shared_ptr<PlannerNode> nearAndFarFrontiers(const std::string& name,
                                                  bool fleet, int& near,
-                                                 int& far) {
+                                                 int& far, bool guidance = false) {
   auto node = makeNode(name, "world",
-                       {rclcpp::Parameter("fleet.enabled", fleet)});
+                       {rclcpp::Parameter("fleet.enabled", fleet),
+                        rclcpp::Parameter("exploration_architecture", guidance ? "v2" : "legacy")});
   PlannerNodeTestPeer::observeFloor(*node, -1.5, 12.0, -1.5, 2.0);
   PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
   near = PlannerNodeTestPeer::addGlobalChainToFrontier(
@@ -11301,6 +11306,38 @@ TEST_F(PlannerNodeTest, AFarSmallClusterAloneLeavesTheChoiceToTheGreedySearch) {
   std::string reason;
   ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason)) << reason;
   EXPECT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), far);
+}
+
+TEST_F(PlannerNodeTest, V2GroundTourKeepsReachableWorkBelowLegacyValueFloor) {
+  int near = -1, far = -1;
+  auto node = nearAndFarFrontiers("v2_tour_floor", false, near, far, true);
+  PlannerNodeTestPeer::setGlobalVertexType(*node, near, mgg::VertexType::kUnvisited);
+  PlannerNodeTestPeer::setVertexGain(*node, far, 15000.0);
+  const auto target = PlannerNodeTestPeer::refreshTour(*node);
+  ASSERT_NE(target, mgg::kNoCluster);
+  ASSERT_EQ(PlannerNodeTestPeer::tourPlanPositions(*node).size(), 1u);
+  EXPECT_NEAR(PlannerNodeTestPeer::tourPlanPositions(*node).front().x(), 14.0, 1e-6);
+  // A retry cooldown still excludes the target; positive gain isn't a
+  // certificate that the local planner can reach it right now.
+  PlannerNodeTestPeer::setTourAside(*node, target);
+  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
+}
+
+TEST_F(PlannerNodeTest, V2GroundTourAdmissionPreservesMissingGainAndReachability) {
+  auto node = makeNode("v2_tour_admission", "world",
+      {rclcpp::Parameter("exploration_architecture", "v2")});
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<mgg::FrontierCluster> clusters(6);
+  const std::vector<double> gains{1, 0, -1, nan, inf, 100000};
+  for (std::size_t i = 0; i < clusters.size(); ++i) clusters[i].gain = gains[i];
+  mgg::TourCostMatrix costs;
+  costs.from_robot = {1000, 1, 1, 1, 1, inf};
+  costs.distance_from_robot = costs.from_robot;
+  PlannerNodeTestPeer::capTourValues(*node, costs, clusters);
+  EXPECT_DOUBLE_EQ(costs.from_robot.front(), 1000);
+  for (std::size_t i = 1; i < costs.from_robot.size(); ++i)
+    EXPECT_FALSE(std::isfinite(costs.from_robot[i])) << i;
 }
 
 TEST_F(PlannerNodeTest, WithFleetAssignmentTheTourTakesAFarSmallCluster) {

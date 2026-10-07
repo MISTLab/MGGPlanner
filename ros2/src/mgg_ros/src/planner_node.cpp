@@ -1361,6 +1361,19 @@ mgg::FrontierCluster PlannerNode::tourValueCluster(const mgg::FrontierCluster& c
 
 int PlannerNode::capTourValues(mgg::TourCostMatrix& costs,
                                const std::vector<mgg::FrontierCluster>& clusters) const {
+  if (objectiveRouteIsGuidance()) {
+    // V2 has no legacy greedy fallback after the tour. Distance orders
+    // known work; it must not erase every remaining positive-gain target.
+    // Reachability and ownership/cooldown exclusions remain unchanged.
+    int excluded = 0;
+    for (std::size_t i = 0; i < clusters.size(); ++i) {
+      if (!std::isfinite(clusters[i].gain) || clusters[i].gain <= 0.0) {
+        if (std::isfinite(costs.from_robot[i])) ++excluded;
+        costs.from_robot[i] = mgg::kUnreachableCost;
+      }
+    }
+    return excluded;
+  }
   auto value_clusters = clusters;
   for (auto& cluster : value_clusters) cluster = tourValueCluster(cluster);
   return mgg::capTourCostsByValue(costs, value_clusters, tour_params_.min_cluster_gain,
@@ -1705,7 +1718,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
     }
   }
   const bool worth_changed =
-      !fleet_ &&
+      !objectiveRouteIsGuidance() && !fleet_ &&
       std::any_of(clusters.begin(), clusters.end(),
                   [&](const mgg::FrontierCluster& cluster) {
                     const auto distance =
