@@ -9,6 +9,7 @@
 
 #include "mgg_core/planning_cancellation.h"
 #include "mgg_core/voxel_walk.h"
+#include "mgg_map_octomap/scan_walk.h"
 
 namespace mgg {
 namespace {
@@ -270,7 +271,7 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     const bool hit = length <= kMaxRange;
     const Eigen::Vector3d end = hit ? point : origin + ray * (kMaxRange / length);
     has_data_ = true;
-    walkVoxels(origin, end, resolution_, kMaxWork, [&](const VoxelIndex& v) {
+    walkScanVoxels(origin, end, resolution_, kMaxWork, [&](const VoxelIndex& v) {
       if (!inWindow(v.x, v.y, v.z)) return true;
       // Voxels whose closed box holds the end belong to the return, not to
       // the free space the ray crossed.
