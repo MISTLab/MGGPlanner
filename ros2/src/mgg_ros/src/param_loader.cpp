@@ -321,6 +321,8 @@ bool loadPlanningParams(const ParamLoader& p, const std::string& ns,
   p.get(ns + "/max_ground_height", out.max_ground_height);
   p.get(ns + "/robot_height", out.robot_height);
   p.get(ns + "/max_inclination", out.max_inclination);
+  p.get(ns + "/max_step_height", out.max_step_height);
+  if (!std::isfinite(out.max_step_height) || out.max_step_height < 0) return false;
   p.get(ns + "/max_cross_slope", out.max_cross_slope);
   p.get(ns + "/max_footprint_tilt", out.max_footprint_tilt);
   p.get(ns + "/max_footprint_step", out.max_footprint_step);

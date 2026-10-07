@@ -99,12 +99,13 @@ std::vector<Scan> roomScans() {
 std::shared_ptr<PlannerNode> droneNode(bool mola = false) {
   auto node = makeNode("drone_request", kFrame, {
       rclcpp::Parameter("exploration_architecture", "v2"),
-      rclcpp::Parameter("map.backend", mola ? "mola_snapshot" : "cloud_octomap"),
+      rclcpp::Parameter("map.backend", "mola_snapshot"),
       rclcpp::Parameter("map.mola.peer_root", "/nonexistent/drone_plan_request"),
       rclcpp::Parameter("RobotParams.type", "kAerialRobot"),
       rclcpp::Parameter("viewpoint_selector.handover_distance_m", 4.9),
       rclcpp::Parameter("viewpoint_selector.v_max_mps", 1.0),
-      rclcpp::Parameter("viewpoint_selector.yaw_rate_max_rps", 1.0)});
+      rclcpp::Parameter("viewpoint_selector.yaw_rate_max_rps", 1.0)},
+      /*install_scene=*/!mola);
   PlannerNodeTestPeer::setAerialRobot(*node);
   PlannerNodeTestPeer::setFlightState(*node, "airborne");
   return node;
@@ -330,7 +331,7 @@ TEST_F(DronePlanRequest, RetiredExportCannotBecomeFarGoal) {
 
 namespace {
 // Controlled snapshots isolate export lifetime/revision rules from gain work;
-// connections still use the real observed OctoMap graph.
+// connections still use the observed native scene graph.
 SelectorFrontierSnapshot exportSnapshot() {
   SelectorFrontierSnapshot snapshot;
   snapshot.window = Eigen::AlignedBox3d(Eigen::Vector3d(-10, -10, -2), Eigen::Vector3d(10, 10, 6));

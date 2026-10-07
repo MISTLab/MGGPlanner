@@ -414,7 +414,21 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       }
       if (verdict == GroundVerdict::kAdmitted) {
         const Eigen::Vector3d size = robot_params_.getPlanningSize();
-        const double low = checked.ground_z + 0.5 * resolution_ + 1e-6;
+        // Terrain support may report its measured surface rather than the
+        // occupied voxel center. Keep the old exclusion of that support
+        // voxel; a lower measured height must not label the floor itself
+        // as an overhang. Physical body certificates still check all voxels.
+        double support_top = checked.ground_z + 0.5 * resolution_;
+        if (!checked.standing) {
+          Eigen::Vector3d support_voxel;
+          if (map_.getRayStatus(
+                  {xy.x(), xy.y(), checked.ground_z + 1e-6},
+                  {xy.x(), xy.y(), checked.ground_z - resolution_},
+                  false, support_voxel) == VoxelStatus::kOccupied)
+            support_top = std::max(support_top,
+                                    support_voxel.z() + 0.5 * resolution_);
+        }
+        const double low = support_top + 1e-6;
         const double high = checked.ground_z + std::max(size.z(),
             planning_.max_ground_height + robot_params_.center_offset.z() + size.z() / 2);
         // The costmap carries terrain per column; Nav2 applies its own

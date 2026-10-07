@@ -29,6 +29,7 @@ class ParamFixture : public ::testing::Test {
         {"PlanningParams.type", std::string("kAdaptiveExploration")},
         {"PlanningParams.viewpoint_clearance_margin", 0.15},
         {"PlanningParams.aerial_viewpoint_clearance_margin", 0.8},
+        {"PlanningParams.max_step_height", 0.15},
         {"PlanningParams.max_cross_slope", 0.1745},
         {"PlanningParams.max_footprint_tilt", 0.3491},
         {"PlanningParams.max_footprint_step", 0.12},
@@ -195,6 +196,7 @@ TEST_F(ParamFixture, LoadsPlanningParams) {
   EXPECT_EQ(params.type, mgg::PlanningModeType::kAdaptiveExploration);
   EXPECT_DOUBLE_EQ(params.viewpoint_clearance_margin, 0.15);
   EXPECT_DOUBLE_EQ(params.aerial_viewpoint_clearance_margin, 0.8);
+  EXPECT_DOUBLE_EQ(params.max_step_height, 0.15);
   EXPECT_DOUBLE_EQ(params.max_cross_slope, 0.1745);
   EXPECT_DOUBLE_EQ(params.max_footprint_tilt, 0.3491);
   EXPECT_DOUBLE_EQ(params.max_footprint_step, 0.12);
@@ -215,6 +217,28 @@ TEST_F(ParamFixture, LoadsPlanningParams) {
   EXPECT_DOUBLE_EQ(params.no_go_radius_m, 2.0);
   // Absent from the overrides, so the struct default survives.
   EXPECT_DOUBLE_EQ(params.v_max, 0.2);
+}
+
+TEST_F(ParamFixture, RejectsInvalidStepHeight) {
+  for (double value : {-0.1, std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::quiet_NaN()}) {
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({{"PlanningParams.max_step_height", value}});
+    options.automatically_declare_parameters_from_overrides(true);
+    auto node = std::make_shared<rclcpp::Node>("invalid_step_height", options);
+    ParamLoader loader(node.get());
+    mgg::PlanningParams params;
+    EXPECT_FALSE(mgg_ros::loadPlanningParams(loader, "PlanningParams", params));
+  }
+}
+
+TEST_F(ParamFixture, AbsentStepHeightPreservesDefault) {
+  auto node = std::make_shared<rclcpp::Node>("step_height_default");
+  ParamLoader loader(node.get());
+  mgg::PlanningParams params;
+  const double expected = params.max_step_height;
+  ASSERT_TRUE(mgg_ros::loadPlanningParams(loader, "PlanningParams", params));
+  EXPECT_DOUBLE_EQ(params.max_step_height, expected);
 }
 
 TEST_F(ParamFixture, LoadsRobotParams) {

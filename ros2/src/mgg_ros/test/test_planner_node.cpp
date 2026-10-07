@@ -2361,7 +2361,7 @@ namespace {
 
 std::shared_ptr<PlannerNode> makeNode(
     const std::string& name, const std::string& frame = "world",
-    std::vector<rclcpp::Parameter> extra = {}) {
+    std::vector<rclcpp::Parameter> extra = {}, bool install_scene = true) {
   rclcpp::NodeOptions options;
   options.arguments({"--ros-args", "-r", "__node:=" + name});
   std::vector<rclcpp::Parameter> parameters{
@@ -2375,7 +2375,7 @@ std::shared_ptr<PlannerNode> makeNode(
   // As mggplanner_node does: the nested PlanningParams are read undeclared.
   options.automatically_declare_parameters_from_overrides(true);
   auto node = std::make_shared<PlannerNode>(options);
-  PlannerNodeTestPeer::installSceneMap(*node);
+  if (install_scene) PlannerNodeTestPeer::installSceneMap(*node);
   PlannerNodeTestPeer::configureGroundRobot(*node);
   return node;
 }

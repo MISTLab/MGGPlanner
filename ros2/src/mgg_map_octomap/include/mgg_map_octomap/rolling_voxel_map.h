@@ -6,7 +6,8 @@
 // the world-anchored grid (mgg::keyOf), so they survive scrolling.
 //
 // Every mutating call returns the MapChange it made: the regions whose
-// ternary state changed, plus the slabs evicted from and entering the window
+// ternary state or measured support height changed, plus the slabs evicted
+// from and entering the window
 // on a scroll. The revision changes only with such a change. There are no
 // per-consumer cursors: the driver hands each consumer the MapChange of the
 // call it made.
@@ -86,6 +87,13 @@ class RollingVoxelMap : public MapInterface {
                            const Eigen::Vector3d& voxel_to_test,
                            bool stop_at_unknown_voxel,
                            Eigen::Vector3d& end_voxel) const override;
+  /// Same occupied voxel as getRayStatus, with its highest measured return
+  /// height instead of its quantized center. Ordinary collision queries keep
+  /// their conservative whole-voxel semantics.
+  VoxelStatus getGroundRayStatus(const Eigen::Vector3d& view_point,
+                                 const Eigen::Vector3d& voxel_to_test,
+                                 bool stop_at_unknown_voxel,
+                                 Eigen::Vector3d& end_voxel) const override;
   /// Any occupied voxel the closed box touches: kOccupied; otherwise, with
   /// `stop_at_unknown_voxel`, any unknown one: kUnknown.
   VoxelStatus getBoxStatus(const Eigen::Vector3d& center,
@@ -160,6 +168,10 @@ class RollingVoxelMap : public MapInterface {
   std::uint64_t revision_ = 0;
   std::vector<float> log_odds_;
   std::vector<VoxelStatus> status_;
+  /// Highest observed return while this voxel remains occupied. Cleared
+  /// with occupancy, reset, and scrolling; height changes invalidate users.
+  std::vector<double> surface_max_z_;
+  std::vector<double> scan_surface_max_z_;
   /// Per-scan scratch: 0 untouched, 1 miss, 2 hit; reset after each scan.
   std::vector<std::uint8_t> scan_mark_;
   std::vector<std::pair<std::size_t, VoxelKey>> scan_touched_;

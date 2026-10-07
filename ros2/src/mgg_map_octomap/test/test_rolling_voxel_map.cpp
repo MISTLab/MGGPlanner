@@ -511,3 +511,158 @@ TEST(RollingVoxelMap, ScanInsertionKeepsNearPlaneEndpointCleanup) {
 
 
 }  // namespace
+
+// Reproduces the recorded robot2 departure: a slightly lower support return
+// quantizes one cell below surrounding floor, lowering the projected body
+// until its conservative sweep touches the surrounding floor voxel.
+#include "mgg_core/departure.h"
+#include "mgg_core/ground_projection.h"
+TEST(RollingVoxelMap, MeasuredSupportAvoidsQuantizedFloorContact) {
+  mgg::RollingVoxelMap map(mgg::RollingWindowParams{});
+  const Eigen::Vector3d robot(.1, .1, .3);
+  for (int x = -3; x <= 3; ++x)
+    for (int y = -3; y <= 3; ++y) {
+      const double height = x == 0 && y == 0 ? -.201 : -.159;
+      const Eigen::Vector3d hit(.2*x+.1, .2*y+.1, height);
+      map.insertScan({hit}, {hit.x(), hit.y(), 2.1}, robot);
+    }
+  mgg::PlanningParams params;
+  params.max_ground_height = .4475;
+  mgg::GroundProjection ground(map, params);
+  Eigen::Vector3d point(.1, .1, .3475);
+  mgg::VoxelStatus status;
+  const double below = ground.projectSample(point, status);
+  ASSERT_EQ(status, mgg::VoxelStatus::kOccupied);
+  point.z() -= below - params.max_ground_height;
+  EXPECT_NEAR(point.z(), -.201 + .4475, 1e-9);
+  mgg::OrientedBox body;
+  body.heading = 0;
+  body.size = {.662, .63, .295};
+  // Unknown air remains permitted only in this isolated body-occupancy test.
+  // Occupied cells, including the surrounding floor, remain conservative.
+  EXPECT_EQ(mgg::orientedBoxPathStatus(map, point, point, body, false, nullptr),
+            mgg::VoxelStatus::kFree);
+  const Eigen::Vector3d obstacle(.3, .1, .25);
+  map.insertScan({obstacle}, {.3, .1, 2.1}, robot);
+  EXPECT_EQ(mgg::orientedBoxPathStatus(map, point, point, body, false, nullptr),
+            mgg::VoxelStatus::kOccupied);
+}
+
+TEST(RollingVoxelMap, MeasuredSurfaceMaxInvalidatesWithoutChangingOccupancy) {
+  for (bool reverse : {false, true}) {
+    mgg::RollingVoxelMap map(mgg::RollingWindowParams{});
+    const Eigen::Vector3d origin(.1, .1, 1.1);
+    const Eigen::Vector3d low(.1, .1, .21), high(.1, .1, .36);
+    auto points = std::vector<Eigen::Vector3d>{low, high, low};
+    if (reverse) std::reverse(points.begin(), points.end());
+    map.insertScan(points, origin, origin);
+    Eigen::Vector3d hit, ordinary;
+    ASSERT_EQ(map.getGroundRayStatus(origin, {.1, .1, -1}, false, hit),
+              mgg::VoxelStatus::kOccupied);
+    EXPECT_DOUBLE_EQ(hit.z(), .36);
+    ASSERT_EQ(map.getRayStatus(origin, {.1, .1, -1}, false, ordinary),
+              mgg::VoxelStatus::kOccupied);
+    EXPECT_NEAR(ordinary.z(), .3, 1e-12);
+    const auto revision = map.revision();
+    const auto changed = map.insertScan({{.1, .1, .38}}, origin, origin);
+    EXPECT_GT(changed.revision, revision);
+    EXPECT_TRUE(mgg::changeReaches(changed, probe(high)));
+    EXPECT_EQ(map.getVoxelStatus(low), mgg::VoxelStatus::kOccupied);
+    ASSERT_EQ(map.getGroundRayStatus(origin, {.1, .1, -1}, false, hit),
+              mgg::VoxelStatus::kOccupied);
+    EXPECT_DOUBLE_EQ(hit.z(), .38);
+    const auto after = map.revision();
+    map.insertScan({low}, origin, origin);
+    EXPECT_EQ(map.revision(), after);
+    map.getGroundRayStatus(origin, {.1, .1, -1}, false, hit);
+    EXPECT_DOUBLE_EQ(hit.z(), .38);
+    // Conservative occupied lifetime ends only when misses clear the cell.
+    for (int i = 0; i < 20; ++i)
+      map.insertScan({{.1, .1, -.9}}, origin, origin);
+    ASSERT_EQ(map.getVoxelStatus(low), mgg::VoxelStatus::kFree);
+    map.insertScan({low}, origin, origin);
+    map.getGroundRayStatus(origin, {.1, .1, -1}, false, hit);
+    EXPECT_DOUBLE_EQ(hit.z(), .21);
+  }
+}
+
+TEST(RollingVoxelMap, MeasuredSurfaceFollowsResetAndScrollAndUnknownContract) {
+  mgg::RollingWindowParams params;
+  params.window_size_m = {2, 2, 2};
+  mgg::RollingVoxelMap map(params);
+  const Eigen::Vector3d robot(.1, .1, .1), origin(.1, .1, .8);
+  const Eigen::Vector3d high(.1, .1, .36), low(.1, .1, .21);
+  Eigen::Vector3d hit, ordinary;
+  map.insertScan({high}, origin, robot);
+  map.recenter({.3, .1, .1});
+  map.getGroundRayStatus(origin, {.1, .1, -.8}, false, hit);
+  EXPECT_DOUBLE_EQ(hit.z(), .36);
+  EXPECT_EQ(map.getGroundRayStatus({.1, .1, 1.5}, {.1, .1, -.8}, true, hit),
+            map.getRayStatus({.1, .1, 1.5}, {.1, .1, -.8}, true, ordinary));
+  EXPECT_TRUE(hit.isApprox(ordinary));
+  map.recenter({3.1, .1, .1});
+  map.recenter(robot);
+  EXPECT_EQ(map.getVoxelStatus(high), mgg::VoxelStatus::kUnknown);
+  map.insertScan({low}, origin, robot);
+  map.getGroundRayStatus(origin, {.1, .1, -.8}, false, hit);
+  EXPECT_DOUBLE_EQ(hit.z(), .21);
+  map.reset(robot);
+  EXPECT_EQ(map.getVoxelStatus(low), mgg::VoxelStatus::kUnknown);
+  map.insertScan({high}, origin, robot);
+  map.resetMap();
+  map.insertScan({low}, origin, robot);
+  map.getGroundRayStatus(origin, {.1, .1, -.8}, false, hit);
+  EXPECT_DOUBLE_EQ(hit.z(), .21);
+}
+
+#include "mgg_core/ground_layer.h"
+TEST(RollingVoxelMap, MeasuredSupportTerrainBandKeepsFloorAndRefusesOverhang) {
+  mgg::RollingVoxelMap map(mgg::RollingWindowParams{});
+  const Eigen::Vector3d anchor(.1, .1, .2885);
+  for (int x = -4; x <= 4; ++x)
+    for (int y = -4; y <= 4; ++y) {
+      const Eigen::Vector3d hit(.2*x+.1, .2*y+.1, -.159);
+      map.insertScan({hit}, {hit.x(), hit.y(), 2.1}, anchor);
+    }
+  mgg::PlanningParams planning;
+  planning.max_ground_height = .4475;
+  planning.max_step_height = .08;
+  planning.max_inclination = .47123;
+  mgg::RobotParams robot;
+  robot.size = {.612, .58, .245};
+  robot.size_extension = {.05, .05, .05};
+  mgg::GroundLayer layer(map, planning, robot);
+  layer.reset(anchor, -.159);
+  layer.recheck(std::chrono::steady_clock::now()+std::chrono::seconds(5));
+  EXPECT_EQ(layer.verdict(anchor.head<2>()), mgg::GroundVerdict::kAdmitted);
+  const auto change = map.insertScan({{.1, .1, .25}}, {.1, .1, 2.1}, anchor);
+  layer.withdraw(change);
+  layer.recheck(std::chrono::steady_clock::now()+std::chrono::seconds(5));
+  EXPECT_EQ(layer.verdict(anchor.head<2>()), mgg::GroundVerdict::kRefusedOverhang);
+}
+
+TEST(RollingVoxelMap, MeasuredSupportTerrainKeepsStepAndUnknownRefusals) {
+  for (bool unknown_band : {false, true}) {
+    SCOPED_TRACE(unknown_band);
+    mgg::RollingVoxelMap map(mgg::RollingWindowParams{});
+    const Eigen::Vector3d anchor(.1, .1, .2885);
+    for (int x = -4; x <= 4; ++x)
+      for (int y = -4; y <= 4; ++y) {
+        const double floor = !unknown_band && x >= 2 ? .35 : -.159;
+        const Eigen::Vector3d hit(.2*x+.1, .2*y+.1, floor);
+        map.insertScan({hit}, {hit.x(), hit.y(), unknown_band ? .01 : 2.1}, anchor);
+      }
+    mgg::PlanningParams planning;
+    planning.max_ground_height = .4475;
+    planning.max_step_height = .08;
+    planning.max_inclination = .47123;
+    mgg::RobotParams robot;
+    robot.size = {.612, .58, .245};
+    robot.size_extension = {.05, .05, .05};
+    mgg::GroundLayer layer(map, planning, robot);
+    layer.reset(anchor, -.159);
+    layer.recheck(std::chrono::steady_clock::now()+std::chrono::seconds(5));
+    EXPECT_EQ(layer.verdict({.3, .1}), unknown_band
+        ? mgg::GroundVerdict::kUnknown : mgg::GroundVerdict::kRefusedStepGrade);
+  }
+}

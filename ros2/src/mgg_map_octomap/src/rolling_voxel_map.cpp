@@ -62,6 +62,8 @@ RollingVoxelMap::RollingVoxelMap(const RollingWindowParams& params)
   const auto count = std::size_t(voxels);
   log_odds_.assign(count, 0.0f);
   status_.assign(count, VoxelStatus::kUnknown);
+  surface_max_z_.assign(count, -std::numeric_limits<double>::infinity());
+  scan_surface_max_z_.assign(count, -std::numeric_limits<double>::infinity());
   scan_mark_.assign(count, 0);
 }
 
@@ -133,11 +135,14 @@ Eigen::Vector3d RollingVoxelMap::centerOf(const VoxelKey& key) const {
 void RollingVoxelMap::clearCell(std::size_t s) {
   log_odds_[s] = 0.0f;
   status_[s] = VoxelStatus::kUnknown;
+  surface_max_z_[s] = -std::numeric_limits<double>::infinity();
 }
 
 void RollingVoxelMap::clearAll() {
   std::fill(log_odds_.begin(), log_odds_.end(), 0.0f);
   std::fill(status_.begin(), status_.end(), VoxelStatus::kUnknown);
+  std::fill(surface_max_z_.begin(), surface_max_z_.end(),
+            -std::numeric_limits<double>::infinity());
 }
 
 // ------------------------------------------------------------ mutation
@@ -237,7 +242,8 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
       positiveMod(origin_.x, dims_[0]), positiveMod(origin_.y, dims_[1]),
       positiveMod(origin_.z, dims_[2])};
   const auto mark = [&](std::int64_t x, std::int64_t y, std::int64_t z,
-                        std::uint8_t what) {
+                        std::uint8_t what,
+                        double hit_z = -std::numeric_limits<double>::infinity()) {
     // Both callers supply in-window cells: relative index plus origin's
     // residue spans less than two periods, so one subtraction wraps it.
     const auto wrap = [](std::int64_t index, std::int64_t count) {
@@ -247,10 +253,14 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
         (wrap(x - origin_.x + ring_origin[0], dims_[0]) * dims_[1] +
          wrap(y - origin_.y + ring_origin[1], dims_[1])) * dims_[2] +
         wrap(z - origin_.z + ring_origin[2], dims_[2]));
-    if (scan_mark_[s] == kUntouched)
+    if (scan_mark_[s] == kUntouched) {
       scan_touched_.emplace_back(
           s, VoxelKey{std::int32_t(x), std::int32_t(y), std::int32_t(z)});
+      scan_surface_max_z_[s] = -std::numeric_limits<double>::infinity();
+    }
     scan_mark_[s] = std::max(scan_mark_[s], what);
+    if (what == kHit)
+      scan_surface_max_z_[s] = std::max(scan_surface_max_z_[s], hit_z);
   };
   for (const Eigen::Vector3d& point : points) {
     if (!point.allFinite()) continue;
@@ -275,7 +285,7 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     // The return's voxel as point queries resolve it: a return on the
     // window's max face belongs to its last voxel.
     VoxelKey k;
-    if (hit && cellOf(end, k)) mark(k.x, k.y, k.z, kHit);
+    if (hit && cellOf(end, k)) mark(k.x, k.y, k.z, kHit, end.z());
   }
 
   // Each touched voxel is updated once; a hit anywhere in the scan wins.
@@ -293,7 +303,14 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     log_odds_[s] = value;
     const VoxelStatus now =
         value >= kLogOccupied ? VoxelStatus::kOccupied : VoxelStatus::kFree;
-    if (now == status_[s]) continue;
+    double surface = surface_max_z_[s];
+    if (now != VoxelStatus::kOccupied)
+      surface = -std::numeric_limits<double>::infinity();
+    else if (what == kHit)
+      surface = std::max(surface, scan_surface_max_z_[s]);
+    const bool changed_surface = surface != surface_max_z_[s];
+    surface_max_z_[s] = surface;
+    if (now == status_[s] && !changed_surface) continue;
     status_[s] = now;
     const Eigen::Vector3d lo =
         resolution_ * Eigen::Vector3d(double(key.x), double(key.y), double(key.z));
@@ -367,6 +384,18 @@ VoxelStatus RollingVoxelMap::getRayStatus(const Eigen::Vector3d& a,
     return VoxelStatus::kUnknown;
   }
   return out;
+}
+
+VoxelStatus RollingVoxelMap::getGroundRayStatus(
+    const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+    bool stop_at_unknown, Eigen::Vector3d& end) const {
+  const VoxelStatus result = getRayStatus(a, b, stop_at_unknown, end);
+  VoxelKey key;
+  if (result == VoxelStatus::kOccupied && cellOf(end, key)) {
+    const double surface = surface_max_z_[slot(key.x, key.y, key.z)];
+    if (std::isfinite(surface)) end.z() = surface;
+  }
+  return result;
 }
 
 VoxelStatus RollingVoxelMap::box(const Eigen::Vector3d& c,
