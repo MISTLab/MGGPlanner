@@ -978,3 +978,101 @@ TEST(LocalPlanningCore, MapChangeWithdrawsAPathAfterTheDiskMoved) {
   EXPECT_EQ(invalidations.back().reason,
             "map change withdrew the path's certification");
 }
+
+TEST(LocalPlanningCore, RetriesOnceAfterInterruptedGroundRepairWithTheSameMap) {
+  auto params = mgg_test::sceneParams();
+  params.window.window_size_m = {6, 6, 3};
+  params.ground_recheck_s = 0;  // Observe the map, leaving ground work pending.
+  LocalPlanningCore core(params);
+  const mgg_test::Corridor corridor;
+  const StateVec base = basePose(.1, .1);
+  observe(core, corridor, base);
+  ASSERT_GT(core.ground().pendingCount(), 0);
+  ASSERT_TRUE(core.setMode(follow("retry", "goal", drivingPoint(1.5, .1))).accepted);
+  core.setGroundRecheckBudget(5);
+  const auto revision = core.map().revision();
+  std::size_t checkpoints = 0;
+  LocalPlanResult result;
+  {
+    // Interrupt exactly the first repair checkpoint. GroundLayer's catch
+    // sees cancellation cleared, leaving pending work for this same cycle.
+    // No sleep, timing threshold, scan arrival or changed map is involved.
+    PlanningCancellationScope once([&] { return checkpoints++ == 0; });
+    result = core.plan(soon(5));
+  }
+  ASSERT_GT(checkpoints, 1u);
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_TRUE(result.path->reaches_goal);
+  EXPECT_EQ(result.path->map_revision, revision);
+  EXPECT_EQ(core.map().revision(), revision);
+  EXPECT_EQ(core.executingSequenceId(), result.path->sequence_id);
+  EXPECT_TRUE(core.takeInvalidations().empty());
+}
+
+TEST(LocalPlanningCore, GroundRetryRequiresBudgetTargetAndUnexpiredDeadline) {
+  enum Case { kZeroBudget, kMissingTarget, kExpiredDeadline };
+  for (const auto scenario : {kZeroBudget, kMissingTarget, kExpiredDeadline}) {
+    SCOPED_TRACE(scenario);
+    auto params = mgg_test::sceneParams();
+    params.window.window_size_m = {6, 6, 3};
+    params.ground_recheck_s = 0;
+    LocalPlanningCore core(params);
+    const mgg_test::Corridor corridor;
+    observe(core, corridor, basePose(.1, .1));
+    const int pending = core.ground().pendingCount();
+    ASSERT_GT(pending, 0);
+    auto request = follow("no_retry", "goal", drivingPoint(1.5, .1));
+    if (scenario == kMissingTarget) request.mode = LocalMode::kExplore;
+    ASSERT_TRUE(core.setMode(request).accepted);
+    if (scenario != kZeroBudget) core.setGroundRecheckBudget(5);
+    const auto revision = core.map().revision();
+    std::size_t checkpoints = 0;
+    LocalPlanResult result;
+    {
+      // The missing-target case has time and budget, but its initial repair
+      // is interrupted. Neither of the other cases can start repair at all.
+      PlanningCancellationScope once([&] { return checkpoints++ == 0; });
+      result = core.plan(scenario == kExpiredDeadline
+                            ? std::chrono::steady_clock::time_point::min()
+                            : soon(5));
+    }
+    EXPECT_FALSE(result.path);
+    EXPECT_FALSE(result.checks_complete);
+    EXPECT_EQ(core.ground().pendingCount(), pending);
+    EXPECT_EQ(core.map().revision(), revision);
+    EXPECT_EQ(core.executingSequenceId(), 0u);
+  }
+}
+
+TEST(LocalPlanningCore, CancelledParentSkipsGroundRetryWithoutThrowing) {
+  auto params = mgg_test::sceneParams();
+  params.window.window_size_m = {6, 6, 3};
+  params.ground_recheck_s = 0;
+  LocalPlanningCore core(params);
+  const mgg_test::Corridor corridor;
+  observe(core, corridor, basePose(.1, .1));
+  const int pending = core.ground().pendingCount();
+  ASSERT_GT(pending, 0);
+  ASSERT_TRUE(core.setMode(follow("cancelled", "goal", drivingPoint(1.5, .1))).accepted);
+  core.setGroundRecheckBudget(5);
+  const auto revision = core.map().revision();
+  const auto* original_token = planning_cancelled;
+  std::size_t calls = 0;
+  LocalPlanResult result;
+  {
+    // Interrupt initial repair, then let its catch return pending work.
+    // Cancellation becomes sticky before a retry can start. A repair retry
+    // would propagate PlanningInterrupted instead of returning no path.
+    PlanningCancellationScope cancellation([&] { return ++calls != 2; });
+    const auto* caller_token = planning_cancelled;
+    EXPECT_NO_THROW(result = core.plan(soon(5)));
+    EXPECT_EQ(planning_cancelled, caller_token);
+  }
+  EXPECT_EQ(planning_cancelled, original_token);
+  EXPECT_GE(calls, 3u);
+  EXPECT_FALSE(result.path);
+  EXPECT_EQ(core.ground().pendingCount(), pending);
+  EXPECT_EQ(core.map().revision(), revision);
+  EXPECT_EQ(core.executingSequenceId(), 0u);
+  EXPECT_TRUE(core.takeInvalidations().empty());
+}

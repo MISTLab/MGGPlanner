@@ -17,6 +17,42 @@ Clock::time_point after(double seconds) {
                             std::chrono::duration<double>(seconds));
 }
 
+// A bounded repair retry is still one planning cycle. Count work from both
+// searches, including the optional inclusive geometry diagnostics. finish()
+// recomputes the disjoint residual from the complete cycle wall time.
+void accumulateProfile(LocalPlanProfile& total, const LocalPlanProfile& first) {
+  for (const auto member : {&LocalPlanProfile::ground_ms,
+       &LocalPlanProfile::lattice_ms, &LocalPlanProfile::dijkstra_ms,
+       &LocalPlanProfile::certification_ms, &LocalPlanProfile::other_ms})
+    total.*member += first.*member;
+  for (const auto member : {&LocalPlanProfile::lattice_vertices,
+       &LocalPlanProfile::lattice_edges, &LocalPlanProfile::certification_calls,
+       &LocalPlanProfile::certification_poses})
+    total.*member += first.*member;
+  total.grid_profile_enabled |= first.grid_profile_enabled;
+  const auto add = [](ProfileCounter& into, const ProfileCounter& from) {
+    into.calls += from.calls;
+    into.ns += from.ns;
+  };
+  for (const auto member : {&LocalPlanProfile::grid_build_total,
+       &LocalPlanProfile::grid_goal_link_total, &LocalPlanProfile::edge_admissibility,
+       &LocalPlanProfile::edge_pending_queries, &LocalPlanProfile::edge_refused_footprints})
+    add(total.*member, first.*member);
+  for (const auto member : {&PlanProfile::projection, &PlanProfile::ground_rays,
+       &PlanProfile::edge_checks, &PlanProfile::body_sweeps, &PlanProfile::cross_slope,
+       &PlanProfile::footprint, &PlanProfile::ground_ahead, &PlanProfile::clearance,
+       &PlanProfile::cell_prechecks, &PlanProfile::lattice, &PlanProfile::goal_link,
+       &PlanProfile::search, &PlanProfile::shortcut})
+    add(total.grid_work.*member, first.grid_work.*member);
+  for (const auto member : {&PlanProfile::projection_cache_hits,
+       &PlanProfile::footprint_cache_hits, &PlanProfile::ground_ahead_cache_hits,
+       &PlanProfile::precheck_cache_hits, &PlanProfile::prefilter_rejects,
+       &PlanProfile::edge_cache_hits, &PlanProfile::retries, &PlanProfile::nudges,
+       &PlanProfile::alternate_parents})
+    total.grid_work.*member += first.grid_work.*member;
+  total.grid_work.budget_exhausted |= first.grid_work.budget_exhausted;
+}
+
 const LocalPlanningParams& validated(const LocalPlanningParams& params) {
   if (params.robot.type != RobotType::kGroundRobot)
     throw std::invalid_argument(
@@ -562,8 +598,25 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     in.progress_m = progressOn(executing_sequence_);
   }
   in.braking = braking_;
-  in.deadline = deadline;
+  // Both searches share the first search's absolute cap. A retry must not
+  // restart the planner's budget or alter the publication identity.
+  in.deadline = std::min(deadline, after(kLocalPlanningBudgetS));
   result = planner_.plan(in, MapChange{map_.revision(), {}, false});
+  if (!result.path && in.target && layer_.pendingCount() > 0 &&
+      Clock::now() < in.deadline &&
+      (!planning_cancelled || !(*planning_cancelled)())) {
+    const int pending_before = layer_.pendingCount();
+    const auto repair_start = Clock::now();
+    layer_.recheck(std::min(in.deadline, after(ground_recheck_s_)),
+                   commitmentDependencies());
+    ground_ms += std::chrono::duration<double, std::milli>(
+        Clock::now() - repair_start).count();
+    if (layer_.pendingCount() < pending_before && Clock::now() < in.deadline) {
+      const LocalPlanProfile first_profile = result.profile;
+      result = planner_.plan(in, MapChange{map_.revision(), {}, false});
+      accumulateProfile(result.profile, first_profile);
+    }
+  }
   if (result.path) {
     const std::uint64_t sequence = next_sequence_++;
     retained_[sequence] = Retained{*result.path, false, false, false, standing_};
