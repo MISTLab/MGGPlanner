@@ -312,7 +312,7 @@ class MolaMap : public MapInterface {
 
   MolaMapConfig config_;
   mutable std::mutex request_mutex_;
-  std::condition_variable request_ready_;
+  mutable std::condition_variable request_ready_;
   std::unique_ptr<PendingRequest> pending_;
   std::uint64_t generation_ = 0;
   bool stopping_ = false;

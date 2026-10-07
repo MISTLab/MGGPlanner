@@ -683,7 +683,16 @@ std::shared_ptr<const MolaMap::Snapshot> MolaMap::load(
       }
       if (Clock::now() + kCoherenceRetryInterval >= deadline) throw;
       race_seen = race.what();
-      std::this_thread::sleep_for(kCoherenceRetryInterval);
+      // A new authority should not wait for the old publication's retry
+      // timer. Equivalent heartbeats do not extend or interrupt that timer.
+      std::unique_lock<std::mutex> lock(request_mutex_);
+      if (request_ready_.wait_for(lock, kCoherenceRetryInterval, [&] {
+            return stopping_ ||
+                (pending.generation != generation_ &&
+                 (!pending_ || !sameIdentity(pending_->request, pending.request) ||
+                  !sameTransform(pending_->request, pending.request)));
+          }))
+        throw SupersededLoad{};
     } catch (const DeadlineExceeded&) {
       // The budget went to waiting out a race that never resolved; report the
       // race, not a slow read, so the predecessor is retained rather than
