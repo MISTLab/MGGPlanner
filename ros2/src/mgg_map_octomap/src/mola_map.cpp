@@ -65,6 +65,9 @@ bool isDigest(const std::string& value) {
 struct CoherenceRace : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+// An obsolete coherence retry is discarded; the existing worker immediately
+// takes the queued authority request. It does not invalidate its predecessor.
+struct SupersededLoad {};
 // Thrown when the load budget runs out; load() reports it as the race that
 // consumed the budget when one was seen.
 struct DeadlineExceeded : std::runtime_error {
@@ -638,6 +641,8 @@ void MolaMap::workerLoop() {
         active_generation_.fetch_add(1, std::memory_order_release);
       std::lock_guard<std::mutex> error_lock(error_mutex_);
       last_error_.clear();
+    } catch (const SupersededLoad&) {
+      continue;
     } catch (const CoherenceRace& race) {
       retainPredecessorOrFail(*pending, race.what());
     } catch (const std::exception& error) {
@@ -666,6 +671,16 @@ std::shared_ptr<const MolaMap::Snapshot> MolaMap::load(
     try {
       return loadOnce(pending, deadline);
     } catch (const CoherenceRace& race) {
+      {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        // A publication that has advanced past this identity cannot become
+        // coherent by repeatedly rereading it. Equivalent heartbeats keep
+        // the same attempt, so normal validation cannot be starved by them.
+        if (pending.generation != generation_ &&
+            (!pending_ || !sameIdentity(pending_->request, pending.request) ||
+             !sameTransform(pending_->request, pending.request)))
+          throw SupersededLoad{};
+      }
       if (Clock::now() + kCoherenceRetryInterval >= deadline) throw;
       race_seen = race.what();
       std::this_thread::sleep_for(kCoherenceRetryInterval);
