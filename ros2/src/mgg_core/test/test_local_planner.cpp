@@ -835,6 +835,25 @@ TEST(LocalPlanner, DijkstraUsesGlobalRouteToGoAwayFromFinalGoal) {
   EXPECT_FALSE(result.path->reaches_goal);
 }
 
+TEST(LocalPlanner, HomewardProgressIgnoresNewReturnBreadcrumbs) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(-30, 0, .5);
+  // Reversing actual history puts the previous return position and turnaround
+  // ahead of the original outbound trail. Following that prefix would undo
+  // the return already made; the earlier homeward point is still in-window.
+  in.coarse_route = {{0, 0, .5}, {1, 0, .5}, {4, 0, .5},
+                     {-6, 0, .5}, {-12, 0, .5}, {-30, 0, .5}};
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_LT(result.path->poses.back().x(), -5.5);
+  EXPECT_LT((result.path->poses.back().head<3>() - *in.target).norm(),
+            (in.pose.head<3>() - *in.target).norm());
+  EXPECT_FALSE(result.path->reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
+}
+
 TEST(LocalPlanner, DijkstraMissingTargetWaitsForGuidanceWithoutGainScoring) {
   mgg_test::LocalScene s;
   s.map.interior_unknown = true;
@@ -1042,4 +1061,58 @@ TEST(LocalPlanner, DepartureAvoidsAnUnobservedPatchAtTheStandingDiskEdge) {
   EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
   EXPECT_TRUE(std::any_of(result.path->poses.begin(), result.path->poses.end(),
                          [](const StateVec& p) { return p.y() < 1.9; }));
+}
+
+TEST(LocalPlanner, StoppedObsoleteHairpinRestartsWithoutDroppingMovingCommitment) {
+  mgg_test::LocalScene s;
+  s.planning.v_max = 0.6;  // Deployed ground cruise commitment, not fixture default0.2.
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(-4, 0, 0.5);
+  LocalPathPlan old;
+  old.session_id = in.session_id;
+  old.request_id = in.request_id;
+  old.epoch = in.epoch;
+  old.sequence_id = 1;
+  old.commit_length_m = 1.5;
+  for (double x : {0., .1, .2, .3, .4}) {
+    old.poses.emplace_back(x, 0, .5, 0);
+    old.reverse.push_back(false);
+  }
+  for (double x : {.3, .2, .1, 0., -.1, -.2, -.3, -.4}) {
+    old.poses.emplace_back(x, 0, .5, M_PI);
+    old.reverse.push_back(false);
+  }
+  ASSERT_TRUE(planner.pathStillCertified(old, 0));
+  in.executing_path = old;
+  in.sequence_id = 2;
+  in.speed_mps = 0.3;
+  auto moving = planner.plan(in, {});
+  ASSERT_TRUE(moving.path) << moving.reason;
+  EXPECT_EQ(moving.path->kind, LocalPathKind::kExtend);
+  in.speed_mps = 0.01;
+  auto stopped = planner.plan(in, {});
+  ASSERT_TRUE(stopped.path) << stopped.reason;
+  EXPECT_EQ(stopped.path->kind, LocalPathKind::kBreak);
+  EXPECT_EQ(stopped.path->poses.front(), in.pose);
+  EXPECT_EQ(stopped.path->extends_sequence_id, old.sequence_id);
+  EXPECT_TRUE(planner.pathStillCertified(*stopped.path, 0));
+  for (const auto& pose : stopped.path->poses) EXPECT_LT(pose.x(), 0.3);
+  in.executing_path = stopped.path;
+  in.sequence_id = 3;
+  auto ordinary = planner.plan(in, {});
+  ASSERT_TRUE(ordinary.path) << ordinary.reason;
+  EXPECT_EQ(ordinary.path->kind, LocalPathKind::kExtend);
+
+  // A fresh search must never bypass pending terrain or a body obstruction.
+  in.executing_path = old;
+  s.layer.reset(in.pose.head<3>(), 1);
+  auto pending = planner.plan(in, {});
+  EXPECT_FALSE(pending.path);
+  EXPECT_EQ(pending.status, LocalStatus::kWaitingForMap);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  s.map.solids.emplace_back(Eigen::Vector3d(-0.6, -0.6, 0.2),
+                            Eigen::Vector3d(0.6, 0.6, 0.8));
+  auto unsafe = planner.plan(in, MapChange{2, {}, true});
+  EXPECT_FALSE(unsafe.path);
 }

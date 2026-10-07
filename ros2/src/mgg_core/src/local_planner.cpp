@@ -379,6 +379,26 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       if (!timed_certify(prefix, in.no_go_zones)) prefix = LocalPathPlan{};
     }
   }
+  // Match the measured stopped-speed definition used by exploration scoring.
+  constexpr double kStoppedSpeedMps = 0.05;
+  // A stopped executor can be trapped before an obsolete forward hairpin:
+  // its retained horizon goes out and comes back, while the target is now
+  // behind it. Keeping that loop prevents the controller from reaching the
+  // turn. Re-root only this stopped, doubled-back commitment. The ordinary
+  // fresh-root search still certifies every sweep and publishes BREAK, so
+  // the executor cancels/brakes before accepting the replacement.
+  if (in.target && std::abs(in.speed_mps) < kStoppedSpeedMps &&
+      prefix.poses.size() > 2 && !prefix.reverse.front()) {
+    const Eigen::Vector2d first =
+        (prefix.poses[1] - prefix.poses.front()).head<2>();
+    const Eigen::Vector2d remaining =
+        (prefix.poses.back() - prefix.poses.front()).head<2>();
+    const Eigen::Vector2d toward =
+        in.target->head<2>() - in.pose.head<2>();
+    if (first.squaredNorm() > 1e-12 && first.dot(remaining) < -1e-12 &&
+        first.dot(toward) < -1e-12)
+      prefix = LocalPathPlan{};
+  }
   bool search_complete = true;
   const double speed = std::abs(in.speed_mps);
   const double stopping =
