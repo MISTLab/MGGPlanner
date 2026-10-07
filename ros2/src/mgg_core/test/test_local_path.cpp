@@ -50,3 +50,48 @@ TEST(LocalPath, RemainingCommitmentEndsAtTheCommitment) {
   EXPECT_EQ(rest.poses.front(), path.poses[8]);
   EXPECT_EQ(rest.poses.back(), path.poses[9]);
 }
+
+TEST(LocalPath, PrefixIntersectionIncludesVerticesAndOverlap) {
+  LocalPathPlan prefix;
+  prefix.poses = {StateVec(0, 0, .5, 0), StateVec(1, 0, .5, 0),
+                  StateVec(1, 1, .5, 0)};
+  const auto edge = [&](double x1, double y1, double x2, double y2) {
+    return extensionCrossesPrefix(prefix, StateVec(x1, y1, .5, 0),
+                                 StateVec(x2, y2, .5, 0));
+  };
+  EXPECT_TRUE(edge(.5, 1, .5, -1));
+  EXPECT_TRUE(edge(.5, 1, .5, 0));
+  EXPECT_TRUE(edge(.5, 0, .5, -1));
+  EXPECT_TRUE(edge(.25, 0, .75, 0));
+  EXPECT_TRUE(edge(1, 1, 1, .5));
+  EXPECT_TRUE(edge(2, 1, 1, 1));
+  EXPECT_FALSE(edge(1, 1, 1, 2));
+  EXPECT_FALSE(edge(1, 1, 2, 1));
+  EXPECT_FALSE(edge(-.1, 1, -.1, -1));
+  EXPECT_FALSE(edge(1.1, 1, 1.1, -1));
+  EXPECT_FALSE(edge(-1, -.1, 2, -.1));
+}
+
+TEST(LocalPath, RecordedCommon19Extension53CrossesItsRetainedPrefix) {
+  LocalPathPlan prefix;
+  prefix.poses = {StateVec(1.9459999996245163, -0.46000002199908613, 0.8278409514910192, 0),
+                  StateVec(2.0527499996714518, -0.6525000192492003, 0.8301567637826786, 0),
+                  StateVec(2.11062499972621, -0.8770833493743335, 0.8334403423337784, 0),
+                  StateVec(2.0983333330899643, -0.6462963105549631, 0.8267441623670182, 0),
+                  StateVec(2.2557142855056838, -0.839682551904254, 0.8306253706052624, 0),
+                  StateVec(2.4130952379214032, -1.033068793253545, 0.8345065788435067, 0),
+                  StateVec(2.171785714129263, -1.0897619139281904, 0.8366208823486964, 0)};
+  EXPECT_TRUE(extensionCrossesPrefix(prefix,
+      StateVec(2.154607142716337, -0.8607857225353714, 0.8302762663771204, 0),
+      StateVec(2.1374285713034107, -0.6318095311425523, 0.8239316504055445, 0)));
+}
+
+TEST(LocalPath, TrailingDuplicatePrefixPoseStillAllowsDeparture) {
+  LocalPathPlan prefix;
+  prefix.poses = {StateVec(0, 0, .5, 0), StateVec(1, 0, .5, 0),
+                  StateVec(1, 0, .5, 0)};
+  EXPECT_FALSE(extensionCrossesPrefix(prefix, prefix.poses.back(), StateVec(2, 0, .5, 0)));
+  EXPECT_FALSE(extensionCrossesPrefix(prefix, prefix.poses.back(), StateVec(1, 1, .5, 0)));
+  EXPECT_TRUE(extensionCrossesPrefix(prefix, prefix.poses.back(), StateVec(.5, 0, .5, 0)));
+  EXPECT_TRUE(extensionCrossesPrefix(prefix, StateVec(.5, 1, .5, 0), StateVec(.5, -1, .5, 0)));
+}

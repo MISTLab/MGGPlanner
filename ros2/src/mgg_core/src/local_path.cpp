@@ -67,6 +67,42 @@ LocalPathPlan remainingCommitment(const LocalPathPlan& p, double progress) {
   return committedPrefix(p, progress,
                          std::max(0.0, p.commit_length_m - progress));
 }
+bool extensionCrossesPrefix(const LocalPathPlan& prefix,
+                            const StateVec& from, const StateVec& to) {
+  if (prefix.poses.size() < 2) return false;
+  const Eigen::Vector2d a = from.head<2>(), step = (to - from).head<2>();
+  const double length2 = step.squaredNorm();
+  if (length2 < 1e-18) return false;
+  const auto cross = [](const Eigen::Vector2d& u, const Eigen::Vector2d& v) {
+    return u.x() * v.y() - u.y() * v.x();
+  };
+  constexpr double epsilon = 1e-9;
+  // Repeated endpoint samples do not turn an ordinary departure into a revisit.
+  size_t last_edge = prefix.poses.size() - 1;
+  while (last_edge > 0 &&
+         (prefix.poses[last_edge] - prefix.poses[last_edge - 1]).head<2>().squaredNorm()
+             <= epsilon * epsilon) --last_edge;
+  for (size_t i = 1; i <= last_edge; ++i) {
+    const Eigen::Vector2d p = prefix.poses[i - 1].head<2>();
+    const Eigen::Vector2d side = (prefix.poses[i] - prefix.poses[i - 1]).head<2>();
+    const double denominator = cross(step, side);
+    const bool departure = i == last_edge &&
+        (a - prefix.poses.back().head<2>()).squaredNorm() <= epsilon * epsilon;
+    if (std::abs(denominator) > epsilon * std::sqrt(length2 * side.squaredNorm())) {
+      const double t = cross(p - a, side) / denominator;
+      const double u = cross(p - a, step) / denominator;
+      if (t >= -epsilon && t <= 1 + epsilon && u >= -epsilon && u <= 1 + epsilon &&
+          !(departure && t <= epsilon && u >= 1 - epsilon)) return true;
+    } else if (std::abs(cross(p - a, step)) <= epsilon * std::sqrt(length2)) {
+      const double first = (p - a).dot(step) / length2;
+      const double last = (p + side - a).dot(step) / length2;
+      const double low = std::max(0.0, std::min(first, last));
+      const double high = std::min(1.0, std::max(first, last));
+      if (low <= high + epsilon && !(departure && high <= epsilon)) return true;
+    }
+  }
+  return false;
+}
 LocalPathPlan splicePath(const LocalPathPlan& prefix,
                          const LocalPathPlan& extension) {
   if (prefix.poses.empty()) return extension;

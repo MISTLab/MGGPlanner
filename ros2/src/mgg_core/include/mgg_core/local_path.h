@@ -40,6 +40,10 @@ LocalPathPlan committedPrefix(const LocalPathPlan&, double progress_m,
 // What the executor may still drive of `path` without a newer one: from
 // progress_m to its commit_length_m (at least the segment it is on).
 LocalPathPlan remainingCommitment(const LocalPathPlan& path, double progress_m);
+// Whether a new XY edge revisits the retained prefix. Only departure from
+// its final endpoint is allowed; the rolling ground map has one floor.
+bool extensionCrossesPrefix(const LocalPathPlan& prefix,
+                            const StateVec& from, const StateVec& to);
 LocalPathPlan splicePath(const LocalPathPlan& prefix,
                          const LocalPathPlan& extension);
 }  // namespace mgg

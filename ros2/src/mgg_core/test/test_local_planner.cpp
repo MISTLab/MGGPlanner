@@ -1116,3 +1116,119 @@ TEST(LocalPlanner, StoppedObsoleteHairpinRestartsWithoutDroppingMovingCommitment
   auto unsafe = planner.plan(in, MapChange{2, {}, true});
   EXPECT_FALSE(unsafe.path);
 }
+
+TEST(LocalPlanner, ExtensionDoesNotCrossItsRetainedPrefix) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  LocalPathPlan parent;
+  parent.session_id = in.session_id;
+  parent.request_id = in.request_id;
+  parent.epoch = in.epoch;
+  parent.sequence_id = 50;
+  parent.poses = {StateVec(0, 0, .5, 0), StateVec(1, 0, .5, M_PI_2),
+                  StateVec(1, 1, .5, M_PI_2)};
+  parent.reverse.assign(parent.poses.size(), false);
+  parent.commit_length_m = 2;
+  parent.prefix_length = parent.poses.size();
+  in.executing_path = parent;
+  in.target = Eigen::Vector3d(.5, -2, .5);
+  in.sequence_id = 51;
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  const auto& path = *result.path;
+  ASSERT_EQ(path.kind, LocalPathKind::kExtend);
+  ASSERT_GE(path.poses.size(), parent.poses.size());
+  for (size_t i = 0; i < parent.poses.size(); ++i)
+    EXPECT_EQ(path.poses[i], parent.poses[i]);
+  // The first retained edge lies on y=0, x in [0,1]. The suffix must
+  // route around it, not cross it on the way to the target below it.
+  for (size_t i = parent.poses.size(); i < path.poses.size(); ++i) {
+    const auto& a = path.poses[i - 1];
+    const auto& b = path.poses[i];
+    if (std::min(a.y(), b.y()) <= 0 && std::max(a.y(), b.y()) >= 0 &&
+        std::abs(a.y() - b.y()) > 1e-9) {
+      const double x = a.x() + (b.x() - a.x()) * (-a.y()) / (b.y() - a.y());
+      EXPECT_TRUE(x < 0 || x > 1) << "suffix crosses retained prefix at " << x;
+    }
+  }
+  EXPECT_TRUE(path.reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(path, 0));
+}
+
+namespace {
+void expectStoppedPrefixReturn(bool bent) {
+    SCOPED_TRACE(bent);
+    mgg_test::LocalScene s;
+    s.planning.v_max = 0.6;
+    s.map.solids.emplace_back(Eigen::Vector3d(-8, -8, .1), Eigen::Vector3d(8, -.59, 2));
+    if (bent) {
+      s.map.solids.emplace_back(Eigen::Vector3d(-8, .59, .1), Eigen::Vector3d(.41, 8, 2));
+      s.map.solids.emplace_back(Eigen::Vector3d(1.59, -.59, .1), Eigen::Vector3d(8, 8, 2));
+    } else {
+      s.map.solids.emplace_back(Eigen::Vector3d(-8, .59, .1), Eigen::Vector3d(8, 8, 2));
+    }
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+    auto in = s.inputs();
+    in.target = Eigen::Vector3d(-2, 0, .5);
+    LocalPathPlan old;
+    old.session_id = in.session_id;
+    old.request_id = in.request_id;
+    old.epoch = in.epoch;
+    old.sequence_id = 1;
+    old.poses = {StateVec(0, 0, .5, 0), StateVec(.4, 0, .5, 0),
+                 StateVec(.8, 0, .5, 0), StateVec(1, 0, .5, 0)};
+    if (bent) {
+      old.poses.push_back(StateVec(1, .4, .5, M_PI/2));
+      old.poses.push_back(StateVec(1, .8, .5, M_PI/2));
+    }
+    old.reverse.assign(old.poses.size(), false);
+    old.commit_length_m = std::min(1.2, pathLength(old));
+    ASSERT_TRUE(planner.pathStillCertified(old, 0));
+    const auto retained = committedPrefix(old, 0, commitmentLength(.6, in.braking));
+    if (bent) {
+      // The actual return needs the corridor bend: a direct-line crossing
+      // heuristic would miss this constrained failure.
+      EXPECT_FALSE(extensionCrossesPrefix(retained, retained.poses.back(),
+                                          StateVec(-2, 0, .5, 0)));
+    }
+    in.executing_path = old;
+    in.sequence_id = 2;
+    in.speed_mps = .3;
+    const auto moving = planner.plan(in, {});
+    ASSERT_TRUE(moving.checks_complete) << moving.reason;
+    if (moving.path) {
+      EXPECT_EQ(moving.path->kind, LocalPathKind::kExtend);
+      const auto prefix = committedPrefix(old, 0, commitmentLength(.6, in.braking));
+      ASSERT_GE(moving.path->poses.size(), prefix.poses.size());
+      for (size_t i=0; i<prefix.poses.size(); ++i) EXPECT_EQ(moving.path->poses[i], prefix.poses[i]);
+    }
+    in.speed_mps = .01;
+    const auto stopped = planner.plan(in, {});
+    ASSERT_TRUE(stopped.path) << stopped.reason;
+    EXPECT_EQ(stopped.path->kind, LocalPathKind::kBreak);
+    EXPECT_EQ(stopped.path->poses.front(), in.pose);
+    EXPECT_EQ(stopped.path->extends_sequence_id, old.sequence_id);
+    EXPECT_TRUE(stopped.path->reaches_goal);
+    EXPECT_TRUE(planner.pathStillCertified(*stopped.path, 0));
+    expectProfilePartition(stopped);
+    EXPECT_GT(stopped.profile.lattice_vertices, 0u);
+    in.deadline = std::chrono::steady_clock::now();
+    const auto expired = planner.plan(in, {});
+    EXPECT_FALSE(expired.path);
+    EXPECT_FALSE(expired.checks_complete);
+    in.deadline = std::chrono::steady_clock::time_point::max();
+    s.layer.reset(in.pose.head<3>(), 1);
+    const auto pending = planner.plan(in, {});
+    EXPECT_FALSE(pending.path);
+    EXPECT_EQ(pending.status, LocalStatus::kWaitingForMap);
+
+}
+}  // namespace
+
+TEST(LocalPlanner, StraightPrefixReturnWaitsWhileMovingAndBreaksOnlyAtRest) {
+  expectStoppedPrefixReturn(false);
+}
+TEST(LocalPlanner, BentPrefixReturnWaitsWhileMovingAndBreaksOnlyAtRest) {
+  expectStoppedPrefixReturn(true);
+}

@@ -573,6 +573,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   options.deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(170));
   options.root_connection_radius_m = hanging_root
       ? std::max(0.6, standing_->radius) : 0.6;
+  bool prefix_rejected_edge = false;
   const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                 bool root_edge) -> std::optional<double> {
     PhaseTimer timer{profile.lattice_ms};
@@ -583,6 +584,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     ProfileScope lattice_time(in.profile_grid ? &profile.grid_work.lattice : nullptr);
     // Pending ground is never reusable merely because its old edge certificate
     // survived. The ground layer can withdraw descendants beyond changed voxels.
+    // Dijkstra starts at the retained endpoint. Prevent its new suffix
+    // from returning through that untravelled prefix and creating a loop.
+    if (extensionCrossesPrefix(prefix, from, to)) {
+      prefix_rejected_edge = true;
+      return std::nullopt;
+    }
     if (layer_.pending(dependency(from, to))) return std::nullopt;
     if (!localGridEdgeTraversable(ctx, from, to, root_edge)) return std::nullopt;
     if (root_edge) {
@@ -629,8 +636,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       std::chrono::duration<double, std::milli>(Clock::now() - search_started).count()
       - (profile.lattice_ms - geometry_before));
   search_complete = !lattice.hit_limit;
-  profile.lattice_vertices = lattice.settled_count;
-  profile.lattice_edges = lattice.admitted_edges;
+  profile.lattice_vertices += lattice.settled_count;
+  profile.lattice_edges += lattice.admitted_edges;
   if (in.profile_grid) profile.grid_work.budget_exhausted = lattice.hit_limit;
   auto room = cache_.turnRoom([&](const StateVec& p) {
     return roomToTurn(map_, robot_, planning_, p,
@@ -732,6 +739,17 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         break;
       }
     }
+  }
+  // The moving executor still owns its commitment. Once measured stopped,
+  // one fresh-root BREAK may replace a prefix that prevented extension.
+  // Reuse this cycle's absolute deadline and identity; no prefix on the
+  // second search means this branch cannot retry again.
+  if (prefix_rejected_edge && std::abs(in.speed_mps) < kStoppedSpeedMps &&
+      !lattice.hit_limit && layer_.pendingCount() == 0 && Clock::now() < deadline) {
+    auto stopped = in;
+    stopped.executing_invalid = true;
+    stopped.sequence_id = identity.sequence_id;
+    return search(stopped, deadline, profile);
   }
   result.checks_complete = !lattice.hit_limit && layer_.pendingCount() == 0;
   result.status = LocalStatus::kBlocked;
