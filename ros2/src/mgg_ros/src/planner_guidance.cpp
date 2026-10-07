@@ -91,10 +91,9 @@ void PlannerNode::guidanceTick() {
           guidance_target_ = refreshTour(tour_reason);
           reason += tour_reason;
           bool discovery_target = false;
-          if (!guidance_target_ && (!mola_map_ || have_mapping_snapshot_) &&
-              globalFrontierClusters().empty()) {
-            // Short frontier leaves can be absent from the persistent tour
-            // (principal-path length and visited-vertex thinning). They still
+          if (!guidance_target_ && (!mola_map_ || have_mapping_snapshot_)) {
+            // Short frontier leaves can be absent from the persistent tour,
+            // even while disconnected old global frontiers remain. They still
             // provide destinations; only the rolling grid certifies motion.
             auto candidates = tourCandidates(mgg::extractFrontierClusters(
                 *local_graph_, fleet_params_.cluster_merge_radius_m,

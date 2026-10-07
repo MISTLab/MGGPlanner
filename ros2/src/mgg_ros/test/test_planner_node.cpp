@@ -12729,5 +12729,38 @@ TEST_F(PlannerNodeTest, V2ShortFrontierLeavesProvideGuidanceWithoutClaimingCompl
     }
   }
 }
+TEST_F(PlannerNodeTest, V2DisconnectedGlobalFrontierDoesNotHideFreshLocalDiscovery) {
+  auto node = makeNode("v2_disconnected_global", "world",
+      {rclcpp::Parameter("exploration_architecture", "v2"),
+       rclcpp::Parameter("fleet.enabled", false)});
+  PlannerNodeTestPeer::seeAllRound(*node);
+  PlannerNodeTestPeer::setTour(*node, true, 1);
+  PlannerNodeTestPeer::observeFloor(*node, -1, 1, -1, 1);
+  PlannerNodeTestPeer::observeFloor(*node, 9, 11, -1, 1);
+  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
+  PlannerNodeTestPeer::setLattice(*node, {-0.5, -0.5}, {0.5, 0.5});
+  // An observed but disconnected old frontier must remain unfinished work;
+  // it cannot suppress current short discovery leaves near the robot.
+  const int disconnected = PlannerNodeTestPeer::addGlobalVertex(
+      *node, 1, 10, 0, .4, {});
+  PlannerNodeTestPeer::markGlobalFrontier(*node, disconnected);
+  PlannerNodeTestPeer::setVertexGain(*node, disconnected, 1e6);
+  ASSERT_FALSE(PlannerNodeTestPeer::frontierClusters(*node).empty());
+  ASSERT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
+  GuidanceListener listener("disconnected_global_listener");
+  const auto message = listener.cycle(*node);
+  ASSERT_FALSE(PlannerNodeTestPeer::frontierClusters(*node).empty());
+  EXPECT_EQ(message.kind, message.TARGET) << message.reason;
+  ASSERT_EQ(message.route.size(), 1u);
+  EXPECT_NE(message.reason.find("unclustered frontier target"), std::string::npos);
+  EXPECT_GT(std::hypot(message.target.x, message.target.y), .2);
+  EXPECT_LT(std::hypot(message.target.x, message.target.y), 1.5);
+  // Actual matching local refusal still applies the normal retry cooldown;
+  // neither disconnected global work nor refused local work is COMPLETE.
+  PlannerNodeTestPeer::localGuidanceStatus(*node, message, "blocked");
+  const auto retry = listener.cycle(*node);
+  EXPECT_EQ(retry.kind, retry.NONE) << retry.reason;
+}
+
 #endif  // MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY
 }  // namespace mgg_ros
