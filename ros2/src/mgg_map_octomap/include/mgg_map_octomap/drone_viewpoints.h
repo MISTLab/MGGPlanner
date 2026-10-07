@@ -45,6 +45,11 @@ std::vector<DroneViewpoint> droneViewpoints(
     const DroneViewpointParams& params, const NoGoZones& scouting,
     const NoGoZones& no_go);
 
+// Admit an exact exploration endpoint without moving it: observed support,
+// ground-relative band, free overhead and the selector's dwell clearance.
+bool droneViewpointAdmissible(const MapInterface& map, const StateVec& state,
+                              const DroneViewpointParams& params);
+
 int visibleFrontierGain(const MapInterface& map, const StateVec& view,
                         const DroneCluster& cluster,
                         const DroneViewpointParams& params);

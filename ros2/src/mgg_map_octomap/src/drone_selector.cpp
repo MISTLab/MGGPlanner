@@ -185,6 +185,13 @@ void DroneSelector::applyChange(const MapChange& change) {
 }
 
 void DroneSelector::syncClusters(const FrontierUpdate& update) {
+  // Cluster IDs describe voxel sets, not the lifetime of a flying goal.
+  // Keep only a temporary overlap witness while replacing those sets.
+  std::vector<Eigen::Vector3i> committed_voxels;
+  if (commitment_) {
+    const auto entry = entries_.find(commitment_->view.cluster_id);
+    if (entry != entries_.end()) committed_voxels = entry->second.cluster.voxels;
+  }
   std::unordered_set<uint64_t> live;
   live.reserve(update.clusters.size());
   for (const DroneCluster& cluster : update.clusters) {
@@ -208,6 +215,18 @@ void DroneSelector::syncClusters(const FrontierUpdate& update) {
     const auto next = std::next(it);
     removeEntry(it);
     it = next;
+  }
+  if (commitment_ && !entries_.count(commitment_->view.cluster_id)) {
+    std::map<uint64_t, std::size_t> overlap;
+    for (const auto& voxel : committed_voxels) {
+      const auto owner = owner_.find(toKey(voxel));
+      if (owner != owner_.end()) ++overlap[owner->second];
+    }
+    uint64_t successor = 0;
+    std::size_t most = 0;
+    for (const auto& [id, count] : overlap)
+      if (count > most) { successor = id; most = count; }
+    if (most) commitment_->view.cluster_id = successor;
   }
 }
 
@@ -313,6 +332,23 @@ bool DroneSelector::needsWork(const Entry& entry) {
 void DroneSelector::generate(const MapInterface& map, Entry& entry) {
   std::vector<DroneViewpoint> views = droneViewpoints(
       map, entry.cluster, params_.viewpoint, scouting_, no_go_);
+  if (commitment_ && commitment_->view.cluster_id == entry.cluster.id &&
+      !excluded(commitment_->view.state.head<3>()) &&
+      std::none_of(views.begin(), views.end(), [&](const DroneViewpoint& view) {
+        return sameState(view.state, commitment_->view.state);
+      }) && droneViewpointAdmissible(map, commitment_->view.state, params_.viewpoint)) {
+    // The centroid moved, but the exact flying endpoint can still serve the
+    // successor. Recheck its admission and ray gain, never its old score.
+    DroneViewpoint view = commitment_->view;
+    view.gain = -1;
+    view.dependency = entry.cluster.bounds;
+    Eigen::Vector3d reach = Eigen::Vector3d::Constant(
+        std::max(params_.viewpoint.dwell_clearance_m, params_.viewpoint.gain_range_m));
+    reach.z() = std::max(reach.z(), params_.viewpoint.band_high_m + resolution_);
+    view.dependency.extend(view.state.head<3>() - reach);
+    view.dependency.extend(view.state.head<3>() + reach);
+    views.push_back(std::move(view));
+  }
   std::vector<Candidate> next;
   next.reserve(views.size());
   for (DroneViewpoint& view : views) {
@@ -395,6 +431,10 @@ void DroneSelector::checkCommitment(const MapInterface& map,
       valid = entry.regenerate;
     else if (c->gain.complete() && c->gain.visible() <= 0)
       valid = false;
+    else {
+      commitment_->view = c->view;
+      commitment_->view.gain = c->gain.visible();
+    }
   }
   if (!valid) {
     commitment_.reset();

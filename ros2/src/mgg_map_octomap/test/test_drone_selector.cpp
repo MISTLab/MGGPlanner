@@ -266,6 +266,103 @@ TEST(DroneSelector, CommitmentHolds) {
   EXPECT_EQ(excluded.goal_id, committed.goal_id + 1);
 }
 
+void growDoor(RollingVoxelMap& map) {
+  for (int iy : {4, 5})
+    for (int iz = 0; iz < kHeightCells; ++iz)
+      for (int repeat = 0; repeat < 12; ++repeat)
+        map.insertScan({Eigen::Vector3d(6.7, cell(iy), cell(iz))},
+                       Eigen::Vector3d(5.1, cell(iy), cell(iz)), kWindowCentre);
+}
+
+TEST(DroneSelector, BenignFrontierGrowthRecertifiesExactCommittedEndpoint) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const auto first = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(first.goal);
+  // Observe through two previously closed cells beside the east doorway.
+  // The cluster grows and its centroid/identity change; the flying endpoint
+  // and all its clearance/support evidence remain valid.
+  growDoor(map);
+  ASSERT_TRUE(droneViewpointAdmissible(map, first.goal->state, selectorParams().viewpoint));
+  DroneFrontiers current;
+  const auto frontiers = current.update(map, whole(map), clock.advance(.1), unlimited());
+  ASSERT_TRUE(frontiers.complete);
+  int fresh_gain = 0;
+  for (const auto& cluster : frontiers.clusters)
+    fresh_gain += visibleFrontierGain(map, first.goal->state, cluster, selectorParams().viewpoint);
+  ASSERT_GT(fresh_gain, 0);
+  settle(selector, map, kStart, clock);
+  const auto next = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(next.goal);
+  EXPECT_EQ(next.goal_id, first.goal_id);
+  EXPECT_EQ(next.goal->state, first.goal->state);
+}
+
+TEST(DroneSelector, FrontierGrowthNeverPreservesInvalidEndpointEvidence) {
+  for (const std::string change : {"obstacle", "band", "exclusion", "no_overlap", "zero_gain"}) {
+    SCOPED_TRACE(change);
+    RollingVoxelMap map(selectorWindow());
+    observe(map, Room{});
+    DroneSelector selector(selectorParams());
+    TestClock clock;
+    settle(selector, map, kStart, clock);
+    const auto first = selector.answer(map, kStart, false, clock.advance(.1));
+    ASSERT_TRUE(first.goal);
+    growDoor(map);
+    const Eigen::Vector3d p = first.goal->state.head<3>();
+    if (change == "obstacle" || change == "band") {
+      const Eigen::Vector3d obstacle = change == "obstacle"
+          ? p + Eigen::Vector3d(.5, .1, 0) : Eigen::Vector3d(p.x(), p.y(), .5);
+      map.insertScan({obstacle}, obstacle + Eigen::Vector3d(0, 0, 1), kWindowCentre);
+      ASSERT_FALSE(droneViewpointAdmissible(map, first.goal->state, selectorParams().viewpoint));
+    } else if (change == "exclusion") {
+      NoGoZones excluded;
+      excluded.set({p.head<2>()}, .5);
+      selector.setExclusions({}, excluded);
+    } else if (change == "no_overlap") {
+      map.reset(kWindowCentre);
+      observe(map, Room{false, true});
+    } else {
+      observe(map, Room{false, false});
+      DroneFrontiers current;
+      const auto closed = current.update(map, whole(map), clock.advance(.1), unlimited());
+      int gain = 0;
+      for (const auto& cluster : closed.clusters)
+        gain += visibleFrontierGain(map, first.goal->state, cluster, selectorParams().viewpoint);
+      ASSERT_EQ(gain, 0);
+    }
+    settle(selector, map, kStart, clock);
+    const auto after = selector.answer(map, kStart, false, clock.advance(.1));
+    EXPECT_NE(after.goal_id, first.goal_id);
+    if (after.goal) EXPECT_NE(after.goal->state, first.goal->state);
+  }
+}
+
+TEST(DroneSelector, FrontierGrowthPendingWithholdsAndReachedSuccessorStaysRetired) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{true, false});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const auto first = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(first.goal);
+  growDoor(map);
+  const auto pending = selector.cycle(map, whole(map), kStart, clock.advance(.1), checks(0));
+  EXPECT_FALSE(pending.complete);
+  EXPECT_FALSE(pending.commitment);
+  EXPECT_FALSE(selector.answer(map, kStart, false, clock.advance(.1)).goal);
+  settle(selector, map, kStart, clock);
+  const auto recovered = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(recovered.goal);
+  const StateVec reached = recovered.goal->state;
+  EXPECT_FALSE(selector.answer(map, reached, false, clock.advance(10)).goal);
+  settle(selector, map, reached, clock);
+  EXPECT_FALSE(selector.answer(map, reached, false, clock.advance(.1)).goal);
+}
+
 TEST(DroneSelector, Pending) {
   RollingVoxelMap map(selectorWindow());
   observe(map, Room{true, false});

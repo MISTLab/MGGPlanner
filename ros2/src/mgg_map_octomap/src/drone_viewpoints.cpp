@@ -71,6 +71,27 @@ bool dwellClear(const MapInterface& map, const Eigen::Vector3d& position,
 
 }  // namespace
 
+bool droneViewpointAdmissible(const MapInterface& map, const StateVec& state,
+                              const DroneViewpointParams& params) {
+  validate(map, params);
+  if (!state.allFinite() || map.getVoxelStatus(state.head<3>()) != VoxelStatus::kFree)
+    return false;
+  const auto window = map.windowBounds();
+  if (window && window->isEmpty()) return false;
+  Eigen::Vector3d bottom = state.head<3>();
+  bottom.z() = window ? window->min().z() : state[2] - params.band_high_m;
+  if (bottom.z() >= state[2]) return false;
+  Eigen::Vector3d ground;
+  if (map.getRayStatus(state.head<3>(), bottom, true, ground) != VoxelStatus::kOccupied)
+    return false;
+  const double surface = ground.z() + map.getResolution() / 2;
+  const double height = state[2] - surface;
+  const Eigen::Vector3d above(state[0], state[1], surface + map.getResolution() * 1e-6);
+  return height >= params.band_low_m - 1e-9 && height <= params.band_high_m + 1e-9 &&
+         map.getRayStatus(state.head<3>(), above, true) == VoxelStatus::kFree &&
+         dwellClear(map, state.head<3>(), params.dwell_clearance_m);
+}
+
 std::vector<DroneViewpoint> droneViewpoints(
     const MapInterface& map, const DroneCluster& cluster,
     const DroneViewpointParams& params, const NoGoZones& scouting,
