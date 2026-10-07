@@ -12,6 +12,15 @@
 
 #include "mgg_pci/pci_node.h"
 
+namespace mgg_pci {
+struct PciIdentityTestPeer {
+  static bool planningIdle(PciNode& node) {
+    std::lock_guard<std::mutex> lock(node.mutex_);
+    return !node.planning_in_progress_;
+  }
+};
+}  // namespace mgg_pci
+
 namespace {
 using namespace std::chrono_literals;
 using Planner = mgg_msgs::srv::PlannerSrv;
@@ -82,12 +91,29 @@ class PciIdentity : public testing::Test {
     ASSERT_TRUE(legacy->wait_for_service(3s));
   }
 
-  void TearDown() override {
+  void stopAndDrain() {
+    // Stop retry scheduling before canceling the executor. A request recorded
+    // by the fake planner has not necessarily reached PCI's response callback.
+    auto stop = peer->create_client<std_srvs::srv::Trigger>("pci_stop");
+    EXPECT_TRUE(stop->wait_for_service(3s));
+    auto stopped = stop->async_send_request(
+        std::make_shared<std_srvs::srv::Trigger::Request>());
+    EXPECT_EQ(stopped.wait_for(4s), std::future_status::ready);
     {
       std::lock_guard<std::mutex> lock(mutex);
       release = true;
       changed.notify_all();
     }
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    while (!mgg_pci::PciIdentityTestPeer::planningIdle(*pci) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_TRUE(mgg_pci::PciIdentityTestPeer::planningIdle(*pci));
+  }
+
+  void TearDown() override {
+    stopAndDrain();
     executor->cancel();
     spinner.join();
   }
@@ -137,6 +163,21 @@ class PciIdentity : public testing::Test {
   std::vector<nav_msgs::msg::Path> paths;
   std::vector<nlohmann::json> statuses;
 };
+
+TEST_F(PciIdentity, StopDrainsOutstandingResponseWithoutPublishingIt) {
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    delay_first = true;
+  }
+  auto reply = trigger->async_send_request(request());
+  ASSERT_TRUE(wait([&] { return requests.size() == 1; }));
+  stopAndDrain();
+  ASSERT_EQ(reply.wait_for(4s), std::future_status::ready);
+  EXPECT_FALSE(reply.get()->success);
+  std::lock_guard<std::mutex> lock(mutex);
+  for (const auto& path : paths) EXPECT_TRUE(path.poses.empty());
+  for (const auto& path : identified) EXPECT_TRUE(path.poses.empty());
+}
 
 TEST_F(PciIdentity, VerticalProgress) {
   publishOdometry();
