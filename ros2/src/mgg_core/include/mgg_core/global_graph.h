@@ -156,9 +156,9 @@ Vertex* connectStateToGraph(GraphManager& graph, const StateVec& state,
 struct DepartureLink {
   /// The graph vertex the route starts from; null when nothing links.
   Vertex* vertex = nullptr;
-  /// The pose is joined to `vertex` for this route only: the segment between
-  /// them is clear along its centre line but not for the robot's box, so it
-  /// is not stored, and the caller prepends the pose to the route itself.
+  /// The caller prepends the actual pose for this query only. linkDeparture
+  /// checks the connector; aerialDepartureGuidance checks only the endpoint
+  /// and delegates transfer to EGO. Neither query link is stored as an edge.
   bool query_local = false;
 };
 
@@ -170,6 +170,13 @@ struct DepartureLink {
 /// never holds an edge the box was not checked on.
 DepartureLink linkDeparture(GraphManager& graph, const StateVec& state,
                             const ExpandContext& ctx, double link_radius);
+
+/// An aerial guidance endpoint, not a traversable root edge. Selects a nearby
+/// in-service vertex with an observed-free body without modifying the graph.
+/// The caller must enforce route authority/no-go policy and delegate transfer
+/// to EGO; never use this result as a collision certificate or stored edge.
+DepartureLink aerialDepartureGuidance(GraphManager& graph, const StateVec& state,
+                                      const ExpandContext& ctx, double radius);
 
 /// Folds a verified path into `graph` (rrg.cpp:4808 Rrg::addRefPathToGraph):
 /// links the first pose it can to the graph, adds the poses after it as a

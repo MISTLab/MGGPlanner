@@ -4860,7 +4860,8 @@ bool PlannerNode::routeOverGlobalGraph(const mgg::StateVec goal,
                                        double goal_tolerance,
                                        std::vector<mgg::StateVec>& path,
                                        mgg::PathOkFn& turns_ok,
-                                       std::string& reason) {
+                                       std::string& reason,
+                                       bool aerial_home_guidance) {
   path.clear();
   turns_ok = nullptr;
   last_route_starts_with_turn_without_room_ = false;
@@ -4894,6 +4895,13 @@ bool PlannerNode::routeOverGlobalGraph(const mgg::StateVec goal,
   // nothing else: the route starts at the robot, then that vertex.
   mgg::DepartureLink departure =
       mgg::linkDeparture(*global_graph_, current, ctx, kLinkRadius);
+  if (!departure.vertex && aerial_home_guidance && droneExplorationV2()) {
+    // Query-only home guidance after a retreat: EGO owns the transfer, so
+    // an obstructed straight connector is not proof that no route exists.
+    // This never creates a certified edge or changes legacy/ground linking.
+    departure = mgg::aerialDepartureGuidance(*global_graph_, current, ctx, kLinkRadius);
+  }
+
   // Only when no vertex of the graph is within an edge of the robot: a
   // robot wedged beside a healthy graph (its box refused) keeps it. The
   // rebuilt graph replaces it only if the robot's pose links to it. Not
@@ -7239,12 +7247,14 @@ void PlannerNode::onObjectiveRequestImpl(
   const int rebuilds_before = roadmap_rebuilds_;
   if (!local && bounded_ground) budget.useBudget(global_route_time_budget_s_);
   bool routed =
-      local || routeOverGlobalGraph(goal, tolerance, route, turns_ok, reason);
+      local || routeOverGlobalGraph(goal, tolerance, route, turns_ok, reason,
+          request->objective == Service::Request::RETURN_HOME && droneExplorationV2());
   if (home_is_vertex_zero && roadmap_rebuilds_ != rebuilds_before) {
     // The goal was the old vertex 0 (the seed where the planner started);
     // the rebuilt graph's vertex 0 is the home keyframe.
     goal = findGlobalVertex(0)->state;
-    routed = routeOverGlobalGraph(goal, tolerance, route, turns_ok, reason);
+    routed = routeOverGlobalGraph(goal, tolerance, route, turns_ok, reason,
+        request->objective == Service::Request::RETURN_HOME && droneExplorationV2());
   }
   if (!routed) {
     if (!local_reason.empty()) reason += "; local lattice: " + local_reason;

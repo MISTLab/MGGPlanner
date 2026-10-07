@@ -407,7 +407,8 @@ class PlannerNode : public rclcpp::Node {
   /// vertex.
   bool routeOverGlobalGraph(mgg::StateVec goal, double goal_tolerance,
                             std::vector<mgg::StateVec>& path,
-                            mgg::PathOkFn& turns_ok, std::string& reason);
+                            mgg::PathOkFn& turns_ok, std::string& reason,
+                            bool aerial_home_guidance = false);
   /// A ground robot's route to a goal turns sharply only where it may, as an
   /// exploration path does (mgg::chooseTurnCompliantRoute): `route` runs
   /// through `graph` from where the robot joins it to the goal, after

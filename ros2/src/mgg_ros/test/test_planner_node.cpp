@@ -10344,6 +10344,42 @@ void setHomeWaitNodeTime(PlannerNode& node, double seconds) {
             RCL_RET_OK);
 }
 
+TEST_F(PlannerNodeTest, V2AerialHomeOffersObservedGuidanceAfterRootLinkRefusal) {
+  using Service = mgg_msgs::srv::PlanObjective;
+  for (bool v2 : {false, true}) {
+    SCOPED_TRACE(v2);
+    auto node = makeNode(v2 ? "v2_home_retreat" : "legacy_home_retreat", "world",
+        {rclcpp::Parameter("exploration_architecture", v2 ? "v2" : "legacy")});
+    PlannerNodeTestPeer::setAerialRobot(*node);
+    PlannerNodeTestPeer::setAerialBodySize(*node, {.2, .2, .2});
+    PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 1}, {3, 4, 2});
+    PlannerNodeTestPeer::setFlightState(*node, "flying");
+    PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(0, .9, 1, 1));
+    PlannerNodeTestPeer::replaceGlobalRoute(*node,
+        mgg::StateVec(0, 0, 1, 0), mgg::StateVec(0, -.5, 1, 0));
+    for (double y : {.3, .5, .9})
+      PlannerNodeTestPeer::observeOccupied(*node, {0, y, 1});
+    const int before = PlannerNodeTestPeer::globalVertices(*node);
+    auto request = std::make_shared<Service::Request>();
+    request->objective = Service::Request::RETURN_HOME;
+    request->goal.position.z = 1;
+    request->goal.orientation.w = 1;
+    auto response = std::make_shared<Service::Response>();
+    PlannerNodeTestPeer::objective(*node, request, response);
+    if (!v2) {
+      EXPECT_EQ(response->status, Service::Response::UNREACHABLE);
+      EXPECT_NE(response->reason.find("current pose cannot be linked"), std::string::npos);
+    } else {
+      ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
+      ASSERT_GE(response->path.size(), 2u);
+      EXPECT_NEAR(response->path.front().position.y, .9, 1e-6);
+      EXPECT_NEAR(response->path.back().position.y, 0, 1e-6);
+      EXPECT_NEAR(response->path.back().position.z, 1, 1e-6);
+    }
+    EXPECT_EQ(PlannerNodeTestPeer::globalVertices(*node), before);
+  }
+}
+
 TEST_F(PlannerNodeTest, ADroneWaitsForFlightStateAfterOdometryBeforeSeedingHome) {
   // Seeding on odometry alone loses the anchor; treating every received state
   // as landed instead would incorrectly lift an airborne restart.

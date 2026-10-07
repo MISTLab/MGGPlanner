@@ -407,6 +407,27 @@ DepartureLink linkDeparture(GraphManager& graph, const StateVec& state,
   return link;
 }
 
+DepartureLink aerialDepartureGuidance(GraphManager& graph, const StateVec& state,
+                                      const ExpandContext& ctx, double radius) {
+  if (!ctx.robot || !ctx.map || ctx.robot->type != RobotType::kAerialRobot ||
+      !state.allFinite() || !std::isfinite(radius) || radius <= 0) return {};
+  std::vector<Vertex*> candidates;
+  if (!graph.getNearestVertices(&state, radius, &candidates)) return {};
+  std::sort(candidates.begin(), candidates.end(), [&state](const Vertex* a, const Vertex* b) {
+    const double da = (a->state.head<3>() - state.head<3>()).squaredNorm();
+    const double db = (b->state.head<3>() - state.head<3>()).squaredNorm();
+    return da != db ? da < db : a->id < b->id;
+  });
+  for (auto* candidate : candidates) {
+    planningCheckpoint();
+    if (!candidate || !graph.inService(*candidate)) continue;
+    if (ctx.map->getStrictBoxStatus(candidate->state.head<3>() + ctx.robot->center_offset,
+                                    ctx.robot_box_size) != VoxelStatus::kFree) continue;
+    return {candidate, true};
+  }
+  return {};
+}
+
 bool addRefPathToGraph(GraphManager& graph, const std::vector<StateVec>& path,
                        const ExpandContext& ctx, double vertex_spacing,
                        std::vector<Vertex*>* path_vertices) {

@@ -612,6 +612,48 @@ class BoxSweptSlab : public SlabSpace {
   double y1_;
 };
 
+TEST(AerialDepartureGuidance, OccupiedRetreatRootCanRequestObservedEndpointWithoutStoringEdge) {
+  Roadmap fixture;
+  BoxSweptSlab wall(0.15, 0.55);
+  fixture.ctx.map = &wall;
+  Vertex* root = fixture.global.getVertex(0);
+  root->state = StateVec(0.0, -0.5, 0.0, 0.0);
+  fixture.global.updateVertexState(0, root->state);
+  const StateVec current(0.0, 0.4, 0.0, 0.0);
+  ASSERT_EQ(wall.getVoxelStatus(current.head<3>()), VoxelStatus::kOccupied);
+  ASSERT_EQ(wall.getStrictBoxStatus(root->state.head<3>(), fixture.ctx.robot_box_size),
+            VoxelStatus::kFree);
+  const int vertices = fixture.global.getNumVertices();
+  const int edges = fixture.global.getNumEdges();
+  // Legacy strict linkage remains blocked; only EGO guidance can ask for
+  // this observed endpoint. Neither query inserts an unverified edge.
+  ASSERT_EQ(mgg::linkDeparture(fixture.global, current, fixture.ctx, 1.5).vertex, nullptr);
+  const auto guidance = mgg::aerialDepartureGuidance(fixture.global, current, fixture.ctx, 1.5);
+  EXPECT_EQ(guidance.vertex, root);
+  EXPECT_TRUE(guidance.query_local);
+  EXPECT_EQ(fixture.global.getNumVertices(), vertices);
+  EXPECT_EQ(fixture.global.getNumEdges(), edges);
+}
+
+TEST(AerialDepartureGuidance, RefusesUnknownOccupiedDistantAndGroundEndpoints) {
+  for (bool unknown : {false, true}) {
+    Roadmap fixture(-0.1, unknown);
+    EXPECT_EQ(mgg::aerialDepartureGuidance(fixture.global,
+        StateVec(0, .3, 0, 0), fixture.ctx, 1.5).vertex, nullptr);
+  }
+  Roadmap fixture;
+  EXPECT_EQ(mgg::aerialDepartureGuidance(fixture.global,
+      StateVec(0, 0, 2, 0), fixture.ctx, 1.5).vertex, nullptr);
+  fixture.global.getVertex(0)->robot_id = 2;
+  fixture.global.disconnectNeighbourGraph(2);
+  EXPECT_EQ(mgg::aerialDepartureGuidance(fixture.global,
+      StateVec(0, .3, 0, 0), fixture.ctx, 1.5).vertex, nullptr);
+  fixture.global.releaseNeighbourGraph(2);
+  fixture.robot.type = RobotType::kGroundRobot;
+  EXPECT_EQ(mgg::aerialDepartureGuidance(fixture.global,
+      StateVec(0, .3, 0, 0), fixture.ctx, 1.5).vertex, nullptr);
+}
+
 TEST(LinkDeparture, AGroundRobotAgainstAWallDepartsToAVertexBehindIt) {
   // The robot stopped with its box touching a wall (robot_1 on the SubT
   // return, 2026-09-23). Where it stands is not in question; it departs
