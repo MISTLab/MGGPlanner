@@ -27,7 +27,7 @@ find_package(mgg_core REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(OpenSSL REQUIRED)
-add_library(${PROJECT_NAME} src/native_mola_grid.cpp src/mola_map.cpp
+add_library(${PROJECT_NAME} src/native_mola_grid.cpp src/native_coverage.cpp src/mola_map.cpp
   src/rolling_voxel_map.cpp src/drone_frontiers.cpp src/drone_viewpoints.cpp
   src/drone_selector.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
@@ -67,6 +67,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_gate_terrain ${PROJECT_NAME})
   target_compile_definitions(test_gate_terrain PRIVATE
     MGG_MAP_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
+  ament_add_gtest(test_native_coverage test/test_native_coverage.cpp)
+  target_link_libraries(test_native_coverage ${PROJECT_NAME})
   ament_add_gtest(test_native_mola_index test/test_native_mola_index.cpp)
   target_link_libraries(test_native_mola_index ${PROJECT_NAME})
   ament_add_gtest(test_aerial_exploration test/test_aerial_exploration.cpp)

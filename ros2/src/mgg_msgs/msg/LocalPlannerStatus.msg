@@ -12,5 +12,12 @@ uint64 map_revision
 string session_id
 string request_id
 builtin_interfaces/Time stamp
-# Optional extra: the latest guidance applied. Consumers must not require it.
+# Latest guidance applied; zero means unattributed (including startup/legacy).
+# Zero remains valid diagnostic status but cannot reject a specific global target.
 uint64 guidance_sequence_id
+
+# Explicit cycle provenance: legacy/default false cannot finalize a type failure.
+bool checks_complete
+bool terminal_failure
+uint64 planner_epoch
+uint64 attempt_sequence

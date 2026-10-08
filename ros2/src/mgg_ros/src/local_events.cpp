@@ -101,6 +101,19 @@ nlohmann::json localPlanPayload(const LocalPlanResult& result,
                       {"checks_complete", result.checks_complete},
                       {"reason", result.reason}};
   j.update(localPlanProfilePayload(result.profile));
+  if (!result.blocked_cause.empty()) {
+    j["blocked_cause"] = result.blocked_cause;
+    const auto& r = result.profile.root_edges;
+    j["root_edges"] = {{"tried", r.tried}, {"admitted", r.admitted},
+                       {"prefix", r.prefix}, {"pending", r.pending},
+                       {"other", r.other}, {"refused_terrain", r.refused_terrain},
+                       {"hanging_departure", r.hanging_departure},
+                       {"departure_segment", r.departure_segment},
+                       {"steep", r.status[1]}, {"occupied", r.status[2]},
+                       {"unknown", r.status[3]}, {"hanging", r.status[4]},
+                       {"cross_slope", r.status[5]}, {"footprint_plane", r.status[6]},
+                       {"ground_unobserved", r.status[7]}};
+  }
   if (result.candidate_count) j["frontier_count"] = *result.candidate_count;
   if (result.refusals) {
     const auto& refused = *result.refusals;

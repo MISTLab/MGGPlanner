@@ -2,6 +2,10 @@
 #define MGG_MAP_OCTOMAP_NATIVE_MOLA_GRID_H_
 
 #include <cstdint>
+#include <functional>
+#include <optional>
+#include <Eigen/Geometry>
+#include "mgg_core/coverage_evidence.h"
 #include <map>
 #include <utility>
 #include <vector>
@@ -29,6 +33,12 @@ class NativeMolaGrid final : public MapInterface {
 
   NativeMolaGrid(double resolution, std::vector<Cell> occupied,
                  std::vector<Cell> free, std::vector<Surface> surfaces);
+  // Complete observation summary; nullopt on invalid input or cancellation.
+  // Targets are observed free voxel centers in the deployment frame.
+  std::optional<CoverageEvidence> coverageEvidence(
+      const CoverageRevision&, const Eigen::Isometry3d& deployment_from_component,
+      double ground_interest_height_m = 2.0,
+      const std::function<bool()>& expired = {}) const;
   double getResolution() const override { return resolution_; }
   bool getAxisAlignedXYCellCenter(const Eigen::Vector2d&,
                                   Eigen::Vector2d&) const override;

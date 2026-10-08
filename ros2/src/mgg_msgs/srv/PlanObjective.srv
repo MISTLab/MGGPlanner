@@ -26,6 +26,9 @@ uint8 BLOCKED=4
 # Validated departure leg to turn room, NOT objective completion. Execute this
 # leg with reversing allowed, then request the same objective again.
 uint8 DEPARTURE_FIRST=5
+# Certified aerial RETURN_HOME prefix. Re-request the same objective after
+# reaching this leg; this is not final arrival and is not a refuge departure.
+uint8 CONTINUE_ROUTE=6
 uint8 status
 string component_id
 uint64 map_epoch
@@ -34,3 +37,8 @@ string geometry_revision
 builtin_interfaces/Time map_source_stamp
 geometry_msgs/Pose[] path
 string reason
+
+# Geometric energy estimate only, not a certificate for unexecuted segments.
+# Valid with CONTINUE_ROUTE; absent preserves the caller's fallback estimate.
+bool home_route_length_available
+float64 estimated_home_route_length_m

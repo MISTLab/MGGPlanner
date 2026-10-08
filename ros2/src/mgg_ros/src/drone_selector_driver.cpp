@@ -216,6 +216,7 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   dropExpiredScans(now_ns);
   const std::string odometry = odometryProblem(now_ns);
   if (!odometry.empty()) {
+    selector_.withholdCompletion();
     const auto end = Clock::now();
     updateStatus(mgg::LocalStatus::kWaitingForMap, odometry, map_.revision(),
                  false);
@@ -227,6 +228,7 @@ void DroneSelectorDriver::tick(const rclcpp::Time& now) {
   followOdometry();
   merge(undelivered_, integrateScans());
   if (!map_.getStatus()) {
+    selector_.withholdCompletion();
     const auto end = Clock::now();
     updateStatus(mgg::LocalStatus::kWaitingForMap, scanProblem(),
                  map_.revision(), false);
@@ -261,6 +263,85 @@ void DroneSelectorDriver::setExclusions(const mgg::NoGoZones& scouting,
   updateStatus(last_status_, last_reason_, last_revision_, true);
 }
 
+void DroneSelectorDriver::setCoverageTarget(
+    std::optional<mgg::CoverageCellId> cell, const Eigen::Isometry3d& placement) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (coverage_restricted_ && coverage_target_ == cell &&
+      coverage_from_navigation_.matrix() == placement.matrix()) return;
+  coverage_restricted_ = true;
+  coverage_target_ = cell;
+  coverage_from_navigation_ = placement;
+  const auto eligible = [cell, placement](const Eigen::Vector3d& point) {
+    if (!cell || !placement.matrix().allFinite()) return false;
+    mgg::CoverageGrid grid(mgg::CoverageRevision{"selector-index"});
+    const auto id = grid.id(placement * point, cell->layer);
+    return id && *id == *cell;
+  };
+  selector_.setEligibility(eligible);
+  if (handed_ && !eligible(handed_->position)) {
+    handed_.reset();
+    markInvalidated();
+    updateStatus(last_status_, last_reason_, last_revision_, true);
+  }
+}
+
+void DroneSelectorDriver::clearCoverageTarget() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (!coverage_restricted_) return;
+  coverage_restricted_ = false;
+  coverage_target_.reset();
+  selector_.setEligibility({});
+}
+
+std::vector<mgg::StateVec> DroneSelectorDriver::certifiedGuidance(
+    const std::vector<mgg::StateVec>& route, const mgg::RobotParams& robot,
+    const rclcpp::Time& now) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  const Eigen::Vector3d body_size = robot.getPlanningSize();
+  if (!readiness(now.nanoseconds()).empty() || route.size() < 2 ||
+      !body_size.allFinite() || (body_size.array() <= 0).any() ||
+      !robot.center_offset.allFinite()) return {};
+  std::vector<mgg::StateVec> certified{route.front()};
+  const Eigen::Vector3d half = body_size / 2;
+  for (std::size_t i = 1; i < route.size(); ++i) {
+    const Eigen::Vector3d a = route[i - 1].head<3>() + robot.center_offset;
+    const Eigen::Vector3d b = route[i].head<3>() + robot.center_offset;
+    if (!route[i - 1].allFinite() || !route[i].allFinite()) break;
+    const Eigen::AlignedBox3d dependency(a.cwiseMin(b) - half, a.cwiseMax(b) + half);
+    const bool pending = std::any_of(pending_regions_.begin(), pending_regions_.end(),
+        [&](const auto& region) { return region.intersects(dependency); });
+    if (pending || map_.getStrictPathStatus(a, b, body_size) != mgg::VoxelStatus::kFree) break;
+    certified.push_back(route[i]);
+  }
+  return certified.size() >= 2 ? certified : std::vector<mgg::StateVec>{};
+}
+
+bool DroneSelectorDriver::homeEndpointAdmissible(
+    const mgg::StateVec& endpoint, const rclcpp::Time& now) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (!readiness(now.nanoseconds()).empty() || !endpoint.allFinite()) return false;
+  const Eigen::Vector3d reach = Eigen::Vector3d::Constant(params_.viewpoint.dwell_clearance_m);
+  const Eigen::AlignedBox3d dependency(endpoint.head<3>() - reach,
+                                      endpoint.head<3>() + reach);
+  if (std::any_of(pending_regions_.begin(), pending_regions_.end(),
+      [&](const auto& region) { return region.intersects(dependency); })) return false;
+  return mgg::droneDwellAdmissible(map_, endpoint, params_.viewpoint.dwell_clearance_m);
+}
+
+bool DroneSelectorDriver::explorationEndpointAdmissible(
+    const mgg::StateVec& endpoint, const rclcpp::Time& now) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (!readiness(now.nanoseconds()).empty() || !endpoint.allFinite()) return false;
+  const auto window = map_.windowBounds();
+  if (!window || window->isEmpty()) return false;
+  const Eigen::Vector3d reach = Eigen::Vector3d::Constant(params_.viewpoint.dwell_clearance_m);
+  Eigen::AlignedBox3d dependency(endpoint.head<3>() - reach, endpoint.head<3>() + reach);
+  dependency.extend(Eigen::Vector3d(endpoint[0], endpoint[1], window->min().z()));
+  if (std::any_of(pending_regions_.begin(), pending_regions_.end(),
+      [&](const auto& region) { return region.intersects(dependency); })) return false;
+  return mgg::droneViewpointAdmissible(map_, endpoint, params_.viewpoint);
+}
+
 mgg::SelectorAnswer DroneSelectorDriver::answer(const mgg::StateVec& state,
                                                 const SelectorRequest& request,
                                                 const rclcpp::Time& now) {
@@ -277,6 +358,7 @@ mgg::SelectorAnswer DroneSelectorDriver::answer(const mgg::StateVec& state,
   // Unusable odometry or no map: waiting, the commitment kept for later.
   const std::string problem = readiness(now.nanoseconds());
   if (!problem.empty()) {
+    selector_.withholdCompletion();
     mgg::SelectorAnswer waiting;
     waiting.report.status = mgg::LocalStatus::kWaitingForMap;
     waiting.report.reason = problem;

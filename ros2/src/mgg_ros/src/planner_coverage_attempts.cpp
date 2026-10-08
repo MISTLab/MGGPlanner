@@ -1,0 +1,489 @@
+#include "mgg_ros/planner_node.h"
+#include <nlohmann/json.hpp>
+#include <set>
+#include <algorithm>
+#include <deque>
+#include <limits>
+#include <iterator>
+
+namespace mgg_ros {
+namespace {
+using Json = nlohmann::json;
+constexpr std::size_t kBatch = 16;
+std::uint64_t unsignedValue(const Json& value) {
+  if (!value.is_number_unsigned() &&
+      (!value.is_number_integer() || value.get<std::int64_t>() < 0))
+    throw std::invalid_argument("unsigned integer");
+  return value.get<std::uint64_t>();
+}
+Json cellJson(const mgg::CoverageCellId& id) {
+  return {{"x",id.x},{"y",id.y},{"z",id.z},
+      {"layer",id.layer == mgg::CoverageLayer::kGround ? "ground" : "aerial"}};
+}
+mgg::CoverageCellId cellFrom(const Json& value) {
+  const auto layer = value.at("layer").get<std::string>();
+  if (layer != "ground" && layer != "aerial") throw std::invalid_argument("cell layer");
+  for (const auto* coordinate : {"x","y","z"}) {
+    const auto& number=value.at(coordinate);
+    if (!number.is_number_integer() || (number.is_number_unsigned() &&
+        number.get<std::uint64_t>()>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+      throw std::invalid_argument("cell coordinate");
+  }
+  mgg::CoverageCellId id{value.at("x").get<std::int64_t>(),value.at("y").get<std::int64_t>(),
+      value.at("z").get<std::int64_t>(),layer == "ground" ? mgg::CoverageLayer::kGround : mgg::CoverageLayer::kAerial};
+  if (id.layer == mgg::CoverageLayer::kGround && id.z != 0) throw std::invalid_argument("ground z");
+  return id;
+}
+Json evidenceJson(const mgg::CoverageRevision& r) {
+  return {{"map_epoch",r.map_epoch},{"map_revision",r.map_revision},
+      {"solution_order",{r.solution_revision,r.solution_optimizer}},{"solution_origin",r.solution_origin}};
+}
+mgg::CoverageRevision evidenceFrom(const Json& value, const std::string& frame) {
+  const auto optimizer=unsignedValue(value.at("solution_order").at(1));
+  const auto origin=unsignedValue(value.at("solution_origin"));
+  if (optimizer>UINT32_MAX || origin>UINT32_MAX || value.at("solution_order").size()!=2)
+    throw std::invalid_argument("solution identity");
+  return {frame,unsignedValue(value.at("map_epoch")),
+      unsignedValue(value.at("solution_order").at(0)),unsignedValue(value.at("map_revision")),
+      static_cast<std::uint32_t>(optimizer),static_cast<std::uint32_t>(origin)};
+}
+bool sameEvidence(const mgg::CoverageRevision& a, const mgg::CoverageRevision& b) {
+  return a.deployment_frame == b.deployment_frame && a.map_epoch == b.map_epoch &&
+      a.map_revision == b.map_revision && mgg::sameCoverageSolution(a,b);
+}
+Json authorityJson(const mgg::MolaSnapshotRequest& authority) {
+  return {{"component_id",authority.component_id},{"geometry_revision",authority.geometry_revision},
+      {"evidence",evidenceJson(*authority.coverage_revision)}};
+}
+}
+
+struct CoverageAttemptState {
+  struct Offer { mgg::CoverageCellId cell; mgg::CoverageRevision evidence; Json wire; };
+  struct Peer { std::uint64_t boot=0, sequence=0; std::set<std::uint64_t> retired; Json snapshot; };
+  struct Result { mgg::CoverageCellId cell; mgg::CoverageRevision evidence; Json wire; };
+  struct DroneAdmission {
+    std::string session, request;
+    std::uint64_t goal=0, cancellation=0, request_generation=0, exploration_generation=0;
+    mgg::CoverageCellId cell;
+    mgg::CoverageRevision evidence;
+    mgg::MolaSnapshotRequest authority;
+    std::string offer;
+    enum class Advisory { kCurrent, kPending, kSuperseded };
+    Advisory advisory=Advisory::kCurrent;
+  };
+  std::deque<DroneAdmission> drone_admissions;
+  std::map<mgg::CoverageCellId,Offer> offers;
+  std::map<int,Peer> peers;
+  std::map<std::string,Result> results;
+  std::map<std::uint64_t,std::uint64_t> seen_attempts;
+  std::uint64_t local_epoch=0;
+  std::set<std::uint64_t> retired_local_epochs;
+  std::optional<std::pair<int,std::string>> selected_offer;
+  std::uint64_t next_offer=0, sequence=0;
+  std::string last_payload, last_operator_payload;
+  std::uint64_t operator_sequence=0;
+};
+
+void PlannerNode::setupCoverageAttempts() {
+  if (exploration_architecture_ != "v2" || coverage_attempts_) return;
+  coverage_attempts_ = std::make_shared<CoverageAttemptState>();
+  coverage_attempts_pub_ = create_publisher<std_msgs::msg::String>(
+      "coverage_attempts",rclcpp::QoS(1).reliable().transient_local());
+  coverage_failures_pub_ = create_publisher<std_msgs::msg::String>(
+      "coverage_failures",rclcpp::QoS(1).reliable().transient_local());
+  rclcpp::SubscriptionOptions options; options.callback_group=callback_group_;
+  coverage_peer_state_sub_ = create_subscription<std_msgs::msg::String>("coverage_peer_state",
+      rclcpp::QoS(10).reliable(),[this](std_msgs::msg::String::ConstSharedPtr message){onCoveragePeerState(message);},options);
+  coverage_drone_attempt_sub_=create_subscription<std_msgs::msg::String>("coverage_drone_attempt",
+      rclcpp::QoS(10).reliable(),[this](std_msgs::msg::String::ConstSharedPtr message){onCoverageDroneAttempt(message);},options);
+  coverage_attempts_timer_ = create_timer(std::chrono::seconds(1),[this]{
+      const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
+      refreshCoverage();
+      auto& admissions=coverage_attempts_->drone_admissions;
+      if (!admissions.empty() && admissions.back().advisory==CoverageAttemptState::DroneAdmission::Advisory::kPending) {
+        // Retry one authenticated advisory fact after ordinary map refresh.
+        // Clear first: every identity/correction rejection permanently drops it;
+        // only a still-compatible pending load may defer it again.
+        auto& admission=admissions.back();
+        admission.advisory=CoverageAttemptState::DroneAdmission::Advisory::kCurrent;
+        auto message=std::make_shared<std_msgs::msg::String>();
+        message->data=Json{{"session_id",admission.session},{"request_id",admission.request},
+            {"goal_id",admission.goal},{"terminal",false},
+            {"reason","adapter_preflight_wall_refusal"}}.dump();
+        onCoverageDroneAttempt(message);
+      }
+      publishCoverageAttempts(); },callback_group_);
+}
+
+void PlannerNode::rememberCoverageDroneGoal(const mgg_msgs::srv::PlannerSrv::Request& request,
+    const mgg_msgs::srv::PlannerSrv::Response& response) {
+  if (!droneExplorationV2() || !coverage_attempts_ || request.session_id.empty() ||
+      request.request_id.empty() || !response.goal_id || response.path.empty()) return;
+  // A new published path supersedes old unflown proposals even if its own
+  // immutable coverage admission cannot be captured during a successor load.
+  for (auto& old:coverage_attempts_->drone_admissions)
+    if (old.session!=request.session_id || old.request!=request.request_id || old.goal!=response.goal_id)
+      old.advisory=CoverageAttemptState::DroneAdmission::Advisory::kSuperseded;
+  if (!coverage_ || !coverage_target_cell_ || !mola_map_ ||
+      mola_map_->coverageEvidence()!=coverage_evidence_) return;
+  const auto authority=mola_map_->activeRequest();
+  const auto* cell=coverage_->find(*coverage_target_cell_);
+  if (!authority || !coverageRouteAuthorityMatches(*authority) || !cell || !cell->evidence ||
+      !cell->work_complete) return;
+  auto& admissions=coverage_attempts_->drone_admissions;
+  const auto cancellation=cancellations_.load();
+  admissions.erase(std::remove_if(admissions.begin(),admissions.end(),[&](const auto& old){
+    return old.session!=request.session_id || old.cancellation!=cancellation ||
+        (old.request==request.request_id && old.goal==response.goal_id);
+  }),admissions.end());
+  admissions.push_back({request.session_id,request.request_id,response.goal_id,cancellation,
+      request_generation_.load(),exploration_generation_.load(),
+      *coverage_target_cell_,*cell->evidence,*authority,currentCoverageOfferId(*coverage_target_cell_)});
+  while (admissions.size()>16) admissions.pop_front();
+}
+
+void PlannerNode::onCoverageDroneAttempt(std_msgs::msg::String::ConstSharedPtr message) {
+  const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
+  if (!droneExplorationV2() || !coverage_attempts_ || !coverage_drone_active_ || message->data.size()>4096) return;
+  try {
+    const auto result=Json::parse(message->data);
+    const bool terminal=result.at("terminal").get<bool>();
+    if (terminal) {
+      if (result.at("reason")!="ego_initial_geometric_exhaustion" ||
+          !unsignedValue(result.at("ego_command_sequence")) ||
+          unsignedValue(result.at("ego_command_sequence"))!=unsignedValue(result.at("ego_goal_sequence"))) return;
+    } else if (result.at("reason")!="adapter_preflight_wall_refusal") return;
+    const auto session=result.at("session_id").get<std::string>();
+    const auto request=result.at("request_id").get<std::string>();
+    const auto goal=unsignedValue(result.at("goal_id"));
+    if (session!=coverage_drone_session_) return;
+    // Cancel may arrive on the independent input executor, even while no
+    // planning callback runs. Its generation, not the interruption counter,
+    // fences a delayed result after the same session is reactivated.
+    const std::lock_guard<std::mutex> cancellation_fence(cancellation_mutex_);
+    auto& admissions=coverage_attempts_->drone_admissions;
+    const auto found=std::find_if(admissions.begin(),admissions.end(),[&](const auto& item){
+      return item.session==session && item.request==request && item.goal==goal &&
+          item.cancellation==cancellations_.load() &&
+          item.request_generation==request_generation_.load() &&
+          item.exploration_generation==exploration_generation_.load();
+    });
+    if (found==admissions.end()) return;
+    const auto admission=*found;
+    bool recorded=false;
+    if (terminal) {
+      recorded=recordCoverageAttempt(admission.cell,admission.authority,admission.evidence,true,
+          "ego_initial_geometric_exhaustion",unsignedValue(result.at("planner_epoch")),
+          unsignedValue(result.at("attempt_sequence")),admission.offer);
+    } else {
+      // An adapter refusal is not a completed EGO planning attempt. Keep its
+      // cooldown out of EGO's epoch/sequence retirement state, and never let
+      // a replaced, unflown proposal block newer work.
+      if (found->advisory==CoverageAttemptState::DroneAdmission::Advisory::kSuperseded) return;
+      found->advisory=CoverageAttemptState::DroneAdmission::Advisory::kSuperseded;
+      if (std::next(found)!=admissions.end() || !coverage_ || !mola_map_ ||
+          !coverage_target_cell_ || !(*coverage_target_cell_==admission.cell) ||
+          !coverageRouteAuthorityMatches(admission.authority) ||
+          robot_params_.coverage_type<0 || robot_params_.coverage_type>3) return;
+      const auto* current=coverage_->find(admission.cell);
+      if (!current || current->retired || !current->evidence || !current->work_complete ||
+          !sameEvidence(*current->evidence,admission.evidence) ||
+          (!admission.offer.empty() && currentCoverageOfferId(admission.cell)!=admission.offer)) return;
+      if (!coverage_ready_ || mola_map_->coverageEvidence()!=coverage_evidence_) {
+        found->advisory=CoverageAttemptState::DroneAdmission::Advisory::kPending;
+        return;
+      }
+      // An unrelated compatible global update does not erase an unchanged
+      // cell's short operational cooldown. Exact current evidence is required;
+      // this never certifies a path, persistent wall, or terminal failure.
+      const mgg::CoverageAttempt attempt{static_cast<int>(planning_params_.robot_id),
+          "adapter_preflight_wall_refusal",0,0,admission.offer,admission.evidence};
+      recorded=coverage_->reportFailure(admission.cell,admission.evidence,robot_params_.coverage_type,
+          false,now().seconds(),tour_params_.route_retry_s,attempt);
+      if (recorded) publishCoverageAttempts();
+    }
+    if (!recorded) return;
+    admissions.erase(found);
+    if (coverage_target_cell_ && *coverage_target_cell_==admission.cell) {
+      tour_planner_->releaseTarget();
+      coverage_target_cell_.reset();
+      coverage_target_position_.reset();
+    }
+  } catch (const std::exception&) { return; }
+}
+
+std::string PlannerNode::currentCoverageOfferId(const mgg::CoverageCellId& cell) const {
+  if (!coverage_attempts_ || !coverage_attempts_->selected_offer) return {};
+  const auto& [source,id]=*coverage_attempts_->selected_offer;
+  const auto peer=coverage_attempts_->peers.find(source);
+  if (peer == coverage_attempts_->peers.end()) return {};
+  for (const auto& offer:peer->second.snapshot.value("offers",Json::array()))
+    if (offer.at("offer_id")==id && cellFrom(offer.at("cell"))==cell) return id;
+  return {};
+}
+
+std::optional<mgg::CoverageCellId> PlannerNode::offeredCoverageCell() {
+  if (!coverage_attempts_ || !coverage_ || !coverage_ready_ || !mola_map_ ||
+      mola_map_->coverageEvidence()!=coverage_evidence_ || robot_params_.coverage_type<0 ||
+      robot_params_.coverage_type>3) return std::nullopt;
+  // Never rebind an in-flight target to a newly arriving offer. Its original
+  // token is part of the immutable guidance/attempt identity.
+  if (coverage_target_cell_) {
+    if (!currentCoverageOfferId(*coverage_target_cell_).empty()) return coverage_target_cell_;
+    return std::nullopt;
+  }
+  const auto bit=std::uint32_t{1} << robot_params_.coverage_type;
+  for (const auto& [source,peer]:coverage_attempts_->peers) {
+    if (peer.snapshot.value("deployment_frame",std::string{}) != coverage_->revision().deployment_frame) continue;
+    for (const auto& offer:peer.snapshot.value("offers",Json::array())) {
+      const auto id=offer.at("offer_id").get<std::string>();
+      if (!(offer.at("eligible_types").get<std::uint32_t>() & bit) ||
+          coverage_attempts_->results.count(id)) continue;
+      const auto cell=cellFrom(offer.at("cell"));
+      const auto* own=coverage_->find(cell);
+      if (!own || own->retired || !own->work_complete || !own->has_frontiers ||
+          !(own->eligible_types & bit) || !coverage_->retryAvailable(cell,robot_params_.coverage_type,now().seconds())) continue;
+      // Offered work uses our own current observations, never the peer's map.
+      if (own->owner!=static_cast<int>(planning_params_.robot_id))
+        coverage_->setClaim(cell,planning_params_.robot_id,own->claim_version+1);
+      coverage_attempts_->selected_offer={{source,id}};
+      return cell;
+    }
+  }
+  coverage_attempts_->selected_offer.reset();
+  return std::nullopt;
+}
+
+bool PlannerNode::recordCoverageAttempt(const mgg::CoverageCellId& cell,
+    const mgg::MolaSnapshotRequest& authority, const mgg::CoverageRevision& evidence,
+    bool terminal, const std::string& reason, std::uint64_t epoch, std::uint64_t sequence,
+    const std::string& offer_id) {
+  if (!coverage_attempts_ || !coverage_ || !coverage_ready_ || !mola_map_ ||
+      mola_map_->coverageEvidence()!=coverage_evidence_ || !coverageRouteAuthorityMatches(authority) ||
+      !epoch || !sequence || reason.empty() || reason.size()>128 ||
+      robot_params_.coverage_type<0 || robot_params_.coverage_type>3) return false;
+  const auto active=mola_map_->activeRequest();
+  if (!active || active->geometry_revision!=authority.geometry_revision) return false;
+  const auto* current=coverage_->find(cell);
+  if (!current || !current->evidence || !current->work_complete ||
+      !sameEvidence(*current->evidence,evidence)) return false;
+  auto& state=*coverage_attempts_;
+  if (state.retired_local_epochs.count(epoch)) return false;
+  if (!state.seen_attempts.count(epoch) && state.seen_attempts.size()>=64) return false;
+  if (state.seen_attempts[epoch]>=sequence) return false;
+  int offer_owner=-1;
+  if (!offer_id.empty()) {
+    for (const auto& [source,peer]:state.peers)
+      for (const auto& offer:peer.snapshot.value("offers",Json::array()))
+        if (offer.at("offer_id")==offer_id && cellFrom(offer.at("cell"))==cell &&
+            (offer.at("eligible_types").get<std::uint32_t>() & (std::uint32_t{1}<<robot_params_.coverage_type)))
+          offer_owner=source;
+    if (offer_owner<0 || (!state.results.count(offer_id) && state.results.size()>=kBatch)) return false;
+  }
+  mgg::CoverageAttempt attempt{static_cast<int>(planning_params_.robot_id),reason,epoch,sequence,offer_id,evidence};
+  if (!coverage_->reportFailure(cell,evidence,robot_params_.coverage_type,terminal,
+      now().seconds(),tour_params_.route_retry_s,attempt)) return false;
+  if (state.local_epoch && state.local_epoch!=epoch) state.retired_local_epochs.insert(state.local_epoch);
+  state.local_epoch=epoch;
+  state.seen_attempts[epoch]=sequence;
+  if (terminal && offer_owner>=0) {
+    Json result=authorityJson(authority);
+    result["evidence"]=evidenceJson(evidence);
+    result.update({{"offer_id",offer_id},{"source_robot",offer_owner},{"cell",cellJson(cell)},
+        {"terminal",true},{"reason",reason},{"planner_epoch",epoch},{"attempt_sequence",sequence}});
+    state.results[offer_id]={cell,evidence,result};
+  }
+  publishCoverageAttempts();
+  return true;
+}
+
+void PlannerNode::publishCoverageAttempts() {
+  if (!coverage_attempts_ || !coverage_ || !coverage_ready_ || !mola_map_ ||
+      mola_map_->coverageEvidence()!=coverage_evidence_ || robot_params_.coverage_type<0 ||
+      robot_params_.coverage_type>3) return;
+  const auto authority=mola_map_->activeRequest();
+  if (!authority || !authority->coverage_revision || !coverageRouteAuthorityMatches(*authority)) return;
+  auto& state=*coverage_attempts_;
+  for(auto it=state.offers.begin();it!=state.offers.end();) {
+    const auto* cell=coverage_->find(it->first);
+    if(!cell || !cell->evidence || !sameEvidence(*cell->evidence,it->second.evidence) ||
+        cell->retired || cell->state!=mgg::CoverageState::kBlocked) it=state.offers.erase(it);
+    else ++it;
+  }
+  for(auto it=state.results.begin();it!=state.results.end();) {
+    const auto* cell=coverage_->find(it->second.cell);
+    bool offered=false;
+    for(const auto& [_,peer]:state.peers) for(const auto& offer:peer.snapshot.value("offers",Json::array()))
+      offered |= offer.at("offer_id")==it->first;
+    if(!offered || !cell || !cell->evidence || !sameEvidence(*cell->evidence,it->second.evidence))
+      it=state.results.erase(it);
+    else {
+      // Explicitly reaffirm unchanged cell evidence under our current
+      // authority; no peer compares this revision to its own map.
+      it->second.wire["component_id"]=authority->component_id;
+      it->second.wire["geometry_revision"]=authority->geometry_revision;
+      ++it;
+    }
+  }
+  // A peer may offer the same cell after our own attempt already finished.
+  // Rebind that existing, still-current own evidence to its token; do not
+  // invent another search or require a robot to repeat an identical failure.
+  for (const auto& [source,peer]:state.peers) {
+    if (peer.snapshot.at("deployment_frame")!=coverage_->revision().deployment_frame) continue;
+    for (const auto& offer:peer.snapshot.at("offers")) {
+      const auto token=offer.at("offer_id").get<std::string>();
+      if (state.results.count(token) || state.results.size()>=kBatch ||
+          !(offer.at("eligible_types").get<std::uint32_t>() & (std::uint32_t{1}<<robot_params_.coverage_type))) continue;
+      const auto id=cellFrom(offer.at("cell"));
+      const auto* cell=coverage_->find(id);
+      if (!cell || !cell->evidence || !cell->work_complete || cell->retired) continue;
+      const auto& failure=cell->failures[robot_params_.coverage_type];
+      const auto& attempt=failure.attempt;
+      if (!failure.complete || attempt.source_robot!=static_cast<int>(planning_params_.robot_id) ||
+          !attempt.source_evidence || !sameEvidence(*attempt.source_evidence,*cell->evidence) ||
+          !attempt.planner_epoch || !attempt.attempt_sequence || attempt.reason.empty()) continue;
+      Json result=authorityJson(*authority);
+      result.update({{"offer_id",token},{"source_robot",source},{"cell",cellJson(id)},
+          {"terminal",true},{"reason",attempt.reason},{"planner_epoch",attempt.planner_epoch},
+          {"attempt_sequence",attempt.attempt_sequence},{"evidence",evidenceJson(*cell->evidence)}});
+      state.results.emplace(token,CoverageAttemptState::Result{id,*cell->evidence,result});
+    }
+  }
+  Json cells=Json::array();
+  for(const auto& [id,cell]:coverage_->cells()) {
+    if(cell.retired || !cell.evidence || (cell.state!=mgg::CoverageState::kBlocked &&
+        cell.state!=mgg::CoverageState::kUnreachable)) continue;
+    Json failures=Json::array(); std::uint32_t remaining=cell.eligible_types;
+    for(unsigned type=0;type<cell.failures.size();++type) {
+      const auto& failed=cell.failures[type]; if(!failed.blocked) continue;
+      if(failed.complete) remaining &= ~(std::uint32_t{1}<<type);
+      failures.push_back({{"robot_type",type},{"source_robot",failed.attempt.source_robot<0 ? static_cast<int>(planning_params_.robot_id) : failed.attempt.source_robot},
+          {"reason",failed.attempt.reason.empty() ? "temporary_local_failure" : failed.attempt.reason},{"terminal",failed.complete},
+          {"planner_epoch",failed.attempt.planner_epoch},{"attempt_sequence",failed.attempt.attempt_sequence}});
+    }
+    cells.push_back({{"cell",cellJson(id)},{"state",cell.state==mgg::CoverageState::kUnreachable ? "unreachable":"blocked"},
+        {"eligible_types",cell.eligible_types},{"failures",failures}});
+    if(cell.work_complete && cell.failures[robot_params_.coverage_type].complete && remaining &&
+        !state.offers.count(id) && state.offers.size()<kBatch) {
+      Json offer=authorityJson(*authority);
+      const auto token=std::to_string(planning_params_.robot_id)+":"+
+          std::to_string(planner_config_state_.incarnation)+":"+std::to_string(++state.next_offer);
+      offer.update({{"offer_id",token},{"cell",cellJson(id)},{"eligible_types",remaining},
+          {"evidence",evidenceJson(*cell.evidence)}});
+      state.offers.emplace(id,CoverageAttemptState::Offer{id,*cell.evidence,offer});
+    }
+  }
+  Json snapshot=authorityJson(*authority);
+  snapshot["evidence"]=evidenceJson(coverage_->revision());
+  snapshot.update({{"version",1},{"source_robot",planning_params_.robot_id},
+      {"robot_type",robot_params_.coverage_type},{"boot",planner_config_state_.incarnation},
+      {"deployment_frame",authority->coverage_revision->deployment_frame},
+      {"offers",Json::array()},{"results",Json::array()},{"cells",cells}});
+  for(const auto& [_,offer]:state.offers) snapshot["offers"].push_back(offer.wire);
+  for(const auto& [_,result]:state.results) snapshot["results"].push_back(result.wire);
+  auto operator_snapshot=snapshot;
+  operator_snapshot["offers"]=Json::array();
+  operator_snapshot["results"]=Json::array();
+  const auto operator_content=operator_snapshot.dump();
+  if(operator_content!=state.last_operator_payload) {
+    state.last_operator_payload=operator_content;
+    operator_snapshot["sequence"]=++state.operator_sequence;
+    std_msgs::msg::String report; report.data=operator_snapshot.dump();
+    coverage_failures_pub_->publish(report);
+  }
+  snapshot["cells"]=Json::array();
+  const auto content=snapshot.dump();
+  // Leave room for the adapter's source-bound envelope. Oversized input
+  // strings are rejected on admission; bounded work stays in the ledger.
+  if(content.size()>60000) return;
+  if(content!=state.last_payload) { state.last_payload=content; ++state.sequence; }
+  snapshot["sequence"]=state.sequence;
+  std_msgs::msg::String message; message.data=snapshot.dump();
+  coverage_attempts_pub_->publish(message);
+}
+
+void PlannerNode::onCoveragePeerState(std_msgs::msg::String::ConstSharedPtr message) {
+  const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
+  if(!coverage_attempts_ || !coverage_ || !coverage_ready_ || !coverage_evidence_ || !mola_map_ ||
+      mola_map_->coverageEvidence()!=coverage_evidence_ || !coverageSkeletonReady() ||
+      message->data.size()>65536) return;
+  try {
+    const auto snapshot=Json::parse(message->data);
+    const auto source_number=unsignedValue(snapshot.at("source_robot"));
+    const auto type_number=unsignedValue(snapshot.at("robot_type"));
+    if (!source_number || source_number>static_cast<std::uint64_t>(std::numeric_limits<int>::max()) || type_number>3) return;
+    const auto source=static_cast<int>(source_number);
+    const auto type=static_cast<unsigned>(type_number);
+    const auto boot=unsignedValue(snapshot.at("boot"));
+    const auto sequence=unsignedValue(snapshot.at("sequence"));
+    if(unsignedValue(snapshot.at("version"))!=1 || source<=0 || source==static_cast<int>(planning_params_.robot_id) ||
+        type>3 || !boot || !sequence ||
+        snapshot.at("deployment_frame")!=coverage_->revision().deployment_frame ||
+        !snapshot.at("offers").is_array() || snapshot.at("offers").size()>kBatch ||
+        !snapshot.at("results").is_array() || snapshot.at("results").size()>kBatch) return;
+    const auto frame=snapshot.at("deployment_frame").get<std::string>();
+    const auto peer_evidence=evidenceFrom(snapshot.at("evidence"),frame);
+    if(snapshot.at("component_id").get<std::string>().empty() ||
+       snapshot.at("geometry_revision").get<std::string>().empty()) return;
+    for(const auto& offer:snapshot.at("offers")) {
+      cellFrom(offer.at("cell")); evidenceFrom(offer.at("evidence"),frame);
+      const auto token=offer.at("offer_id").get<std::string>();
+      const auto prefix=std::to_string(source)+":"+std::to_string(boot)+":";
+      if(token.rfind(prefix,0)!=0 || token.size()>128 ||
+          !unsignedValue(offer.at("eligible_types")) || unsignedValue(offer.at("eligible_types"))>15 ||
+          offer.at("component_id").get<std::string>().empty() ||
+          offer.at("geometry_revision").get<std::string>().empty()) return;
+    }
+    for(const auto& result:snapshot.at("results")) {
+      cellFrom(result.at("cell")); evidenceFrom(result.at("evidence"),frame);
+      if(!unsignedValue(result.at("source_robot")) ||
+          unsignedValue(result.at("source_robot"))>static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+          result.at("component_id").get<std::string>().empty() ||
+          result.at("geometry_revision").get<std::string>().empty()) return;
+      result.at("terminal").get<bool>();
+      if(result.at("reason").get<std::string>().empty() ||
+          result.at("reason").get<std::string>().size()>128 ||
+          result.at("offer_id").get<std::string>().size()>128 ||
+          !unsignedValue(result.at("planner_epoch")) || !unsignedValue(result.at("attempt_sequence"))) return;
+    }
+    auto& state=*coverage_attempts_;
+    if(!state.peers.count(source) && state.peers.size()>=32) return;
+    auto& peer=state.peers[source];
+    if(peer.retired.count(boot) || (peer.boot==boot && sequence<=peer.sequence) ||
+        (peer.boot==boot && peer.snapshot.at("robot_type")!=snapshot.at("robot_type"))) return;
+    if(peer.boot && peer.boot!=boot) {
+      if(peer.retired.size()>=32) return;
+      peer.retired.insert(peer.boot);
+    }
+    const bool changed=peer.boot && (peer.boot!=boot ||
+        peer.snapshot.at("evidence")!=snapshot.at("evidence") ||
+        peer.snapshot.at("component_id")!=snapshot.at("component_id") ||
+        peer.snapshot.at("geometry_revision")!=snapshot.at("geometry_revision"));
+    if(changed) for(const auto& [id,cell]:coverage_->cells())
+      for(unsigned t=0;t<cell.failures.size();++t)
+        if(cell.failures[t].attempt.source_robot==source) coverage_->withdrawFailure(id,t);
+    peer.boot=boot; peer.sequence=sequence; peer.snapshot=snapshot;
+    for(const auto& result:snapshot.at("results")) {
+      if(result.at("source_robot")!=planning_params_.robot_id || !result.at("terminal").get<bool>()) continue;
+      const auto id=cellFrom(result.at("cell"));
+      const auto offer=state.offers.find(id);
+      const auto* cell=coverage_->find(id);
+      const auto own_bit=std::uint32_t{1}<<type;
+      const auto result_evidence=evidenceFrom(result.at("evidence"),frame);
+      if(offer==state.offers.end() || offer->second.wire.at("offer_id")!=result.at("offer_id") ||
+          !cell || !cell->evidence || !cell->work_complete ||
+          !sameEvidence(*cell->evidence,offer->second.evidence) ||
+          !(offer->second.wire.at("eligible_types").get<std::uint32_t>() & own_bit) ||
+          result_evidence.map_epoch!=peer_evidence.map_epoch ||
+          !mgg::sameCoverageSolution(result_evidence,peer_evidence) ||
+          result.at("component_id")!=snapshot.at("component_id") ||
+          result.at("geometry_revision")!=snapshot.at("geometry_revision")) continue;
+      mgg::CoverageAttempt attempt{source,result.at("reason").get<std::string>(),
+          result.at("planner_epoch").get<std::uint64_t>(),result.at("attempt_sequence").get<std::uint64_t>(),
+          result.at("offer_id").get<std::string>(),result_evidence};
+      coverage_->reportFailure(id,*cell->evidence,type,true,now().seconds(),tour_params_.route_retry_s,attempt);
+    }
+    publishCoverageAttempts();
+  } catch(const std::exception&) { return; }
+}
+} // namespace mgg_ros

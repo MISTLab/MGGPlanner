@@ -292,7 +292,39 @@ TEST(DroneViewpoints, LCorner) {
     return (v.state.head<3>() - endpoint).norm() < 1e-8;
   }));
   EXPECT_NE(map.getRayStatus({0.1, 1.5, 1.7}, endpoint, true), VoxelStatus::kFree);
+  StateVec home_goal; home_goal << endpoint, 0;
+  EXPECT_TRUE(droneDwellAdmissible(map, home_goal, 1.0));
 }
 
 }  // namespace
+
+TEST(DroneViewpoints, ExactFallbackEndpointSharesBandAndDwellAdmission) {
+  RollingVoxelMap map(viewpointWindow());
+  observeRoom(map);
+  StateVec endpoint; endpoint << 1.5, .1, 1.7, 0;
+  EXPECT_TRUE(droneViewpointAdmissible(map, endpoint, params()));
+  endpoint[2] = .45;
+  EXPECT_FALSE(droneViewpointAdmissible(map, endpoint, params()));
+  endpoint[2] = 2.8;
+  EXPECT_FALSE(droneViewpointAdmissible(map, endpoint, params()));
+  endpoint[2] = 1.7;
+  map.insertScan({Eigen::Vector3d(1.9, .1, 1.7)}, Eigen::Vector3d(1.5, .1, 1.7),
+                 Eigen::Vector3d(.1, .1, 3.1));
+  EXPECT_FALSE(droneViewpointAdmissible(map, endpoint, params()));
+}
+
+TEST(DroneViewpoints, HomeDwellDoesNotApplyExplorationBandOrInventUnknownClearance) {
+  RollingVoxelMap map(viewpointWindow());
+  observeRoom(map);
+  StateVec goal(1.5, .1, 1.7, 0);
+  auto narrow = params(); narrow.band_low_m = 1.9;
+  EXPECT_FALSE(droneViewpointAdmissible(map, goal, narrow));
+  EXPECT_TRUE(droneDwellAdmissible(map, goal, 1.0));
+  EXPECT_FALSE(droneDwellAdmissible(map, StateVec(8, 8, 1.7, 0), 1.0));
+  EXPECT_FALSE(droneDwellAdmissible(map, goal, .5));
+  map.insertScan({Eigen::Vector3d(1.9, .1, 1.7)}, goal.head<3>(),
+                 Eigen::Vector3d(.1, .1, 3.1));
+  EXPECT_FALSE(droneDwellAdmissible(map, goal, 1.0));
+}
+
 }  // namespace mgg

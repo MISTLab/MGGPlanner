@@ -24,7 +24,9 @@ bool TourPlanner::needsSolve(const std::vector<FrontierCluster>& clusters,
   const bool interval_elapsed =
       now_s < solved_at_s_ ||
       now_s - solved_at_s_ >= params_.recompute_interval_s;
-  return changed && interval_elapsed;
+  const bool residence_elapsed = now_s < target_since_s_ ||
+      now_s - target_since_s_ >= params_.minimum_residence_s;
+  return (changed || (residence_deferred_ && residence_elapsed)) && interval_elapsed;
 }
 
 const TourPlan& TourPlanner::solve(const std::vector<FrontierCluster>& clusters,
@@ -43,6 +45,7 @@ const TourPlan& TourPlanner::solve(const std::vector<FrontierCluster>& clusters,
   const OpenTour best = solveOpenTour(costs.from_robot, costs.between);
   OpenTour chosen = best;
   bool kept = false;
+  residence_deferred_ = false;
   int current = -1;
   for (std::size_t i = 0; i < clusters.size(); ++i) {
     planningCheckpoint();
@@ -51,10 +54,15 @@ const TourPlan& TourPlanner::solve(const std::vector<FrontierCluster>& clusters,
   if (current >= 0 && !best.order.empty() && best.order.front() != current) {
     const OpenTour committed =
         solveOpenTour(costs.from_robot, costs.between, current);
-    if (!committed.order.empty() && std::isfinite(committed.cost) &&
-        !(best.cost < (1.0 - params_.commit_margin) * committed.cost)) {
-      chosen = committed;
-      kept = true;
+    if (!committed.order.empty() && std::isfinite(committed.cost)) {
+      const bool better = best.cost < (1.0 - params_.commit_margin) * committed.cost;
+      const bool residing = now_s >= target_since_s_ &&
+          now_s - target_since_s_ < params_.minimum_residence_s;
+      if (residing || !better) {
+        chosen = committed;
+        kept = true;
+        residence_deferred_ = residing && better;
+      }
     }
   }
 
@@ -64,7 +72,9 @@ const TourPlan& TourPlanner::solve(const std::vector<FrontierCluster>& clusters,
   for (const int index : chosen.order) plan_.clusters.push_back(clusters[index]);
   const ClusterId next =
       plan_.clusters.empty() ? kNoCluster : plan_.clusters.front().id;
-  if (next != target_) target_since_s_ = now_s;
+  // A simulation clock rewind starts a fresh time origin, not a hold until
+  // the old clock catches up. The decision above treats the old hold as done.
+  if (next != target_ || now_s < target_since_s_) target_since_s_ = now_s;
   target_ = next;
   return plan_;
 }
@@ -72,6 +82,7 @@ const TourPlan& TourPlanner::solve(const std::vector<FrontierCluster>& clusters,
 void TourPlanner::releaseTarget() {
   target_ = kNoCluster;
   released_ = true;
+  residence_deferred_ = false;
 }
 
 bool localPathServesTarget(const Eigen::Vector3d& robot,

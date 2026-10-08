@@ -50,6 +50,12 @@ std::vector<DroneViewpoint> droneViewpoints(
 bool droneViewpointAdmissible(const MapInterface& map, const StateVec& state,
                               const DroneViewpointParams& params);
 
+// Exact goal admission shared by exploration and explicit home: observed
+// free goal, 1 m minimum dwell and observed overhead. No trajectory test or
+// exploration-height rewrite; the execution flight band remains authoritative.
+bool droneDwellAdmissible(const MapInterface& map, const StateVec& state,
+                          double clearance_m);
+
 int visibleFrontierGain(const MapInterface& map, const StateVec& view,
                         const DroneCluster& cluster,
                         const DroneViewpointParams& params);

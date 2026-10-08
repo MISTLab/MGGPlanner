@@ -1,4 +1,5 @@
 #include "mgg_ros/keyframe_trajectory.h"
+#include <limits>
 
 #include <fstream>
 #include <map>
@@ -61,6 +62,22 @@ bool parseGraphSolution(const std::string& text, const std::string& robot_id,
     parsed.epoch = revision.at("epoch").get<std::uint64_t>();
     parsed.revision = revision.at("revision").get<std::uint64_t>();
 
+    if (document.contains("solution_order") || document.contains("solution_origin")) {
+      const auto& order = document.at("solution_order");
+      const auto& origin = document.at("solution_origin");
+      if (!order.is_array() || order.size() != 2 ||
+          !order[0].is_number_unsigned() || !order[1].is_number_unsigned() ||
+          !origin.is_number_unsigned() ||
+          order[1].get<std::uint64_t>() > std::numeric_limits<std::uint32_t>::max() ||
+          origin.get<std::uint64_t>() > std::numeric_limits<std::uint32_t>::max()) {
+        error = "invalid full graph solution identity";
+        return false;
+      }
+      parsed.solution_identity = std::array<std::uint64_t, 3>{
+          order[0].get<std::uint64_t>(), order[1].get<std::uint64_t>(),
+          origin.get<std::uint64_t>()};
+    }
+
     std::set<std::string> sessions;
     std::map<std::pair<std::string, std::uint64_t>, Eigen::Isometry3d>
         by_session_seq;
@@ -68,6 +85,16 @@ bool parseGraphSolution(const std::string& text, const std::string& robot_id,
       const nlohmann::json& id = pose.at("keyframe_id");
       if (id.at("robot_id").get<std::string>() != robot_id) continue;
       const std::string session = id.at("session_id").get<std::string>();
+      if (session.empty()) {
+        error = "a keyframe session_id is empty";
+        return false;
+      }
+      const auto& sequence = id.at("seq");
+      if (!sequence.is_number_integer() ||
+          (!sequence.is_number_unsigned() && sequence.get<std::int64_t>() < 0)) {
+        error = "a keyframe seq is not a nonnegative integer";
+        return false;
+      }
       sessions.insert(session);
       const nlohmann::json& matrix = pose.at("T_component_keyframe");
       if (!matrix.is_array() || matrix.size() != 4) {
@@ -115,8 +142,9 @@ bool parseGraphSolution(const std::string& text, const std::string& robot_id,
       return false;
     }
     parsed.poses.reserve(by_session_seq.size());
+    parsed.identities.reserve(by_session_seq.size());
     for (const auto& [key, pose] : by_session_seq) {
-      (void)key;
+      parsed.identities.push_back({key.first, key.second});
       parsed.poses.push_back(pose);
     }
     trajectory = std::move(parsed);

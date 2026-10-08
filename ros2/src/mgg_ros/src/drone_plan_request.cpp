@@ -57,13 +57,95 @@ bool PlannerNode::answerDronePlanRequest(
     RCLCPP_INFO(get_logger(), "%s", explorationEventLine(
         "selector_request", robot, payload, stamp.seconds()).c_str());
   }
+  refreshCoverage();
+  refreshCoverageSkeleton();
+  std::vector<geometry_msgs::msg::Point> coverage_route;
+  std::optional<mgg::FrontierCluster> coverage_target;
+  const bool coverage_mode = static_cast<bool>(coverage_);
+  if (coverage_mode) {
+    coverage_target = selectCoverageTarget(coverage_route);
+    const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+    if (coverageComplete()) {
+      // Completion needs genuinely empty local observations, not an empty
+      // target-cell filter hiding useful viewpoints in the rest of the window.
+      selector_driver_->clearCoverageTarget();
+    } else if (coverage_target && coverage_target_cell_ && active && coverageSkeletonReady()) {
+      selector_driver_->setCoverageTarget(coverage_target_cell_,
+          active->deployment_from_component * active->component_from_navigation);
+    } else {
+      selector_driver_->setCoverageTarget(std::nullopt, Eigen::Isometry3d::Identity());
+    }
+  } else selector_driver_->clearCoverageTarget();
   const auto answer = selector_driver_->answer(current_state_,
       {request->session_id, request->request_id, request->continuation}, stamp);
   if (answer.goal) {
     best_path_ = {current_state_, answer.goal->state};
     response->goal_id = answer.goal_id;
     global_exploration_ongoing_ = false;
-  } else if (map_->getStatus()) {
+  } else if (coverage_mode && coverage_target && coverageSkeletonReady() && map_->getStatus()) {
+    // Skeleton points guide the next endpoint; EGO owns the transfer.
+    // Each endpoint still needs current observed-ground band and dwell checks.
+    std::vector<mgg::StateVec> sampled{current_state_};
+    double remaining = 20.0;
+    for (const auto& point : coverage_route) {
+      const Eigen::Vector3d end(point.x, point.y, point.z);
+      const mgg::StateVec start = sampled.back();
+      const Eigen::Vector3d delta = end - start.head<3>();
+      const double length = delta.norm();
+      if (!std::isfinite(length)) { sampled.clear(); break; }
+      if (length < 1e-9) continue;
+      const double keep = std::min(length, remaining);
+      const int steps = std::max(1, static_cast<int>(std::ceil(keep / .5)));
+      for (int i = 1; i <= steps; ++i) {
+        mgg::StateVec next = start;
+        next.head<3>() += delta * (keep * i / steps / length);
+        next[3] = std::atan2(delta.y(), delta.x());
+        sampled.push_back(next);
+      }
+      remaining -= keep;
+      if (remaining <= 1e-9) break;
+    }
+    // Retain the skeleton's actual turns as endpoint guidance. Each emitted
+    // goal needs admission, but EGO owns the transfer between goals. An
+    // inadmissible turn limits the prefix; it cannot be skipped to a farther goal.
+    std::vector<std::size_t> turns;
+    std::vector<mgg::StateVec> prefix{current_state_};
+    std::size_t limit = sampled.size();
+    for (std::size_t i = 1; i + 1 < sampled.size(); ++i) {
+      const Eigen::Vector3d before = sampled[i].head<3>() - sampled[i-1].head<3>();
+      const Eigen::Vector3d after = sampled[i+1].head<3>() - sampled[i].head<3>();
+      if (before.dot(after) > 0 &&
+          before.cross(after).norm() <= 1e-9 * before.norm() * after.norm()) continue;
+      auto proposal = prefix;
+      proposal.push_back(sampled[i]);
+      std::vector<Eigen::Vector3d> transfer;
+      for (const auto& state : proposal) transfer.push_back(state.head<3>());
+      if (!selector_driver_->explorationEndpointAdmissible(sampled[i], stamp) ||
+          !no_go_.pathAdmissible(transfer) || !scoutingPathAdmissible(proposal)) {
+        limit = i;
+        break;
+      }
+      turns.push_back(i);
+      prefix.push_back(sampled[i]);
+    }
+    for (std::size_t end = limit; end > 1;) {
+      --end;
+      const auto& point = sampled[end];
+      std::vector<mgg::StateVec> goal{current_state_};
+      for (const auto turn : turns) if (turn < end) goal.push_back(sampled[turn]);
+      goal.push_back(point);
+      std::vector<Eigen::Vector3d> transfer;
+      for (const auto& state : goal) transfer.push_back(state.head<3>());
+      if (!explorationEndpointProgress(point.head<3>()) ||
+          !selector_driver_->explorationEndpointAdmissible(point, stamp) ||
+          !no_go_.pathAdmissible(transfer) || !scoutingPathAdmissible(goal)) continue;
+      if (coverageSkeletonReady()) {
+        best_path_ = std::move(goal);
+        response->goal_id = selector_driver_->allocateGoalId();
+      }
+      break;
+    }
+  } else if (!coverage_mode && map_->getStatus()) {
     refreshSelectorFrontiers(selector_driver_->frontierSnapshot());
     // The selector's waiting status is local, not a ban on valid guidance
     // elsewhere. The existing router checks the observed graph/trail edges.
@@ -102,17 +184,44 @@ bool PlannerNode::answerDronePlanRequest(
       }
     }
   }
+  // Recheck authority after selector work; an asynchronous map update must
+  // not serialize a local goal under a withdrawn coverage placement.
+  if (coverage_mode && !coverageComplete() &&
+      (!coverage_target || !coverageSkeletonReady())) best_path_.clear();
   if (best_path_.empty()) {
+    // A complete local search and failed certified approach may make this
+    // cell unusable for now. Try another cell without asserting unreachability.
+    // Missing observations or withdrawn authority must not spend its retry.
+    if (coverage_mode && coverage_target && coverage_target_cell_ &&
+        !answer.goal && answer.report.complete && answer.report.pending_regions.empty() &&
+        (answer.report.status == mgg::LocalStatus::kBlocked ||
+         answer.report.status == mgg::LocalStatus::kNoLocalTarget) &&
+        coverage_ready_ && coverage_evidence_ && coverageSkeletonReady() &&
+        mola_map_ && mola_map_->coverageEvidence() == coverage_evidence_ &&
+        robot_params_.coverage_type >= 0 && robot_params_.coverage_type <= 3) {
+      const auto* cell = coverage_->find(*coverage_target_cell_);
+      if (cell && cell->evidence && coverage_->reportFailure(*coverage_target_cell_,
+          *cell->evidence, robot_params_.coverage_type, false, stamp.seconds(),
+          tour_params_.route_retry_s)) {
+        tour_planner_->releaseTarget();
+        coverage_target_cell_.reset();
+        coverage_target_position_.reset();
+      }
+    }
     best_path_from_global_graph_ = false;
     global_exploration_ongoing_ = false;
     response->status = answer.report.status == mgg::LocalStatus::kWaitingForMap
         ? kStatusNotReady : kStatusNoPath;
-    // D5: aerial coverage and scouting counts are unavailable in phase 1b.
-    // Neither empty local space nor a missing far chain certifies done.
+    if (coverage_mode && coverageComplete() && answer.report.complete &&
+        answer.report.status == mgg::LocalStatus::kNoLocalTarget &&
+        answer.report.pending_regions.empty() &&
+        answer.report.empty_cycles >= mgg::kDroneDoneEmptyCycles)
+      response->status = kStatusComplete;
     return false;
   }
   for (const auto& state : best_path_) response->path.push_back(toPoseMsg(state));
   response->status = mgg_msgs::srv::PlannerSrv::Response::FORWARD;
+  rememberCoverageDroneGoal(*request, *response);
   return true;
 }
 

@@ -216,7 +216,8 @@ bool latticeEdgeTraversable(const ExpandContext& ctx, const Vertex& from,
 /// vertices. A transient root retains the local standing-start departure
 /// policy; ordinary edges reuse the spatially invalidated certificate cache.
 bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
-                              const StateVec& to, bool root_edge);
+                              const StateVec& to, bool root_edge,
+                              ExpandGraphReport* report_out = nullptr);
 
 /// Adds edges from `new_vertex`, already in `graph`, to every vertex within
 /// nearest_range whose straight connection is between edge_length_min and

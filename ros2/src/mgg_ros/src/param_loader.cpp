@@ -111,6 +111,10 @@ bool ParamLoader::fetch(const std::string& ros1_name,
   return true;
 }
 
+bool ParamLoader::get(const std::string& n, rclcpp::Parameter& value) const {
+  return fetch(n, value);
+}
+
 bool ParamLoader::get(const std::string& n, double& value) const {
   rclcpp::Parameter p;
   if (!fetch(n, p)) return false;
@@ -200,6 +204,16 @@ bool loadRobotParams(const ParamLoader& p, const std::string& ns,
                      mgg::RobotParams& out) {
   std::string s;
   if (p.get(ns + "/type", s) && !parseRobotType(s, out.type)) return false;
+  rclcpp::Parameter coverage_type;
+  if (p.get(ns + "/coverage_type", coverage_type)) {
+    if (coverage_type.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER)
+      return false;
+    const auto index = coverage_type.as_int();
+    if (index < 0 || index > 3 ||
+        ((index == 3) != (out.type == mgg::RobotType::kAerialRobot)))
+      return false;
+    out.coverage_type = static_cast<int>(index);
+  }
   p.get(ns + "/size", out.size);
   p.get(ns + "/size_extension_min", out.size_extension_min);
   p.get(ns + "/size_extension", out.size_extension);
@@ -396,6 +410,7 @@ bool loadTourParams(const ParamLoader& p, const std::string& ns,
   p.get(ns + "/heading_weight", out.heading_weight);
   p.get(ns + "/recompute_interval_s", out.recompute_interval_s);
   p.get(ns + "/commit_margin", out.commit_margin);
+  p.get(ns + "/minimum_residence_s", out.minimum_residence_s);
   p.get(ns + "/route_retry_s", out.route_retry_s);
   mgg::clampTourParams(out);
   return true;

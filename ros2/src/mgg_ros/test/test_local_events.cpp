@@ -45,6 +45,16 @@ TEST(LocalEvents, RequiredFields) {
   EXPECT_EQ(j["map_revision"], 7u);
   EXPECT_DOUBLE_EQ(j["duration_ms"].get<double>(), 3.5);
   EXPECT_FALSE(j.contains("frontier_count"));
+  EXPECT_FALSE(j.contains("blocked_cause"));
+  auto attributed = withStatus(LocalStatus::kBlocked);
+  attributed.blocked_cause = "start_uncertified";
+  attributed.profile.root_edges.tried = 4;
+  attributed.profile.root_edges.status[2] = 3;
+  const auto blocked = localPlanPayload(attributed, "s", "r", 7);
+  EXPECT_EQ(blocked["blocked_cause"], "start_uncertified");
+  EXPECT_EQ(blocked["root_edges"]["tried"], 4);
+  EXPECT_EQ(blocked["root_edges"]["occupied"], 3);
+  EXPECT_FALSE(j.contains("root_edges"));
   EXPECT_EQ(
       localPlanPayload(withStatus(LocalStatus::kBlocked), "s", "r", 7)["outcome"],
       "blocked");

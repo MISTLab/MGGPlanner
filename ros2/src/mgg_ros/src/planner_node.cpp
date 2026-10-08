@@ -20,6 +20,7 @@
 #include "mgg_core/path_turns.h"
 #include "mgg_core/trajectory.h"
 #include "mgg_ros/conversions.h"
+#include "mgg_ros/aerial_home_leg.h"
 #include "mgg_ros/fleet_conversions.h"
 #include "mgg_ros/param_loader.h"
 
@@ -875,6 +876,7 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
       std::chrono::duration<double>(mgg::kGlobalGraphUpdateTimerPeriod),
       [this]() { expandGlobalGraphTimerCallback(); }, callback_group_);
 
+  setupCoverageAttempts();
   if (objectiveRouteIsGuidance()) setupGuidance();
   if (droneExplorationV2()) setupSelectorDriver();
 
@@ -1612,11 +1614,13 @@ std::vector<mgg::FrontierCluster> PlannerNode::tourCandidates(
 }
 
 std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
-    std::string& note) {
+    std::string& note, bool* discovery_target) {
   note.clear();
+  if (discovery_target) *discovery_target = false;
   aerial_fallback_remains_ = false;
   aerial_unknown_progress_clusters_.clear();
-  if (!tour_params_.enabled || global_graph_->getNumVertices() <= 1) {
+  if (!tour_params_.enabled ||
+      (global_graph_->getNumVertices() <= 1 && !discovery_target)) {
     if (global_graph_->getNumVertices() <= 1) tour_at_target_failures_.clear();
     tour_clusters_.clear();
     return std::nullopt;
@@ -1629,21 +1633,25 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
     if (mgg::Vertex* link = linkRobotToGlobalGraph()) relinkAerialHome(link->id);
   }
   std::vector<mgg::FrontierCluster> clusters = globalFrontierClusters();
-  // Keep backoff only for existing clusters, including ones temporarily
-  // reserved by peers. New evidence resets even an already-lapsed aside.
-  for (auto it = tour_at_target_failures_.begin();
-       it != tour_at_target_failures_.end();) {
-    const auto cluster = std::find_if(
-        clusters.begin(), clusters.end(),
-        [&](const mgg::FrontierCluster& c) { return c.id == it->first; });
-    const double gain = it->second.gain;
-    const bool gain_rose = cluster != clusters.end() && gain > 0.0 &&
-        cluster->gain - gain >
-            std::max(kTourSetAsideGainRise * gain, tour_params_.min_cluster_gain);
-    it = cluster == clusters.end() || gain_rose
-             ? tour_at_target_failures_.erase(it) : std::next(it);
+  // Select a candidate tier before solving so a failed persistent probe
+  // cannot erase a discovery target's residence or hysteresis state.
+  const bool allow_discovery = discovery_target && !coverage_ &&
+      (!mola_map_ || have_mapping_snapshot_);
+  std::vector<mgg::FrontierCluster> local_clusters;
+  if (allow_discovery) {
+    local_clusters = mgg::extractFrontierClusters(
+        *local_graph_, fleet_params_.cluster_merge_radius_m,
+        tour_params_.min_cluster_gain, tour_params_.cluster_id_cell_m,
+        [this](const mgg::Vertex& vertex) {
+          return vertex.id != 0 && vertex.state.allFinite() &&
+              (vertex.state.head<2>() - current_state_.head<2>()).norm() >
+                  planning_params_.edge_length_min;
+        });
   }
+  const auto observed_global_clusters = clusters;
+  const auto observed_local_clusters = local_clusters;
   clusters = tourCandidates(std::move(clusters));
+  if (allow_discovery) local_clusters = tourCandidates(std::move(local_clusters));
   const double now_s = now().seconds();
   // Clusters set aside stay out until something that could change the
   // outcome has: the robot's position, new evidence at the cluster (its
@@ -1655,13 +1663,17 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   for (auto it = tour_set_aside_.begin(); it != tour_set_aside_.end();) {
     const TourSetAside& aside = it->second;
     const mgg::ClusterId id = it->first;
-    const auto cluster = std::find_if(
-        clusters.begin(), clusters.end(),
-        [id](const mgg::FrontierCluster& c) { return c.id == id; });
+    const auto find = [id](const auto& candidates) -> const mgg::FrontierCluster* {
+      const auto it = std::find_if(candidates.begin(), candidates.end(),
+          [id](const mgg::FrontierCluster& c) { return c.id == id; });
+      return it == candidates.end() ? nullptr : &*it;
+    };
+    const auto* cluster = find(clusters);
+    if (!cluster) cluster = find(local_clusters);
     // A gain of zero is one never scored (as searchGlobalFrontier reads
     // it): its first score is no rise.
     const bool gain_rose =
-        cluster != clusters.end() && aside.gain > 0.0 &&
+        cluster != nullptr && aside.gain > 0.0 &&
         cluster->gain - aside.gain >
             std::max(kTourSetAsideGainRise * aside.gain,
                      tour_params_.min_cluster_gain);
@@ -1672,12 +1684,46 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
         gain_rose || now_s < aside.at_s || now_s - aside.at_s >= aside.retry_s;
     it = lapsed ? tour_set_aside_.erase(it) : std::next(it);
   }
-  clusters.erase(std::remove_if(clusters.begin(), clusters.end(),
-                                [this](const mgg::FrontierCluster& cluster) {
-                                  return tour_set_aside_.count(cluster.id) >
-                                         0;
-                                }),
-                 clusters.end());
+  const auto remove_aside = [this](auto& candidates) {
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+        [this](const mgg::FrontierCluster& c) { return tour_set_aside_.count(c.id) > 0; }),
+        candidates.end());
+  };
+  remove_aside(clusters);
+  remove_aside(local_clusters);
+  bool discovery = false;
+  mgg::Vertex* persistent_link = nullptr;
+  if (allow_discovery) {
+    if (!clusters.empty()) persistent_link = linkRobotToGlobalGraph();
+    noteGlobalGraphEdges();
+    const auto* distances = persistent_link
+        ? tour_distances_.from(*global_graph_, graph_revision_, persistent_link->id)
+        : nullptr;
+    const bool reachable = distances && std::any_of(clusters.begin(), clusters.end(),
+        [&](const auto& c) {
+          return std::isfinite(mgg::reachedDistance(*distances, c.representative_vertex_id));
+        });
+    if (!reachable) {
+      discovery = true;
+      *discovery_target = true;
+      clusters = std::move(local_clusters);
+    }
+  }
+  // Keep backoff only for existing clusters, including ones temporarily
+  // reserved by peers. New evidence resets even an already-lapsed aside.
+  const auto& observed_clusters = discovery ? observed_local_clusters : observed_global_clusters;
+  for (auto it = tour_at_target_failures_.begin();
+       it != tour_at_target_failures_.end();) {
+    const auto cluster = std::find_if(
+        observed_clusters.begin(), observed_clusters.end(),
+        [&](const mgg::FrontierCluster& c) { return c.id == it->first; });
+    const double gain = it->second.gain;
+    const bool gain_rose = cluster != observed_clusters.end() && gain > 0.0 &&
+        cluster->gain - gain >
+            std::max(kTourSetAsideGainRise * gain, tour_params_.min_cluster_gain);
+    it = cluster == observed_clusters.end() || gain_rose
+             ? tour_at_target_failures_.erase(it) : std::next(it);
+  }
   // Known-forward targets have priority, but a temporary route set-aside
   // must not hide the unknown-progress fallback. Feasibility was checked
   // before this tier preference; it is not a new motion certificate.
@@ -1694,8 +1740,11 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   // Reached: within global_frontier_reach_m of it, as a repositioning's
   // frontier is (onPlanRequest). The next solve chooses freely. A target
   // released as reached once is not released again (tour_reached_cluster_).
+  // V2 releases on frontier completion or failure; proximity alone does not
+  // complete a coverage target or bypass its minimum residence.
   for (const mgg::FrontierCluster& cluster : clusters) {
-    if (cluster.id == tour_planner_->target() &&
+    if (exploration_architecture_ != "v2" &&
+        cluster.id == tour_planner_->target() &&
         cluster.id != tour_reached_cluster_ &&
         (cluster.position - current_state_.head<3>()).norm() <=
             global_frontier_reach_m_) {
@@ -1730,10 +1779,11 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
                                mgg::kGlobalOtherRobotPenalty) !=
                            (tour_value_worth_.count(cluster.id) > 0);
                   });
-  if (worth_changed ||
+  if (discovery || worth_changed ||
       tour_planner_->needsSolve(clusters, graph_revision_,
                                 tour_assignment_version_, now_s)) {
-    mgg::Vertex* link = linkRobotToGlobalGraph();
+    mgg::Vertex* link = discovery ? local_graph_->getVertex(0)
+        : persistent_link ? persistent_link : linkRobotToGlobalGraph();
     if (link == nullptr) {
       tour_clusters_.clear();
       note = "; tour: the robot's pose cannot be linked to the global graph";
@@ -1742,11 +1792,14 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
     noteGlobalGraphEdges();
     relinkAerialHome(link->id);
     const auto started = std::chrono::steady_clock::now();
+    mgg::GraphDistanceCache discovery_distances;
     mgg::TourCostMatrix costs = mgg::computeTourCosts(
-        *global_graph_, graph_revision_, tour_distances_, link->id,
+        discovery ? *local_graph_ : *global_graph_, graph_revision_,
+        discovery ? discovery_distances : tour_distances_, link->id,
         current_state_[3], clusters, tour_params_.heading_weight);
     const auto before_reach_cap = costs.from_robot;
-    const std::vector<double> back = homeDistances(clusters);
+    const std::vector<double> back = discovery
+        ? std::vector<double>(clusters.size(), 0.0) : homeDistances(clusters);
     if (!droneExplorationV2()) mgg::capTourCostsByReach(costs, back, flight_reach_m_);
     if (fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot) {
       for (std::size_t i = 0; i < clusters.size(); ++i) {
@@ -2471,6 +2524,7 @@ void PlannerNode::refreshMapRevision() {
     floor.z() -= robot_params_.size.z() / 2.0;
     mola_map_->setFootprintGroundSupport(floor, robot_params_.size.head<2>(), current_state_[3]);
   }
+  refreshCoverage();
   const std::uint64_t generation = mola_map_->activeGeneration();
   if (generation == observed_map_generation_) return;
   observed_map_generation_ = generation;
@@ -2719,6 +2773,7 @@ void PlannerNode::onOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg) {
                          "ignoring non-finite odometry");
     return;
   }
+  recordCoverageOdometry(msg);
   const auto received = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(input_mutex_);
@@ -2836,9 +2891,29 @@ void PlannerNode::onMappingSnapshot(
       static_cast<std::uint64_t>(msg->source_stamp.sec) * 1000000000ull +
       msg->source_stamp.nanosec;
   std::lock_guard<std::mutex> fence(cancellation_mutex_);
-  mola_map_->requestSnapshot({msg->component_id, msg->epoch,
-                              msg->graph_revision, msg->geometry_revision,
-                              source_stamp_ns, component_from_navigation});
+  mgg::MolaSnapshotRequest snapshot{msg->component_id, msg->epoch,
+      msg->graph_revision, msg->geometry_revision, source_stamp_ns,
+      component_from_navigation};
+  if (msg->deployment_transform_available && msg->solution_available &&
+      !msg->deployment_frame.empty() && msg->solution_optimizer >= 0 &&
+      msg->solution_origin >= 0 &&
+      static_cast<std::uint64_t>(msg->solution_optimizer) <= UINT32_MAX &&
+      static_cast<std::uint64_t>(msg->solution_origin) <= UINT32_MAX) {
+    const auto& dt = msg->deployment_from_component.translation;
+    const auto& dq = msg->deployment_from_component.rotation;
+    const Eigen::Quaterniond rotation(dq.w, dq.x, dq.y, dq.z);
+    const Eigen::Vector3d translation(dt.x, dt.y, dt.z);
+    if (translation.allFinite() && rotation.coeffs().allFinite() &&
+        std::abs(rotation.norm() - 1.0) < 1e-5) {
+      snapshot.deployment_from_component.linear() = rotation.normalized().toRotationMatrix();
+      snapshot.deployment_from_component.translation() = translation;
+      snapshot.coverage_revision = mgg::CoverageRevision{
+          msg->deployment_frame, msg->epoch, msg->solution_clock,
+          msg->graph_revision, static_cast<std::uint32_t>(msg->solution_optimizer),
+          static_cast<std::uint32_t>(msg->solution_origin)};
+    }
+  }
+  mola_map_->requestSnapshot(snapshot);
 }
 
 void PlannerNode::onCoordinationExclusions(
@@ -3817,8 +3892,13 @@ void PlannerNode::expandGlobalGraphTimerCallback() {
 
 void PlannerNode::expandGlobalGraphTimerCallbackImpl() {
   const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
+  applyLatestOdometry();
   auto map_read = mapReadLease();
   refreshMapRevision();
+  refreshCoverageSkeleton();
+  if (droneExplorationV2() && !coverage_drone_session_.empty())
+    emitCoverageProgress(coverage_drone_session_, coverage_drone_active_.load());
+  if (coverage_) return;
   if (planner_trigger_count_ == 0 || home_state_wait_started_) return;
   if (!have_odometry_ || !map_->getStatus()) return;
   // Skip unchanged graph, map and pose inputs after a completed pass.
@@ -5740,6 +5820,7 @@ void PlannerNode::onBuildRequest(
 }
 
 void PlannerNode::cancelPlanning() {
+  coverage_drone_active_ = false;
   // No planner work on the dedicated input thread, even when currently idle.
   std::lock_guard<std::mutex> fence(cancellation_mutex_);
   ++request_generation_;
@@ -5762,6 +5843,7 @@ void PlannerNode::applyPendingCancel() {
 }
 
 void PlannerNode::cancelExplorationPlanning() {
+  coverage_drone_active_ = false;
   // Fence only exploration requests (including those waiting for the planner).
   // Do not clear shared path state: it may belong to a newer operator objective.
   std::lock_guard<std::mutex> fence(cancellation_mutex_);
@@ -5823,6 +5905,16 @@ void PlannerNode::onPlanRequest(
     if (planning_blocked_) response->status = kStatusPlanningBlocked;
     // This is the commit point. No cancellation checkpoint may run after it:
     // a later cancel belongs after this answer, not to an unsent computation.
+    if (droneExplorationV2() && !request->session_id.empty()) {
+      if (!coverage_drone_session_.empty() && coverage_drone_session_ != request->session_id)
+        emitCoverageProgress(coverage_drone_session_, false);
+      const bool starting = !coverage_drone_active_ || coverage_drone_session_ != request->session_id;
+      coverage_drone_session_ = request->session_id;
+      coverage_drone_active_ = true;
+      if (starting || response->status == kStatusComplete)
+        emitCoverageProgress(coverage_drone_session_, true, response->status == kStatusComplete);
+      if (response->status == kStatusComplete) coverage_drone_active_ = false;
+    }
     if (computed) {
       recordSentPath();
       if (!best_path_.empty()) setAcquiringObservations(false);
@@ -5884,6 +5976,14 @@ void PlannerNode::onObjectiveRequest(
     // NAVIGATE is also used for route probes. The adapter explicitly clears
     // exploration before operator objectives; probes must preserve its state.
     onObjectiveRequestImpl(request, response);
+    if (coverage_ && !response->path.empty() &&
+        (objectiveRouteIsGuidance() || (droneExplorationV2() &&
+         request->objective == mgg_msgs::srv::PlanObjective::Request::RETURN_HOME)) &&
+        !coverageSkeletonReady()) {
+      response->path.clear();
+      response->status = mgg_msgs::srv::PlanObjective::Response::BLOCKED;
+      response->reason = "waiting for current skeleton placement";
+    }
     // Impl certifies normal and departure routes before leaving its budget.
     // The unchanged serialized result needs only the authority fence here.
     std::lock_guard<std::mutex> fence(cancellation_mutex_);
@@ -7135,7 +7235,8 @@ void PlannerNode::onObjectiveRequestImpl(
                                                               : "UNKNOWN";
     const auto& g = request->goal.position;
     if (response->status == Service::Response::SUCCEEDED ||
-        response->status == Service::Response::DEPARTURE_FIRST) {
+        response->status == Service::Response::DEPARTURE_FIRST ||
+        response->status == Service::Response::CONTINUE_ROUTE) {
       RCLCPP_INFO(get_logger(),
                   "objective %s route (robot at %.2f, %.2f; goal %.2f, %.2f, "
                   "%.2f): %zu poses %s",
@@ -7196,6 +7297,79 @@ void PlannerNode::onObjectiveRequestImpl(
   if (secondsSince(last_odometry_received_) > odometry_stale_s_) {
     response->status = Service::Response::BLOCKED;
     response->reason = "odometry is stale";
+    return;
+  }
+  if (droneExplorationV2() && coverage_ &&
+      request->objective == Service::Request::RETURN_HOME) {
+    refreshCoverageSkeleton();
+    const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+    const auto goal = fromPoseMsg(request->goal);
+    if (!active || !selector_driver_ || !coverageSkeletonReady() || !goal.allFinite()) {
+      response->status = Service::Response::BLOCKED;
+      response->reason = "waiting for anchored aerial home and finite hover goal";
+      return;
+    }
+    const Eigen::Isometry3d navigation_from_deployment =
+        active->component_from_navigation.inverse() * active->deployment_from_component.inverse();
+    const auto leg = mgg::aerialHomeLeg(coverageSkeletonHomeRoute(),
+        navigation_from_deployment, current_state_, goal,
+        [&](const auto& path) {
+          std::vector<mgg::StateVec> admitted;
+          if (path.empty()) return admitted;
+          admitted.push_back(path.front());
+          for (std::size_t i = 1; i < path.size(); ++i) {
+            if (!selector_driver_->homeEndpointAdmissible(path[i], now())) break;
+            admitted.push_back(path[i]);
+          }
+          return admitted;
+        });
+    std::vector<Eigen::Vector3d> points;
+    for (const auto& pose : leg.path) points.push_back(pose.head<3>());
+    if (leg.status == mgg::AerialHomeLegStatus::kBlocked || leg.path.empty() ||
+        !coverageSkeletonReady() || !no_go_.pathAdmissible(points)) {
+      response->status = Service::Response::BLOCKED;
+      response->reason = leg.status == mgg::AerialHomeLegStatus::kBlocked
+          ? leg.reason : "home exclusion or authority unavailable";
+      return;
+    }
+    for (const auto& pose : leg.path) response->path.push_back(toPoseMsg(pose));
+    response->status = leg.status == mgg::AerialHomeLegStatus::kComplete
+        ? Service::Response::SUCCEEDED : Service::Response::CONTINUE_ROUTE;
+    response->home_route_length_available = leg.home_route_length_available;
+    response->estimated_home_route_length_m = leg.estimated_home_route_length_m;
+    response->reason = leg.reason;
+    return;
+  }
+  if (objectiveRouteIsGuidance() && coverage_) {
+    if (request->objective != Service::Request::NAVIGATE &&
+        request->objective != Service::Request::RETURN_HOME) {
+      response->status = Service::Response::UNSUPPORTED_OBJECTIVE;
+      response->reason = "objective must be NAVIGATE or RETURN_HOME";
+      return;
+    }
+    const Eigen::Vector3d goal(request->goal.position.x, request->goal.position.y,
+                               request->goal.position.z);
+    if (request->objective == Service::Request::NAVIGATE && !goal.allFinite()) {
+      response->status = Service::Response::UNSUPPORTED_OBJECTIVE;
+      response->reason = "goal is not finite";
+      return;
+    }
+    refreshCoverageSkeleton();
+    std::vector<geometry_msgs::msg::Point> guidance;
+    if (!coverageObjectiveRoute(goal, guidance,
+        request->objective == Service::Request::RETURN_HOME)) {
+      response->status = Service::Response::BLOCKED;
+      response->reason = "anchored skeleton/home guidance unavailable";
+      return;
+    }
+    for (const auto& point : guidance) {
+      geometry_msgs::msg::Pose pose;
+      pose.position = point;
+      pose.orientation.w = 1;
+      response->path.push_back(pose);
+    }
+    response->status = Service::Response::SUCCEEDED;
+    response->reason = "anchored skeleton guidance; rolling local planner certifies motion";
     return;
   }
   mgg::StateVec goal;

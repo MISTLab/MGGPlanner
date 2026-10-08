@@ -78,10 +78,8 @@ SelectorReport DroneSelector::cycle(const MapInterface& map,
   checkCommitment(map, at);
 
   SelectorReport report_out = report(map, at);
-  if (report_out.complete)
-    empty_cycles_ = report_out.status == LocalStatus::kNoLocalTarget
-                        ? empty_cycles_ + 1
-                        : 0;
+  empty_cycles_ = report_out.complete && report_out.status == LocalStatus::kNoLocalTarget
+      ? empty_cycles_ + 1 : 0;
   report_out.empty_cycles = empty_cycles_;
   return report_out;
 }
@@ -144,6 +142,7 @@ void DroneSelector::setExclusions(const NoGoZones& scouting,
 }
 
 void DroneSelector::resetSession() {
+  empty_cycles_ = 0;
   commitment_.reset();
   if (retired_.empty()) return;
   retired_.clear();
@@ -455,9 +454,16 @@ const DroneSelector::Candidate* DroneSelector::committedCandidate() const {
   return nullptr;
 }
 
+void DroneSelector::setEligibility(std::function<bool(const Eigen::Vector3d&)> eligible) {
+  eligible_ = std::move(eligible);
+  empty_cycles_ = 0;
+  if (commitment_ && eligible_ && !eligible_(commitment_->view.state.head<3>()))
+    commitment_.reset();
+}
+
 bool DroneSelector::certified(const MapInterface& map) const {
   const Candidate* c = committedCandidate();
-  return c && c->gain.visible() > 0 && !dependsOnPending(c->view.dependency) &&
+  return c && (!eligible_ || eligible_(c->view.state.head<3>())) && c->gain.visible() > 0 && !dependsOnPending(c->view.dependency) &&
          !excluded(c->view.state.head<3>()) &&
          map.getVoxelStatus(c->view.state.head<3>()) == VoxelStatus::kFree;
 }
@@ -493,6 +499,7 @@ const DroneSelector::Candidate* DroneSelector::best(
     for (const Candidate& c : entry.candidates) {
       if (!c.gain.complete() || c.gain.visible() <= 0) continue;
       const Eigen::Vector3d position = c.view.state.head<3>();
+      if (eligible_ && !eligible_(position)) continue;
       if (outgoing && (position - *outgoing).norm() <= params_.retire_radius_m)
         continue;
       if (dependsOnPending(c.view.dependency)) continue;

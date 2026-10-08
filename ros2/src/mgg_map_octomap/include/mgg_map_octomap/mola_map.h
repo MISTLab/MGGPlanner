@@ -22,6 +22,7 @@
 #include <Eigen/Dense>
 
 #include "mgg_core/map_interface.h"
+#include "mgg_core/coverage_evidence.h"
 #include "mgg_map_octomap/native_mola_grid.h"
 
 namespace mgg {
@@ -55,6 +56,7 @@ struct MolaMapConfig {
   /// Called once per new grid installed, on the worker thread, outside
   /// every lock; not for a same-grid reload or a retained predecessor.
   std::function<void(const MolaInstallation&)> on_install{};
+  double coverage_ground_interest_height_m = 2.0;
 };
 
 /// Exact authority identity associated with one MappingSnapshot message.
@@ -66,6 +68,8 @@ struct MolaSnapshotRequest {
   std::uint64_t source_stamp_ns = 0;
   /// Transform from navigation coordinates into the component map frame.
   Eigen::Isometry3d component_from_navigation = Eigen::Isometry3d::Identity();
+  std::optional<CoverageRevision> coverage_revision;
+  Eigen::Isometry3d deployment_from_component = Eigen::Isometry3d::Identity();
 };
 
 /// A correction-aware MOLA provider. Requests enqueue bounded filesystem
@@ -156,6 +160,9 @@ class MolaMap : public MapInterface {
   void setFootprintGroundSupport(const Eigen::Vector3d& floor_center,
                                  const Eigen::Vector2d& size, double yaw);
   std::optional<MolaSnapshotRequest> activeRequest() const;
+  std::optional<MolaSnapshotRequest> latestCoverageRequest() const;
+  /// Exact pinned map evidence; unavailable while newer authority is pending.
+  std::shared_ptr<const CoverageEvidence> coverageEvidence() const;
   /// Number of successor loads that ended in a coherence race after the load
   /// budget while a compatible predecessor stayed in service.
   std::uint64_t retainedPredecessorCount() const;
@@ -285,6 +292,7 @@ class MolaMap : public MapInterface {
   void setRobotRadius(double robot_radius) override;
 
  private:
+  friend struct MolaMapCoverageTestAccess;
   struct PendingRequest;
   struct ThreadPin {
     const MolaMap* owner = nullptr;
@@ -314,6 +322,7 @@ class MolaMap : public MapInterface {
   mutable std::mutex request_mutex_;
   mutable std::condition_variable request_ready_;
   std::unique_ptr<PendingRequest> pending_;
+  std::optional<MolaSnapshotRequest> latest_coverage_request_;
   std::uint64_t generation_ = 0;
   bool stopping_ = false;
   std::thread worker_;

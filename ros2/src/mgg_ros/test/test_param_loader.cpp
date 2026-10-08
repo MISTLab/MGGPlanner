@@ -71,6 +71,7 @@ class ParamFixture : public ::testing::Test {
         {"tour.enabled", false},
         {"tour.min_cluster_gain", 250.0},
         {"tour.commit_margin", 0.3},
+        {"tour.minimum_residence_s", 4.0},
         {"tour.route_retry_s", 12.0},
         {"fleet.claim_ttl_s", 600},
         {"fleet.balance_weight", 0.5},
@@ -250,6 +251,41 @@ TEST_F(ParamFixture, LoadsRobotParams) {
   EXPECT_EQ(robot.bound_mode, mgg::BoundModeType::kExtendedBound);
 }
 
+TEST_F(ParamFixture, CoverageTypeIsExplicitAndKeepsGroundPlatformsDistinct) {
+  mgg::RobotParams absent;
+  ASSERT_TRUE(mgg_ros::loadRobotParams(ParamLoader(node_.get()), "RobotParams", absent));
+  EXPECT_EQ(absent.coverage_type, -1);
+  node_->declare_parameter("RobotParams.coverage_type", 0);
+  for (int index = 0; index < 4; ++index) {
+    node_->set_parameter(rclcpp::Parameter("RobotParams.coverage_type", index));
+    node_->set_parameter(rclcpp::Parameter("RobotParams.type",
+        index == 3 ? "kAerialRobot" : "kGroundRobot"));
+    mgg::RobotParams robot;
+    ASSERT_TRUE(mgg_ros::loadRobotParams(ParamLoader(node_.get()), "RobotParams", robot));
+    EXPECT_EQ(robot.coverage_type, index);
+  }
+}
+
+TEST_F(ParamFixture, CoverageTypeRejectsInvalidValuesAndLayerMismatch) {
+  for (const auto& value : std::vector<rclcpp::Parameter>{
+      {"RobotParams.coverage_type", -1}, {"RobotParams.coverage_type", 4},
+      {"RobotParams.coverage_type", std::int64_t(1) << 32},
+      {"RobotParams.coverage_type", 1.0}, {"RobotParams.coverage_type", true},
+      {"RobotParams.coverage_type", "spot"}, {"RobotParams.coverage_type", 3}}) {
+    rclcpp::NodeOptions options;
+    options.automatically_declare_parameters_from_overrides(true);
+    options.parameter_overrides({value});  // Default ground type.
+    auto node = std::make_shared<rclcpp::Node>("bad_coverage_type", options);
+    mgg::RobotParams robot;
+    EXPECT_FALSE(mgg_ros::loadRobotParams(ParamLoader(node.get()), "RobotParams", robot));
+    EXPECT_EQ(robot.coverage_type, -1);
+  }
+  node_->declare_parameter("RobotParams.coverage_type", 0);
+  node_->set_parameter(rclcpp::Parameter("RobotParams.type", "kAerialRobot"));
+  mgg::RobotParams robot;
+  EXPECT_FALSE(mgg_ros::loadRobotParams(ParamLoader(node_.get()), "RobotParams", robot));
+}
+
 TEST_F(ParamFixture, LoadsGridGraphParamsFromTheNamedResolutionField) {
   ParamLoader p(node_.get());
   mgg::GridGraphParams grid;
@@ -279,6 +315,7 @@ TEST_F(ParamFixture, LoadsTourAndFleetParams) {
   EXPECT_FALSE(tour.enabled);
   EXPECT_DOUBLE_EQ(tour.min_cluster_gain, 250.0);
   EXPECT_DOUBLE_EQ(tour.commit_margin, 0.3);
+  EXPECT_DOUBLE_EQ(tour.minimum_residence_s, 4.0);
   EXPECT_DOUBLE_EQ(tour.route_retry_s, 12.0);
   // Absent from the overrides: the design default survives.
   EXPECT_DOUBLE_EQ(tour.cluster_id_cell_m, 1.0);

@@ -470,7 +470,8 @@ bool latticeEdgeTraversable(const ExpandContext& ctx, const Vertex& from,
 }
 
 bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
-                              const StateVec& to, bool root_edge) {
+                              const StateVec& to, bool root_edge,
+                              ExpandGraphReport* report_out) {
   const Eigen::Vector3d origin = from.head<3>();
   const Eigen::Vector3d end = to.head<3>();
   const Eigen::Vector3d direction = end - origin;
@@ -485,7 +486,9 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
   const bool hanging = root_edge && ctx.hanging_root_unknown_body_disk.has_value();
   if (hanging && direction.norm() > ctx.hanging_root_edge_length_max + 1e-9)
     return false;
-  ExpandGraphReport report;
+  ExpandGraphReport own_report;
+  // Attribution only: the caller's report receives the edge's status.
+  ExpandGraphReport& report = report_out ? *report_out : own_report;
   std::vector<Eigen::Vector3d> projected;
   return edgeTraversable(
       ctx, start, finish, hanging,

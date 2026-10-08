@@ -32,6 +32,11 @@
 #include "mgg_ros/planner_node.h"
 
 namespace mgg_ros {
+struct DroneSelectorDriverTestPeer {
+  static void pending(DroneSelectorDriver& driver, const Eigen::AlignedBox3d& region) {
+    driver.pending_regions_ = {region};
+  }
+};
 
 class PlannerNodeTestPeer {
  public:
@@ -812,6 +817,68 @@ TEST(DroneSelectorDriver, ConstructedOnlyForAerialV2) {
   EXPECT_EQ(PlannerNodeTestPeer::driver(*aerial_legacy), nullptr);
   auto ground_v2 = makePlanner("driver_ground_v2", "v2", "kGroundRobot");
   EXPECT_EQ(PlannerNodeTestPeer::driver(*ground_v2), nullptr);
+}
+
+TEST(DroneSelectorDriver, CoverageTargetUsesDeploymentPlacementAndRetainsSameCommitment) {
+  auto planner = makePlanner("coverage_filter", "v2", "kAerialRobot");
+  auto* driver = PlannerNodeTestPeer::driver(*planner);
+  Drive drive{*driver};
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  const auto first = drive.answer("s1", "first");
+  ASSERT_TRUE(first.goal);
+  Eigen::Isometry3d placement = Eigen::Isometry3d::Identity();
+  placement.translation() = Eigen::Vector3d(-12, 8, 4);
+  mgg::CoverageGrid grid(mgg::CoverageRevision{"deployment:test"});
+  const auto target = grid.id(placement * first.goal->state.head<3>(), mgg::CoverageLayer::kAerial);
+  ASSERT_TRUE(target);
+  driver->setCoverageTarget(target, placement);
+  const auto same = drive.answer("s1", "same");
+  ASSERT_TRUE(same.goal);
+  EXPECT_EQ(same.goal_id, first.goal_id);
+  driver->setCoverageTarget(target, placement);
+  EXPECT_EQ(drive.answer("s1", "repeat").goal_id, first.goal_id);
+  driver->setCoverageTarget(std::nullopt, placement);
+  EXPECT_FALSE(drive.answer("s1", "unavailable").goal);
+  driver->clearCoverageTarget();
+  drive.tick();
+  EXPECT_TRUE(drive.answer("s1", "restored").goal);
+}
+
+TEST(DroneSelectorDriver, SkeletonGuidanceKeepsCertifiedTurnsAndStopsBeforeUnknown) {
+  auto planner = makePlanner("coverage_route", "v2", "kAerialRobot");
+  auto* driver = PlannerNodeTestPeer::driver(*planner);
+  Drive drive{*driver};
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  mgg::RobotParams robot;
+  robot.type = mgg::RobotType::kAerialRobot;
+  robot.size = Eigen::Vector3d(.2, .2, .2);
+  std::vector<mgg::StateVec> route{kPose, {1, .1, 1.7, 0}, {1, 1, 1.7, 0}, {8, 1, 1.7, 0}};
+  const auto safe = driver->certifiedGuidance(route, robot, at(drive.t + .02));
+  ASSERT_EQ(safe.size(), 3u);
+  EXPECT_EQ(safe[1], route[1]);
+  EXPECT_EQ(safe[2], route[2]);
+  EXPECT_TRUE(driver->certifiedGuidance({kPose, route.back()}, robot,
+      at(drive.t + .02)).empty());
+  EXPECT_TRUE(driver->certifiedGuidance(route, robot, at(drive.t + 1)).empty());
+}
+
+TEST(DroneSelectorDriver, HomeEndpointRequiresCurrentDwellAndRejectsPendingWork) {
+  auto planner = makePlanner("home_endpoint", "v2", "kAerialRobot");
+  auto* driver = PlannerNodeTestPeer::driver(*planner);
+  Drive drive{*driver};
+  drive.observeRoom();
+  ASSERT_TRUE(drive.settle());
+  EXPECT_TRUE(driver->homeEndpointAdmissible(kPose, at(drive.t + .02)));
+  EXPECT_FALSE(driver->homeEndpointAdmissible({8, 1, 1.7, 0}, at(drive.t + .02)));
+  EXPECT_FALSE(driver->homeEndpointAdmissible({.1, .1, .45, 0}, at(drive.t + .02)));
+  EXPECT_FALSE(driver->homeEndpointAdmissible(kPose, at(drive.t + 1)));
+  // Outstanding repair of the endpoint's observed-overhead region must
+  // withdraw admission even though its previously observed voxel is free.
+  DroneSelectorDriverTestPeer::pending(*driver, Eigen::AlignedBox3d(
+      Eigen::Vector3d(-.1, -.1, 2.3), Eigen::Vector3d(.3, .3, 2.5)));
+  EXPECT_FALSE(driver->homeEndpointAdmissible(kPose, at(drive.t + .04)));
 }
 
 }  // namespace

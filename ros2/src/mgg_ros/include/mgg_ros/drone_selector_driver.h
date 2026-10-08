@@ -55,6 +55,8 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
 #include "mgg_core/no_go_zones.h"
+#include "mgg_core/params.h"
+#include "mgg_core/coverage_grid.h"
 #include "mgg_core/types.h"
 #include "mgg_map_octomap/drone_selector.h"
 #include "mgg_map_octomap/rolling_voxel_map.h"
@@ -104,6 +106,21 @@ class DroneSelectorDriver {
                              const SelectorRequest& request,
                              const rclcpp::Time& now);
 
+  /// A missing cell withholds local goals; clear restores unrestricted P1
+  /// selection or the final all-window completion check.
+  void setCoverageTarget(std::optional<mgg::CoverageCellId> cell,
+                         const Eigen::Isometry3d& deployment_from_navigation);
+  void clearCoverageTarget();
+  /// Current rolling observations must certify every segment, including any
+  /// connector from the physical pose. A skeleton alone is not a certificate.
+  std::vector<mgg::StateVec> certifiedGuidance(
+      const std::vector<mgg::StateVec>& route, const mgg::RobotParams& robot,
+      const rclcpp::Time& now) const;
+  // Home goals keep explicit hover altitude; EGO owns connecting motion.
+  bool homeEndpointAdmissible(const mgg::StateVec& endpoint,
+                              const rclcpp::Time& now) const;
+  bool explorationEndpointAdmissible(const mgg::StateVec& endpoint,
+                                    const rclcpp::Time& now) const;
   std::vector<mgg::DroneViewpoint> validatedViewpoints() const;
   SelectorFrontierSnapshot frontierSnapshot() const;
   /// Far answers share the driver's sequence with local commitments.
@@ -113,6 +130,7 @@ class DroneSelectorDriver {
   mgg_msgs::msg::LocalPlannerStatus status() const;
 
  private:
+  friend struct DroneSelectorDriverTestPeer;
   struct QueuedPoints {
     std::int64_t stamp_ns = 0;
     std::vector<Eigen::Vector3d> points;
@@ -158,6 +176,9 @@ class DroneSelectorDriver {
   mutable std::mutex mutex_;
   mgg::RollingVoxelMap map_;
   mgg::DroneSelector selector_;
+  bool coverage_restricted_ = false;
+  std::optional<mgg::CoverageCellId> coverage_target_;
+  Eigen::Isometry3d coverage_from_navigation_ = Eigen::Isometry3d::Identity();
   std::uint64_t last_goal_id_ = 0;
   /// Called with mutex_ held (including from the selector's commit callback).
   std::uint64_t allocateGoalIdLocked();

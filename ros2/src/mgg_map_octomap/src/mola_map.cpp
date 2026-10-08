@@ -232,11 +232,21 @@ std::size_t checkedSum(const std::size_t a, const std::size_t b) {
   return a + b;
 }
 
+bool sameCoverageAuthority(const MolaSnapshotRequest& a, const MolaSnapshotRequest& b) {
+  if (bool(a.coverage_revision) != bool(b.coverage_revision)) return false;
+  if (!a.coverage_revision) return true;
+  const auto& x = *a.coverage_revision;
+  const auto& y = *b.coverage_revision;
+  return x.deployment_frame == y.deployment_frame && x.map_epoch == y.map_epoch &&
+      sameCoverageSolution(x, y) &&
+      a.deployment_from_component.matrix().isApprox(b.deployment_from_component.matrix(), 1e-9);
+}
+
 bool sameIdentity(const MolaSnapshotRequest& a, const MolaSnapshotRequest& b) {
   return a.component_id == b.component_id && a.epoch == b.epoch &&
          a.graph_revision == b.graph_revision &&
          a.geometry_revision == b.geometry_revision &&
-         a.source_stamp_ns == b.source_stamp_ns;
+         a.source_stamp_ns == b.source_stamp_ns && sameCoverageAuthority(a, b);
 }
 
 bool sameTransform(const MolaSnapshotRequest& a, const MolaSnapshotRequest& b) {
@@ -280,6 +290,7 @@ bool canRepresent(const NativeMolaGrid& map, const Eigen::Vector3d& point) {
 struct MolaMap::Snapshot {
   MolaSnapshotRequest request;
   std::shared_ptr<NativeMolaGrid> map;
+  std::shared_ptr<const CoverageEvidence> coverage;
   std::string artifact_digest;
   // The publication files exactly as read for this geometry. A heartbeat
   // that repeats the active identity is revalidated against these by stat:
@@ -402,6 +413,10 @@ MolaMap::~MolaMap() {
 }
 
 void MolaMap::requestSnapshot(const MolaSnapshotRequest& request) {
+  {
+    std::lock_guard<std::mutex> lock(request_mutex_);
+    latest_coverage_request_ = request;
+  }
   const Eigen::Matrix4d& request_matrix =
       request.component_from_navigation.matrix();
   if (request.component_id.empty() || !isDigest(request.geometry_revision) ||
@@ -431,7 +446,10 @@ void MolaMap::requestSnapshot(const MolaSnapshotRequest& request) {
         sameTransform(active->request, request) && publicationUnchanged(*active)) {
       active->markValidated(Clock::now());
       stat_revalidation_count_.fetch_add(1, std::memory_order_relaxed);
-      return;
+      // A timed-out optional summary must not stay absent forever behind the
+      // unchanged-publication fast path. Keep serving geometry while the
+      // existing worker retries on this heartbeat.
+      if (!request.coverage_revision || active->coverage) return;
     }
     if (active && compatible(active->request, request) &&
         !sameIdentity(active->request, request)) {
@@ -460,7 +478,10 @@ void MolaMap::requestSnapshot(const MolaSnapshotRequest& request) {
       // was read from are the same files: confirmed on disk without a load.
       active->markValidated(Clock::now());
       stat_revalidation_count_.fetch_add(1, std::memory_order_relaxed);
-      return;
+      // A timed-out optional summary must not stay absent forever behind the
+      // unchanged-publication fast path. Keep serving geometry while the
+      // existing worker retries on this heartbeat.
+      if (!request.coverage_revision || active->coverage) return;
     }
     if (active != nullptr && !compatible(active->request, request)) {
       // Another component or epoch, or a moved authority transform, must never
@@ -533,6 +554,21 @@ bool MolaMap::authorityValid() const {
       return pin.snapshot && compatible(pin.snapshot->request, active->request);
   }
   return true;
+}
+
+std::shared_ptr<const CoverageEvidence> MolaMap::coverageEvidence() const {
+  const auto snapshot = current();
+  if (!snapshot || !snapshot->coverage || !authorityValid()) return {};
+  std::lock_guard<std::mutex> lock(request_mutex_);
+  if (!latest_coverage_request_ ||
+      !sameIdentity(snapshot->request, *latest_coverage_request_) ||
+      !sameTransform(snapshot->request, *latest_coverage_request_)) return {};
+  return snapshot->coverage;
+}
+
+std::optional<MolaSnapshotRequest> MolaMap::latestCoverageRequest() const {
+  std::lock_guard<std::mutex> lock(request_mutex_);
+  return latest_coverage_request_;
 }
 
 std::optional<MolaSnapshotRequest> MolaMap::activeRequest() const {
@@ -1026,6 +1062,23 @@ std::shared_ptr<const MolaMap::Snapshot> MolaMap::loadOnce(
         std::move(native_surfaces));
   }
   checkDeadline(deadline);
+  std::shared_ptr<const CoverageEvidence> coverage;
+  if (pending.request.coverage_revision) {
+    auto revision = *pending.request.coverage_revision;
+    // Generation orders immutable publications even when geometry changes
+    // without a new pose-graph solution. It is never a completion shortcut.
+    revision.map_revision = pending.generation;
+    // Coverage is optional; reserve the final 250 ms of the original load
+    // budget for mandatory source/index coherence reads. An expired summary
+    // remains unavailable and is retried by a later authority heartbeat.
+    const auto coverage_deadline = deadline - std::chrono::milliseconds(250);
+    auto evidence = map->coverageEvidence(revision,
+        pending.request.deployment_from_component,
+        config_.coverage_ground_interest_height_m,
+        [&] { return Clock::now() >= coverage_deadline; });
+    if (evidence) coverage = std::make_shared<const CoverageEvidence>(std::move(*evidence));
+  }
+
   // Tree construction may dominate the request. Ensure the source/index pair
   // is still the pair validated above before this candidate can become live.
   struct stat source_identity {};
@@ -1040,6 +1093,8 @@ std::shared_ptr<const MolaMap::Snapshot> MolaMap::loadOnce(
   result->request = pending.request;
   result->map = std::move(map);
   result->artifact_digest = expected_grid_digest;
+  result->coverage = std::move(coverage);
+
   result->source_identity = source_identity;
   result->index_identity = index_identity;
   result->markValidated(pending.received_at);

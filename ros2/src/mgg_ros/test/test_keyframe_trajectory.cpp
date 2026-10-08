@@ -2,6 +2,7 @@
 // robot's own keyframes, home first and in the order they were taken.
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <cstdio>
 #include <fstream>
@@ -32,6 +33,29 @@ std::string solution(const std::string& poses) {
          poses + R"(], "retracted_constraints": [], "retracted_keyframes": []}})";
 }
 
+TEST(GraphSolution, FullSolutionIdentityIsExplicitAndNeverInferredFromGraphRevision) {
+  const auto base = nlohmann::json::parse(solution(pose("robot_1", "s1", 0, 0, 0)));
+  KeyframeTrajectory trajectory;
+  std::string error;
+  ASSERT_TRUE(parseGraphSolution(base.dump(), "robot_1", trajectory, error));
+  EXPECT_FALSE(trajectory.solution_identity);
+  for (const auto optimizer : {9u, 3u}) {
+    auto document = base;
+    document["solution_order"] = {8, optimizer};
+    document["solution_origin"] = 1;
+    ASSERT_TRUE(parseGraphSolution(document.dump(), "robot_1", trajectory, error)) << error;
+    ASSERT_TRUE(trajectory.solution_identity);
+    EXPECT_EQ((*trajectory.solution_identity)[0], 8u);
+    EXPECT_EQ((*trajectory.solution_identity)[1], optimizer);
+    EXPECT_EQ((*trajectory.solution_identity)[2], 1u);
+  }
+  auto partial = base;
+  partial["solution_order"] = {8, 3};
+  EXPECT_FALSE(parseGraphSolution(partial.dump(), "robot_1", trajectory, error));
+  partial["solution_origin"] = -1;
+  EXPECT_FALSE(parseGraphSolution(partial.dump(), "robot_1", trajectory, error));
+}
+
 TEST(GraphSolution, TheRobotsOwnKeyframesHomeFirstInSeqOrder) {
   // Membership is sorted by robot, session and seq as text, and a merged
   // component holds other robots' keyframes too.
@@ -45,6 +69,11 @@ TEST(GraphSolution, TheRobotsOwnKeyframesHomeFirstInSeqOrder) {
   std::string error;
   ASSERT_TRUE(parseGraphSolution(text, "robot_1", trajectory, error)) << error;
   EXPECT_EQ(trajectory.component_id, "component:abc");
+  ASSERT_EQ(trajectory.identities.size(), 4u);
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(trajectory.identities[i].session, "s1");
+    EXPECT_EQ(trajectory.identities[i].seq, (i == 3 ? 10u : i));
+  }
   EXPECT_EQ(trajectory.epoch, 2u);
   EXPECT_EQ(trajectory.revision, 731u);
   ASSERT_EQ(trajectory.poses.size(), 4u);
@@ -83,10 +112,46 @@ TEST(GraphSolution, NewSessionReplacesRatherThanConcatenatesThePreviousRead) {
   std::string error;
   ASSERT_TRUE(parseGraphSolution(solution(pose("robot_1","old",0,2,0)),
                                 "robot_1",trajectory,error));
+  const auto old_identity = trajectory.identities.front();
   ASSERT_TRUE(parseGraphSolution(solution(pose("robot_1","new",0,5,0)),
                                 "robot_1",trajectory,error));
+  ASSERT_EQ(trajectory.identities.size(), 1u);
+  EXPECT_FALSE(trajectory.identities.front() == old_identity);
+  EXPECT_EQ(trajectory.identities.front().session, "new");
   ASSERT_EQ(trajectory.poses.size(),1u);
   EXPECT_DOUBLE_EQ(trajectory.poses.front().translation().x(),5);
+}
+
+TEST(GraphSolution, ReorderingAndRemovalPreserveRemainingIdentities) {
+  KeyframeTrajectory trajectory;
+  std::string error;
+  ASSERT_TRUE(parseGraphSolution(solution(pose("robot_1","s",0,0,0) + "," +
+      pose("robot_1","s",7,7,0) + "," + pose("robot_1","s",2,2,0)),
+      "robot_1", trajectory, error));
+  const auto identity = trajectory.identities.at(2);
+  ASSERT_TRUE(parseGraphSolution(solution(pose("robot_1","s",7,8,0) + "," +
+      pose("robot_1","s",0,0,0)), "robot_1", trajectory, error));
+  ASSERT_EQ(trajectory.identities.size(), 2u);
+  EXPECT_TRUE(trajectory.identities[1] == identity);
+  EXPECT_EQ(identity.seq, 7u);
+  EXPECT_DOUBLE_EQ(trajectory.poses[1].translation().x(), 8);
+}
+
+TEST(GraphSolution, InvalidIdentitiesAreRejectedWithoutReplacingPriorTrajectory) {
+  KeyframeTrajectory trajectory;
+  std::string error;
+  ASSERT_TRUE(parseGraphSolution(solution(pose("robot_1","valid",0,0,0)),
+      "robot_1", trajectory, error));
+  EXPECT_FALSE(parseGraphSolution(solution(pose("robot_1","",0,0,0)),
+      "robot_1", trajectory, error));
+  for (const std::string invalid : {"-1", "0.5", "0.0", "true", "null"}) {
+    auto text = pose("robot_1", "s", 0, 0, 0);
+    const auto begin = text.find("\"seq\": 0") + 7;
+    text.replace(begin, 1, invalid);
+    EXPECT_FALSE(parseGraphSolution(solution(text), "robot_1", trajectory, error)) << invalid;
+  }
+  ASSERT_EQ(trajectory.identities.size(), 1u);
+  EXPECT_EQ(trajectory.identities[0].session, "valid");
 }
 
 TEST(GraphSolution, MalformedDocumentsAreRefused) {

@@ -1117,43 +1117,40 @@ TEST(LocalPlanner, StoppedObsoleteHairpinRestartsWithoutDroppingMovingCommitment
   EXPECT_FALSE(unsafe.path);
 }
 
-TEST(LocalPlanner, ExtensionDoesNotCrossItsRetainedPrefix) {
+TEST(LocalPlanner, OperationalFailureRequiresCompletedObservedAimAndRoot) {
   mgg_test::LocalScene s;
+  s.map.wall = true;
+  s.map.wall_x = .6;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
-  auto in = s.inputs();
-  LocalPathPlan parent;
-  parent.session_id = in.session_id;
-  parent.request_id = in.request_id;
-  parent.epoch = in.epoch;
-  parent.sequence_id = 50;
-  parent.poses = {StateVec(0, 0, .5, 0), StateVec(1, 0, .5, M_PI_2),
-                  StateVec(1, 1, .5, M_PI_2)};
-  parent.reverse.assign(parent.poses.size(), false);
-  parent.commit_length_m = 2;
-  parent.prefix_length = parent.poses.size();
-  in.executing_path = parent;
-  in.target = Eigen::Vector3d(.5, -2, .5);
-  in.sequence_id = 51;
-  const auto result = planner.plan(in, {});
-  ASSERT_TRUE(result.path) << result.reason;
-  const auto& path = *result.path;
-  ASSERT_EQ(path.kind, LocalPathKind::kExtend);
-  ASSERT_GE(path.poses.size(), parent.poses.size());
-  for (size_t i = 0; i < parent.poses.size(); ++i)
-    EXPECT_EQ(path.poses[i], parent.poses[i]);
-  // The first retained edge lies on y=0, x in [0,1]. The suffix must
-  // route around it, not cross it on the way to the target below it.
-  for (size_t i = parent.poses.size(); i < path.poses.size(); ++i) {
-    const auto& a = path.poses[i - 1];
-    const auto& b = path.poses[i];
-    if (std::min(a.y(), b.y()) <= 0 && std::max(a.y(), b.y()) >= 0 &&
-        std::abs(a.y() - b.y()) > 1e-9) {
-      const double x = a.x() + (b.x() - a.x()) * (-a.y()) / (b.y() - a.y());
-      EXPECT_TRUE(x < 0 || x > 1) << "suffix crosses retained prefix at " << x;
-    }
-  }
-  EXPECT_TRUE(path.reaches_goal);
-  EXPECT_TRUE(planner.pathStillCertified(path, 0));
+  auto input = s.inputs();
+  const auto blocked = planner.plan(input, {});
+  ASSERT_FALSE(blocked.path);
+  ASSERT_TRUE(blocked.checks_complete);
+  EXPECT_TRUE(blocked.terminal_failure);
+  EXPECT_EQ(blocked.blocked_cause, "terminal");
+  input.target = Eigen::Vector3d(30, 0, .5);
+  EXPECT_FALSE(planner.plan(input, {}).terminal_failure); // Unobserved aim.
+  input.target.reset();
+  EXPECT_FALSE(planner.plan(input, {}).terminal_failure);
+  input.target=input.pose.head<3>();
+  const auto reached=planner.plan(input,{});
+  ASSERT_TRUE(reached.path);
+  EXPECT_TRUE(reached.path->reaches_goal);
+  EXPECT_FALSE(reached.terminal_failure); // Reaching the representative is not a failed attempt.
+  s.map.wall_x=.4; // A new hit refuses the stationary stop despite admitted floor evidence.
+  s.cache.flushAll();
+  const auto occupied_stop=planner.plan(input,{});
+  ASSERT_FALSE(occupied_stop.path);
+  ASSERT_TRUE(occupied_stop.checks_complete);
+  EXPECT_FALSE(occupied_stop.terminal_failure);
+  EXPECT_EQ(occupied_stop.blocked_cause, "at_goal");
+  input.target=Eigen::Vector3d(7,0,.5);
+  const auto occupied_root=planner.plan(input,{});
+  EXPECT_FALSE(occupied_root.terminal_failure); // Occupied root is not type reach failure.
+  EXPECT_EQ(occupied_root.blocked_cause, "start_uncertified");
+  input = s.inputs();
+  input.deadline = std::chrono::steady_clock::now();
+  EXPECT_FALSE(planner.plan(input, {}).terminal_failure); // Incomplete computation.
 }
 
 namespace {
@@ -1197,6 +1194,7 @@ void expectStoppedPrefixReturn(bool bent) {
     in.speed_mps = .3;
     const auto moving = planner.plan(in, {});
     ASSERT_TRUE(moving.checks_complete) << moving.reason;
+    EXPECT_FALSE(moving.terminal_failure);
     if (moving.path) {
       EXPECT_EQ(moving.path->kind, LocalPathKind::kExtend);
       const auto prefix = committedPrefix(old, 0, commitmentLength(.6, in.braking));
@@ -1217,10 +1215,12 @@ void expectStoppedPrefixReturn(bool bent) {
     const auto expired = planner.plan(in, {});
     EXPECT_FALSE(expired.path);
     EXPECT_FALSE(expired.checks_complete);
+    EXPECT_FALSE(expired.terminal_failure);
     in.deadline = std::chrono::steady_clock::time_point::max();
     s.layer.reset(in.pose.head<3>(), 1);
     const auto pending = planner.plan(in, {});
     EXPECT_FALSE(pending.path);
+    EXPECT_FALSE(pending.terminal_failure);
     EXPECT_EQ(pending.status, LocalStatus::kWaitingForMap);
 
 }
@@ -1231,4 +1231,43 @@ TEST(LocalPlanner, StraightPrefixReturnWaitsWhileMovingAndBreaksOnlyAtRest) {
 }
 TEST(LocalPlanner, BentPrefixReturnWaitsWhileMovingAndBreaksOnlyAtRest) {
   expectStoppedPrefixReturn(true);
+}
+
+TEST(LocalPlanner, ExtensionDoesNotCrossItsRetainedPrefix) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  LocalPathPlan parent;
+  parent.session_id = in.session_id;
+  parent.request_id = in.request_id;
+  parent.epoch = in.epoch;
+  parent.sequence_id = 50;
+  parent.poses = {StateVec(0, 0, .5, 0), StateVec(1, 0, .5, M_PI_2),
+                  StateVec(1, 1, .5, M_PI_2)};
+  parent.reverse.assign(parent.poses.size(), false);
+  parent.commit_length_m = 2;
+  parent.prefix_length = parent.poses.size();
+  in.executing_path = parent;
+  in.target = Eigen::Vector3d(.5, -2, .5);
+  in.sequence_id = 51;
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  const auto& path = *result.path;
+  ASSERT_EQ(path.kind, LocalPathKind::kExtend);
+  ASSERT_GE(path.poses.size(), parent.poses.size());
+  for (size_t i = 0; i < parent.poses.size(); ++i)
+    EXPECT_EQ(path.poses[i], parent.poses[i]);
+  // The first retained edge lies on y=0, x in [0,1]. The suffix must
+  // route around it, not cross it on the way to the target below it.
+  for (size_t i = parent.poses.size(); i < path.poses.size(); ++i) {
+    const auto& a = path.poses[i - 1];
+    const auto& b = path.poses[i];
+    if (std::min(a.y(), b.y()) <= 0 && std::max(a.y(), b.y()) >= 0 &&
+        std::abs(a.y() - b.y()) > 1e-9) {
+      const double x = a.x() + (b.x() - a.x()) * (-a.y()) / (b.y() - a.y());
+      EXPECT_TRUE(x < 0 || x > 1) << "suffix crosses retained prefix at " << x;
+    }
+  }
+  EXPECT_TRUE(path.reaches_goal);
+  EXPECT_TRUE(planner.pathStillCertified(path, 0));
 }

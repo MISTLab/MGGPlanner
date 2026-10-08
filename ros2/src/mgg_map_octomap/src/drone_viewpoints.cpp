@@ -69,7 +69,28 @@ bool dwellClear(const MapInterface& map, const Eigen::Vector3d& position,
          VoxelStatus::kFree;
 }
 
+bool admittedAboveSurface(const MapInterface& map, const Eigen::Vector3d& position,
+                          double surface, const DroneViewpointParams& params) {
+  const double height = position.z() - surface;
+  const Eigen::Vector3d above(position.x(), position.y(),
+                              surface + map.getResolution() * 1e-6);
+  return height >= params.band_low_m - 1e-9 &&
+         height <= params.band_high_m + 1e-9 &&
+         map.getVoxelStatus(position) == VoxelStatus::kFree &&
+         map.getRayStatus(position, above, true) == VoxelStatus::kFree &&
+         dwellClear(map, position, params.dwell_clearance_m);
+}
+
 }  // namespace
+
+bool droneDwellAdmissible(const MapInterface& map, const StateVec& state,
+                          double clearance_m) {
+  if (!state.allFinite() || !std::isfinite(clearance_m) || clearance_m < 1.0 ||
+      !std::isfinite(map.getResolution()) || map.getResolution() <= 0)
+    return false;
+  return map.getVoxelStatus(state.head<3>()) == VoxelStatus::kFree &&
+         dwellClear(map, state.head<3>(), clearance_m);
+}
 
 bool droneViewpointAdmissible(const MapInterface& map, const StateVec& state,
                               const DroneViewpointParams& params) {
@@ -84,12 +105,8 @@ bool droneViewpointAdmissible(const MapInterface& map, const StateVec& state,
   Eigen::Vector3d ground;
   if (map.getRayStatus(state.head<3>(), bottom, true, ground) != VoxelStatus::kOccupied)
     return false;
-  const double surface = ground.z() + map.getResolution() / 2;
-  const double height = state[2] - surface;
-  const Eigen::Vector3d above(state[0], state[1], surface + map.getResolution() * 1e-6);
-  return height >= params.band_low_m - 1e-9 && height <= params.band_high_m + 1e-9 &&
-         map.getRayStatus(state.head<3>(), above, true) == VoxelStatus::kFree &&
-         dwellClear(map, state.head<3>(), params.dwell_clearance_m);
+  return admittedAboveSurface(map, state.head<3>(), ground.z() + map.getResolution() / 2,
+                              params);
 }
 
 std::vector<DroneViewpoint> droneViewpoints(
@@ -124,13 +141,10 @@ std::vector<DroneViewpoint> droneViewpoints(
       Eigen::Vector3d position = initial;
       position.z() = std::clamp(initial.z(), surface_z + params.band_low_m,
                                 surface_z + params.band_high_m);
-      // Clamping may raise the goal beyond the original observed column.
-      const Eigen::Vector3d above_ground(position.x(), position.y(),
-                                         surface_z + resolution * 1e-6);
-      if (map.getVoxelStatus(position) != VoxelStatus::kFree ||
-          map.getRayStatus(position, above_ground, true) != VoxelStatus::kFree ||
-          scouting.inside(position) || no_go.inside(position) ||
-          !dwellClear(map, position, params.dwell_clearance_m)) continue;
+      // Both generated viewpoints and exact fallback endpoints share this
+      // admission; only generated candidates may clamp their proposed height.
+      if (!admittedAboveSurface(map, position, surface_z, params) ||
+          scouting.inside(position) || no_go.inside(position)) continue;
 
       DroneViewpoint view;
       view.state << position, std::atan2(centre.y() - position.y(),

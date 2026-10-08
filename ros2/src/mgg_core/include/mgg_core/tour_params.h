@@ -33,6 +33,9 @@ struct TourParams {
   /// Fraction of the remaining tour cost a new first cluster must save to
   /// replace the current target.
   double commit_margin = 0.2;
+  /// Minimum time on a valid target before a better one may replace it.
+  /// Two guidance ticks by default; zero retains margin-only commitment.
+  double minimum_residence_s = 2.0;
   /// A cluster the robot could not be routed to, or reached with little
   /// local gain, is left out of the tour for at most this long, seconds;
   /// sooner when the robot moves or the cluster's gain rises markedly.
@@ -85,6 +88,8 @@ inline void clampTourParams(TourParams& p) {
       0.0, detail::finiteOr(p.recompute_interval_s, d.recompute_interval_s));
   p.commit_margin = std::clamp(
       detail::finiteOr(p.commit_margin, d.commit_margin), 0.0, 0.95);
+  p.minimum_residence_s = std::max(
+      0.0, detail::finiteOr(p.minimum_residence_s, d.minimum_residence_s));
   p.route_retry_s =
       std::max(0.0, detail::finiteOr(p.route_retry_s, d.route_retry_s));
 }

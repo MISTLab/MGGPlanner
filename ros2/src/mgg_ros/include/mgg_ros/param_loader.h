@@ -69,6 +69,7 @@ class ParamLoader {
 
   /// True when the parameter existed. `value` is untouched otherwise, leaving
   /// the caller's default in place.
+  bool get(const std::string& ros1_name, rclcpp::Parameter& value) const;
   bool get(const std::string& ros1_name, double& value) const;
   bool get(const std::string& ros1_name, int& value) const;
   bool get(const std::string& ros1_name, bool& value) const;

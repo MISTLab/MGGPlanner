@@ -48,13 +48,19 @@ add_library(${PROJECT_NAME}
   src/drone_plan_request.cpp
   src/fleet_conversions.cpp
   src/global_guidance.cpp
+  src/planner_coverage_attempts.cpp
+  src/planner_coverage.cpp
   src/planner_guidance.cpp
   src/keyframe_trajectory.cpp
   src/local_events.cpp
+  src/coverage_events.cpp
+  src/aerial_home_leg.cpp
   src/local_path_conversions.cpp
   src/local_planner_node.cpp
   src/local_planning_core.cpp
   src/local_replay.cpp
+  src/planner_coverage_skeleton.cpp
+  src/planner_coverage_routes.cpp
   src/planner_node.cpp
   src/scan_input.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
@@ -128,6 +134,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_local_replay test/test_local_replay.cpp TIMEOUT 300)
   target_link_libraries(test_local_replay ${PROJECT_NAME} OpenSSL::Crypto)
   ament_target_dependencies(test_local_replay rosbag2_cpp)
+  ament_add_gtest(test_aerial_home_leg test/test_aerial_home_leg.cpp)
+  target_link_libraries(test_aerial_home_leg ${PROJECT_NAME})
+  ament_add_gtest(test_coverage_events test/test_coverage_events.cpp)
+  target_link_libraries(test_coverage_events ${PROJECT_NAME})
   ament_add_gtest(test_local_events test/test_local_events.cpp)
   target_link_libraries(test_local_events ${PROJECT_NAME})
   ament_target_dependencies(test_local_events mgg_msgs)
@@ -142,6 +152,9 @@ if(BUILD_TESTING)
   target_link_libraries(test_local_planner_node ${PROJECT_NAME})
   ament_target_dependencies(test_local_planner_node rclcpp mgg_msgs
     sensor_msgs nav_msgs)
+  ament_add_gtest(test_planner_coverage_skeleton test/test_planner_coverage_skeleton.cpp TIMEOUT 120)
+  target_link_libraries(test_planner_coverage_skeleton ${PROJECT_NAME})
+  ament_target_dependencies(test_planner_coverage_skeleton rclcpp mgg_msgs)
   ament_add_gtest(test_native_scene_map test/test_native_scene_map.cpp)
   target_link_libraries(test_native_scene_map ${PROJECT_NAME})
   ament_add_gtest(test_planner_node test/test_planner_node.cpp)
@@ -173,6 +186,9 @@ if(BUILD_TESTING)
   target_link_libraries(test_selector_replay ${PROJECT_NAME} OpenSSL::Crypto)
   ament_target_dependencies(test_selector_replay rclcpp rosbag2_cpp
     geometry_msgs sensor_msgs nav_msgs)
+  ament_add_gtest(test_planner_coverage_routes test/test_planner_coverage_routes.cpp TIMEOUT 120)
+  target_link_libraries(test_planner_coverage_routes ${PROJECT_NAME})
+  ament_target_dependencies(test_planner_coverage_routes rclcpp mgg_msgs)
   ament_add_gtest(test_drone_plan_request test/test_drone_plan_request.cpp TIMEOUT 300)
   target_link_libraries(test_drone_plan_request ${PROJECT_NAME})
   ament_target_dependencies(test_drone_plan_request rclcpp mgg_msgs sensor_msgs)

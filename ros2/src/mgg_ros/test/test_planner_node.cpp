@@ -182,7 +182,9 @@ class MolaFloorProduct {
   MolaFloorProduct(double x0, double x1, double y0, double y1,
                    const std::vector<std::array<double, 4>>& walls = {},
                    const std::vector<std::array<int, 3>>& unknown = {},
-                   std::uint64_t epoch = 1, std::uint64_t revision = 0) {
+                   std::uint64_t epoch = 1, std::uint64_t revision = 0,
+                   bool enclosed = false,
+                   const std::function<std::vector<int>(int, int)>& support_layers = {}) {
     static int sequence = 0;
     root_ = std::filesystem::temp_directory_path() /
             ("mgg-planner-mola-" + std::to_string(::getpid()) + "-" +
@@ -200,22 +202,42 @@ class MolaFloorProduct {
       for (std::int64_t y = index(y0) - 3; y < index(y1) + 3; ++y) {
         const bool floor = x >= index(x0) && x < index(x1) &&
                            y >= index(y0) && y < index(y1);
-        if (floor && !std::any_of(unknown.begin(), unknown.end(), [&](const auto& v) {
-          return v[0] == x && v[1] == y && v[2] == -1;
-        })) occupied.push_back({x, y, -1});
-        const bool wall = std::any_of(
-            walls.begin(), walls.end(), [&](const std::array<double, 4>& w) {
-              return x >= index(w[0]) && x < index(w[1]) &&
-                     y >= index(w[2]) && y < index(w[3]);
-            });
-        for (std::int64_t z = 0; z <= 3; ++z) {
-          if (!wall && std::any_of(unknown.begin(), unknown.end(), [&](const auto& v) {
-                return v[0] == x && v[1] == y && v[2] == z;
-              })) continue;
-          (wall ? occupied : free).push_back({x, y, z});
+        const auto layers = support_layers ? support_layers(x, y) : std::vector<int>{-1};
+        for (const int support : layers) {
+          if (floor && !std::any_of(unknown.begin(), unknown.end(), [&](const auto& v) {
+            return v[0] == x && v[1] == y && v[2] == support;
+          })) occupied.push_back({x, y, support});
+          const bool wall = std::any_of(
+              walls.begin(), walls.end(), [&](const std::array<double, 4>& w) {
+                return x >= index(w[0]) && x < index(w[1]) &&
+                       y >= index(w[2]) && y < index(w[3]);
+              });
+          for (std::int64_t z = support + 1; z <= support + 4; ++z) {
+            if (!wall && std::any_of(unknown.begin(), unknown.end(), [&](const auto& v) {
+                  return v[0] == x && v[1] == y && v[2] == z;
+                })) continue;
+            (wall ? occupied : free).push_back({x, y, z});
+          }
         }
       }
     }
+    if (enclosed) {
+      // A sealed observed room has no unknown neighbor at its free boundary.
+      // This supplies real completed frontier evidence for completion tests.
+      std::set<std::array<std::int64_t, 3>> free_keys, occupied_keys;
+      for (const auto& v : free) free_keys.insert({v.x, v.y, v.z});
+      for (const auto& v : occupied) occupied_keys.insert({v.x, v.y, v.z});
+      for (const auto& v : free) for (int axis = 0; axis < 3; ++axis)
+        for (int sign : {-1, 1}) {
+          std::array<std::int64_t, 3> neighbor{v.x, v.y, v.z};
+          neighbor[axis] += sign;
+          if (!free_keys.count(neighbor) && occupied_keys.insert(neighbor).second)
+            occupied.push_back({neighbor[0], neighbor[1], neighbor[2]});
+        }
+    }
+    std::sort(occupied.begin(), occupied.end(), [](const auto& a, const auto& b) {
+      return std::tie(a.x, a.y, a.z) < std::tie(b.x, b.y, b.z);
+    });
     const std::string geometry(64, 'a' + revision % 6);
     const std::string snapshot_id(64, '1');
     const std::uint64_t stamp = 1000;
@@ -474,7 +496,8 @@ class PlannerNodeTestPeer {
     EXPECT_TRUE(node.best_path_.empty());
     EXPECT_FALSE(node.departure_sent_now_);
   }
-  static void guidanceMode(PlannerNode& node, const std::string& session) {
+  static void guidanceMode(PlannerNode& node, const std::string& session,
+                           mgg_msgs::msg::GlobalGuidance& published) {
     mgg_msgs::srv::SetLocalPlannerMode::Request request;
     request.session_id = session;
     request.request_id = "request";
@@ -484,7 +507,7 @@ class PlannerNodeTestPeer {
     cluster.id = 42;
     cluster.gain = 10000;
     node.guidance_target_ = cluster;
-    node.guidance_.message(std::vector<geometry_msgs::msg::Point>(2), false,
+    published = node.guidance_.message(std::vector<geometry_msgs::msg::Point>(2), false,
                            "world", "target", node.now());
   }
   static void localGuidanceStatus(PlannerNode& node,
@@ -497,12 +520,14 @@ class PlannerNodeTestPeer {
     status->status = value;
     node.onLocalPlannerStatus(status);
   }
-  static bool guidanceStatus(PlannerNode& node, const std::string& session) {
+  static bool guidanceStatus(PlannerNode& node, const std::string& session,
+                             std::uint64_t guidance_sequence) {
     auto status = std::make_shared<mgg_msgs::msg::LocalPlannerStatus>();
     status->session_id = session;
     status->request_id = "request";
     status->status = status->BLOCKED;
     status->stamp = node.now();
+    status->guidance_sequence_id = guidance_sequence;
     node.onLocalPlannerStatus(status);
     return node.tour_set_aside_.count(42) != 0;
   }
@@ -2736,9 +2761,13 @@ TEST_F(PlannerNodeTest, GuidancePreservesDiscoveryBudgetReason) {
 TEST_F(PlannerNodeTest, StaleStatusCannotBlockTarget) {
   auto node = makeNode("guidance_status", "world",
       {rclcpp::Parameter("exploration_architecture", "v2")});
-  PlannerNodeTestPeer::guidanceMode(*node, "new-session");
-  EXPECT_FALSE(PlannerNodeTestPeer::guidanceStatus(*node, "old-session"));
-  EXPECT_TRUE(PlannerNodeTestPeer::guidanceStatus(*node, "new-session"));
+  mgg_msgs::msg::GlobalGuidance published;
+  PlannerNodeTestPeer::guidanceMode(*node, "new-session", published);
+  ASSERT_NE(published.sequence_id, 0u);
+  EXPECT_FALSE(PlannerNodeTestPeer::guidanceStatus(*node, "old-session", published.sequence_id));
+  EXPECT_FALSE(PlannerNodeTestPeer::guidanceStatus(*node, "new-session", 0));
+  EXPECT_FALSE(PlannerNodeTestPeer::guidanceStatus(*node, "new-session", published.sequence_id + 1));
+  EXPECT_TRUE(PlannerNodeTestPeer::guidanceStatus(*node, "new-session", published.sequence_id));
   EXPECT_GT(PlannerNodeTestPeer::tourAsideRetry(*node, 42), 0);
 }
 
@@ -12715,12 +12744,19 @@ TEST_F(PlannerNodeTest, V2ShortFrontierLeavesProvideGuidanceWithoutClaimingCompl
     const auto message = listener.cycle(*node);
     EXPECT_TRUE(PlannerNodeTestPeer::frontierClusters(*node).empty());
     if (explored) {
-      EXPECT_EQ(message.kind, message.COMPLETE) << message.reason;
+      // Local discovery exhaustion has no deployment/global coverage proof.
+      EXPECT_EQ(message.kind, message.NONE) << message.reason;
     } else {
       EXPECT_EQ(message.kind, message.TARGET) << message.reason;
       ASSERT_EQ(message.route.size(), 1u);
       EXPECT_NE(message.reason.find("unclustered frontier target"), std::string::npos);
       EXPECT_GT(std::hypot(message.target.x, message.target.y), .2);
+      // A discovery target is a committed tour target, not a gain-ranked
+      // bypass. Its retry below must remove it from that same tour.
+      const auto committed = PlannerNodeTestPeer::tourPlanPositions(*node);
+      ASSERT_FALSE(committed.empty());
+      EXPECT_NEAR(committed.front().x(), message.target.x, 1e-6);
+      EXPECT_NEAR(committed.front().y(), message.target.y, 1e-6);
       // One merged local candidate: a matching refusal puts it on the same
       // expiring retry as a global tour target, never on a completion path.
       PlannerNodeTestPeer::localGuidanceStatus(*node, message, "blocked");
@@ -12755,9 +12791,17 @@ TEST_F(PlannerNodeTest, V2DisconnectedGlobalFrontierDoesNotHideFreshLocalDiscove
   EXPECT_NE(message.reason.find("unclustered frontier target"), std::string::npos);
   EXPECT_GT(std::hypot(message.target.x, message.target.y), .2);
   EXPECT_LT(std::hypot(message.target.x, message.target.y), 1.5);
+  const auto committed = PlannerNodeTestPeer::tourPlanPositions(*node);
+  ASSERT_FALSE(committed.empty());
+  EXPECT_NEAR(committed.front().x(), message.target.x, 1e-6);
+  EXPECT_NEAR(committed.front().y(), message.target.y, 1e-6);
+  const auto repeated = listener.cycle(*node);
+  EXPECT_EQ(repeated.kind, repeated.TARGET);
+  EXPECT_DOUBLE_EQ(repeated.target.x, message.target.x);
+  EXPECT_DOUBLE_EQ(repeated.target.y, message.target.y);
   // Actual matching local refusal still applies the normal retry cooldown;
   // neither disconnected global work nor refused local work is COMPLETE.
-  PlannerNodeTestPeer::localGuidanceStatus(*node, message, "blocked");
+  PlannerNodeTestPeer::localGuidanceStatus(*node, repeated, "blocked");
   const auto retry = listener.cycle(*node);
   EXPECT_EQ(retry.kind, retry.NONE) << retry.reason;
 }

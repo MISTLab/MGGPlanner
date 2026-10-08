@@ -746,7 +746,7 @@ TEST(DroneSelector, Done) {
       closed_map, somewhere, kStart, clock.advance(0.1), checks(0));
   EXPECT_FALSE(incomplete.complete);
   EXPECT_EQ(incomplete.status, LocalStatus::kWaitingForMap);
-  EXPECT_EQ(incomplete.empty_cycles, base);
+  EXPECT_EQ(incomplete.empty_cycles, 0);
   EXPECT_FALSE(droneDone(0, 0, incomplete.empty_cycles + 3,
                          !incomplete.complete));
   SelectorReport report;
@@ -755,7 +755,7 @@ TEST(DroneSelector, Done) {
                           clock.advance(0.1), unlimited());
   EXPECT_TRUE(report.complete);
   EXPECT_EQ(report.status, LocalStatus::kNoLocalTarget);
-  EXPECT_EQ(report.empty_cycles, base + 3);
+  EXPECT_EQ(report.empty_cycles, 3);
   EXPECT_TRUE(droneDone(0, 0, report.empty_cycles, !report.complete));
   // D5: coverage and scouting counts are unavailable in phase 1b.
   EXPECT_FALSE(droneDone(std::nullopt, std::nullopt, report.empty_cycles,
@@ -780,6 +780,28 @@ TEST(DroneSelector, Done) {
 
   DroneSelectorParams unset;
   EXPECT_THROW(DroneSelector{unset}, std::invalid_argument);
+}
+
+TEST(DroneSelector, CoverageEligibilityChangesCommitmentWithoutDiscardingCachedWork) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const auto east = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(east.goal);
+  ASSERT_GT(east.goal->state.x(), 0);
+  selector.setEligibility([](const Eigen::Vector3d& p) { return p.x() < 0; });
+  const auto west = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(west.goal);
+  EXPECT_LT(west.goal->state.x(), 0);
+  EXPECT_GT(west.goal_id, east.goal_id);
+  selector.setEligibility([](const Eigen::Vector3d&) { return false; });
+  const auto withheld = selector.answer(map, kStart, false, clock.advance(.1));
+  EXPECT_FALSE(withheld.goal);
+  EXPECT_EQ(withheld.report.empty_cycles, 0);
+  selector.setEligibility({});
+  EXPECT_TRUE(selector.answer(map, kStart, false, clock.advance(.1)).goal);
 }
 
 }  // namespace

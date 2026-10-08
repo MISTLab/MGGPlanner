@@ -319,6 +319,10 @@ void LocalPlannerNode::runPlan() {
   publishInvalidations(false);
   mgg_msgs::msg::LocalPlannerStatus status;
   status.status = statusName(result.status);
+  status.checks_complete = result.checks_complete;
+  status.terminal_failure = result.terminal_failure;
+  status.planner_epoch = core_.epoch();
+  status.attempt_sequence = ++attempt_sequence_;
   status.reason = result.reason;
   status.map_revision = core_.map().revision();
   status.session_id = core_.sessionId();

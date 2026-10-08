@@ -23,6 +23,10 @@
 
 #include "mgg_ros/no_path_streak.h"
 #include "mgg_ros/global_guidance.h"
+#include "mgg_core/coverage_grid.h"
+#include "mgg_core/coverage_skeleton.h"
+#include <deque>
+#include "mgg_core/coverage_evidence.h"
 
 #include <array>
 #include <atomic>
@@ -55,6 +59,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include <mgg_msgs/msg/graph.hpp>
+#include <mgg_msgs/msg/local_path.hpp>
 #include <mgg_msgs/msg/mapping_snapshot.hpp>
 #include <mgg_msgs/msg/planner_config_state.hpp>
 #include <mgg_msgs/srv/plan_objective.hpp>
@@ -90,6 +95,7 @@
 #include "mgg_ros/keyframe_trajectory.h"
 
 namespace mgg_ros {
+struct CoverageAttemptState;
 
 class PlannerNode : public rclcpp::Node {
   friend class PlannerNodeTestPeer;
@@ -126,6 +132,7 @@ class PlannerNode : public rclcpp::Node {
   /// Hands the exclusions in force to the selector driver, if any. Called
   /// under the planner mutex after every accepted change of either set.
   void updateSelectorExclusions();
+  friend struct DroneCoverageTestPeer;
   std::unique_ptr<DroneSelectorDriver> selector_driver_;
   bool droneExplorationV2() const;
   bool answerDronePlanRequest(
@@ -145,6 +152,127 @@ class PlannerNode : public rclcpp::Node {
   mgg::GlobalGuidance guidance_;
   std::optional<mgg::FrontierCluster> guidance_target_;
   bool guidance_discovery_complete_ = false;
+  std::optional<mgg::FrontierCluster> selectCoverageTarget(
+      std::vector<geometry_msgs::msg::Point>& route);
+  std::optional<mgg::CoverageCellId> coverage_target_cell_;
+  std::optional<Eigen::Vector3d> coverage_target_position_;
+  // A ground cell that does not change stops being offered. "Does not
+  // change" is fewer than kSettleObservedGrowth more observed voxels; such
+  // growth starts both counts below again. Frontier voxel counts are not
+  // used: in a mapped room they swing between one and several hundred from
+  // one map revision to the next (runtime36 reopened cells within seconds).
+  //  - A cell the robot has been inside settles once it has then spent
+  //    kSettleNearS within kSettleNearM of it. A cell it never entered does
+  //    not settle this way: it holds no portal of the trail, and removing it
+  //    would cut off every cell beyond it (runtime34 settled the start
+  //    room's gate cells from inside the room).
+  //  - A cell whose target the local planner refused kSettleRefusals times
+  //    is set aside for kSettleRefusedS instead of the tour's retry time.
+  // A settled cell is offered again when it holds kSettleReopenGrowth more
+  // observed voxels than it did then. It stays unfinished in the ledger
+  // either way, so it still withholds completion.
+  static constexpr double kSettleNearM = 4.0;
+  static constexpr double kSettleNearS = 20.0;
+  static constexpr int kSettleRefusals = 3;
+  static constexpr double kSettleRefusedS = 120.0;
+  static constexpr double kSettleObservedGrowth = 0.05;
+  static constexpr double kSettleReopenGrowth = 0.20;
+  struct CoverageDwell {
+    std::uint64_t observed_voxels = 0;
+    double near_s = 0;
+    int refusals = 0;
+  };
+  struct CoverageSettled {
+    std::uint64_t observed_voxels = 0;
+    double until_s = std::numeric_limits<double>::infinity();
+  };
+  std::map<mgg::CoverageCellId, CoverageDwell> coverage_dwell_;
+  std::map<mgg::CoverageCellId, CoverageSettled> coverage_settled_;
+  std::set<mgg::CoverageCellId> coverage_entered_;
+  std::optional<double> coverage_dwell_at_s_;
+  void noteCoverageDwell(const Eigen::Vector3d& robot_deployment, double dt_s);
+  std::map<mgg::CoverageCellId, mgg::ClusterId> coverage_cluster_ids_;
+  mgg::ClusterId next_coverage_cluster_id_ = 1;
+  std::uint64_t coverage_tour_revision_ = 0;
+  void refreshCoverage();
+  void emitCoverageProgress(const std::string& session, bool active, bool complete = false);
+  std::string coverage_drone_session_;
+  std::atomic<bool> coverage_drone_active_{false};
+  bool coverageComplete() const;
+  bool coverageObjectiveRoute(const Eigen::Vector3d& navigation_goal,
+      std::vector<geometry_msgs::msg::Point>& route, bool require_home = false) const;
+  std::unique_ptr<mgg::CoverageGrid> coverage_;
+  std::shared_ptr<const mgg::CoverageEvidence> coverage_evidence_;
+  bool coverage_ready_ = false;
+  friend struct CoverageSkeletonTestPeer;
+  friend struct CoverageAttemptTestPeer;
+  void setupCoverageAttempts();
+  void publishCoverageAttempts();
+  void rememberCoverageDroneGoal(const mgg_msgs::srv::PlannerSrv::Request&,
+      const mgg_msgs::srv::PlannerSrv::Response&);
+  void onCoverageDroneAttempt(std_msgs::msg::String::ConstSharedPtr);
+  void onCoveragePeerState(std_msgs::msg::String::ConstSharedPtr);
+  bool recordCoverageAttempt(const mgg::CoverageCellId&, const mgg::MolaSnapshotRequest&,
+      const mgg::CoverageRevision&, bool terminal, const std::string& reason,
+      std::uint64_t planner_epoch, std::uint64_t attempt_sequence,
+      const std::string& offer_id = {});
+  std::string currentCoverageOfferId(const mgg::CoverageCellId&) const;
+  std::optional<mgg::CoverageCellId> offeredCoverageCell();
+  std::shared_ptr<CoverageAttemptState> coverage_attempts_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr coverage_attempts_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr coverage_failures_pub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr coverage_peer_state_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr coverage_drone_attempt_sub_;
+  rclcpp::TimerBase::SharedPtr coverage_attempts_timer_;
+  void refreshCoverageSkeleton();
+  void publishCoverageHomeConnectivity();
+  void recordCoverageOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg);
+  bool coverageSkeletonReady() const;
+  const std::map<mgg::CoveragePortalId, double>& coverageSkeletonDistances(mgg::CoveragePortalId);
+  std::optional<Eigen::Vector3d> coverageSkeletonPortalPosition(mgg::CoveragePortalId) const;
+  mgg::CoverageRoute coverageSkeletonRoute(mgg::CoveragePortalId, mgg::CoveragePortalId) const;
+  mgg::CoverageRoute coverageSkeletonHomeRoute() const;
+  std::unique_ptr<mgg::CoverageSkeleton> coverage_skeleton_;
+  mgg::CoverageSkeleton::Keyframes coverage_skeleton_poses_;
+  std::map<KeyframeIdentity, std::uint64_t> coverage_skeleton_ids_;
+  std::uint64_t coverage_skeleton_next_id_ = 1;
+  std::shared_ptr<const mgg::CoverageEvidence> coverage_skeleton_evidence_;
+  std::map<mgg::CoveragePortalId, std::map<mgg::CoveragePortalId, double>> coverage_skeleton_distances_;
+  std::optional<std::chrono::steady_clock::time_point> coverage_skeleton_read_at_;
+  std::optional<mgg::MolaSnapshotRequest> coverage_skeleton_request_;
+  bool coverage_skeleton_ready_ = false;
+  bool coverage_home_continuous_ = false;
+  bool coverage_home_check_pending_ = true;
+  std::string coverage_home_loss_reason_;
+  std::string coverage_home_last_status_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr coverage_home_status_pub_;
+  mutable std::mutex coverage_odometry_mutex_;
+  std::deque<nav_msgs::msg::Odometry::ConstSharedPtr> coverage_odometry_;
+  std::int64_t coverage_odometry_stamp_ = -1;
+  bool coverage_odometry_gap_ = false;
+  friend struct CoverageRoutesTestPeer;
+  void setupCoverageRoutes();
+  void rememberCoverageGuidance(const mgg_msgs::msg::GlobalGuidance&);
+  void onCoverageLocalPath(mgg_msgs::msg::LocalPath::ConstSharedPtr);
+  bool coverageRouteAuthorityMatches(const mgg::MolaSnapshotRequest&) const;
+  bool addCoverageCertifiedRoute(const std::vector<mgg::StateVec>&,
+                                const mgg::MolaSnapshotRequest&);
+  struct CoverageRouteAuthority {
+    std::string session, request;
+    std::uint64_t guidance_sequence = 0;
+    std::int64_t stamp_ns = 0;
+    mgg::MolaSnapshotRequest authority;
+    std::optional<mgg::CoverageCellId> cell;
+    std::optional<mgg::CoverageRevision> evidence;
+    std::string offer_id;
+  };
+  std::deque<CoverageRouteAuthority> coverage_route_authorities_;
+  rclcpp::Subscription<mgg_msgs::msg::LocalPath>::SharedPtr coverage_route_sub_;
+  std::string coverage_route_session_;
+  std::uint64_t coverage_route_epoch_ = 0, coverage_route_sequence_ = 0;
+  std::int64_t coverage_route_stamp_ = -1;
+
+
   rclcpp::Publisher<mgg_msgs::msg::GlobalGuidance>::SharedPtr guidance_pub_;
   rclcpp::Subscription<mgg_msgs::msg::LocalPlannerStatus>::SharedPtr local_status_sub_;
   rclcpp::Service<mgg_msgs::srv::SetLocalPlannerMode>::SharedPtr guidance_mode_service_;
@@ -666,7 +794,7 @@ class PlannerNode : public rclcpp::Node {
       std::vector<mgg::FrontierCluster> clusters);
   /// §2.3: solves the tour again when due and returns its current target,
   /// or nothing when it has none. `note` is for the plan summary.
-  std::optional<mgg::FrontierCluster> refreshTour(std::string& note);
+  std::optional<mgg::FrontierCluster> refreshTour(std::string& note, bool* discovery_target = nullptr);
   /// Graph distance from each cluster's representative to home (vertex 0),
   /// the way back, from the tour's distance cache under the same key as the
   /// tour's costs: graph revision.

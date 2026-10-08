@@ -5,6 +5,111 @@
 #include <sstream>
 
 namespace mgg_ros {
+class AerialHomeTrajectorySource : public KeyframeTrajectorySource {
+ public:
+  KeyframeTrajectory value;
+  bool read(KeyframeTrajectory& out, std::string&) override { out=value; return true; }
+};
+struct DroneCoverageTestPeer {
+  static void cancelBeforeAdmission(PlannerNode& node) { node.cancelPlanning(); node.cancelExplorationPlanning(); }
+  static auto selectedCell(const PlannerNode& node) { return node.coverage_target_cell_; }
+  static void attempt(PlannerNode& node, const nlohmann::json& event) {
+    auto message=std::make_shared<std_msgs::msg::String>(); message->data=event.dump();
+    node.onCoverageDroneAttempt(message);
+  }
+  static auto service(PlannerNode& node) {
+    auto request=std::make_shared<mgg_msgs::srv::PlannerSrv::Request>();
+    request->session_id="reactivated"; request->request_id="actual-service";
+    auto response=std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
+    node.onPlanRequest(request,response);
+    return response;
+  }
+
+  static void claimExceptX(PlannerNode& node, int x) {
+    for (const auto& [id, cell] : node.coverage_->cells())
+      if (id.layer == mgg::CoverageLayer::kAerial && id.x != x)
+        node.coverage_->setClaim(id, 2, cell.claim_version + 1);
+  }
+
+  static void claimAerialLayer(PlannerNode& node, int z, int owner) {
+    for (const auto& [id, cell] : node.coverage_->cells())
+      if (id.layer == mgg::CoverageLayer::kAerial && id.z == z)
+        node.coverage_->setClaim(id, owner, cell.claim_version + 1);
+  }
+  static auto viewpoints(PlannerNode& node) { return node.selector_driver_->validatedViewpoints(); }
+  static bool admitted(PlannerNode& node, const mgg::StateVec& endpoint) {
+    return node.selector_driver_->explorationEndpointAdmissible(endpoint, node.now());
+  }
+
+  static auto selectedRoute(PlannerNode& node, std::vector<geometry_msgs::msg::Point>& route) {
+    return node.selectCoverageTarget(route);
+  }
+  static const auto& skeleton(const PlannerNode& node) { return *node.coverage_skeleton_; }
+  static auto home(const PlannerNode& node) { return node.coverageSkeletonHomeRoute(); }
+  static auto certify(PlannerNode& node, const std::vector<mgg::StateVec>& route) {
+    return node.selector_driver_->certifiedGuidance(route, node.robot_params_, node.now());
+  }
+
+  static std::optional<mgg::CoverageCellId> choose(PlannerNode& node) {
+    std::vector<geometry_msgs::msg::Point> route;
+    if (!node.selectCoverageTarget(route)) return std::nullopt;
+    return node.coverage_target_cell_;
+  }
+  static const mgg::CoverageCell* cell(const PlannerNode& node, const mgg::CoverageCellId& id) {
+    return node.coverage_->find(id);
+  }
+  static bool committed(const PlannerNode& node) { return node.coverage_target_cell_.has_value(); }
+  static bool homeTrail(PlannerNode& node, const mgg::MolaSnapshotRequest& request,
+                        const std::vector<Eigen::Vector3d>& points, bool incremental = false) {
+    node.robot_params_.coverage_type=3;
+    node.refreshCoverage();
+    auto source=std::make_unique<AerialHomeTrajectorySource>();
+    source->value.component_id=request.component_id;
+    source->value.epoch=request.epoch;
+    source->value.revision=request.graph_revision;
+    const auto& revision=*request.coverage_revision;
+    source->value.solution_identity=std::array<std::uint64_t,3>{
+        revision.solution_revision,revision.solution_optimizer,revision.solution_origin};
+    source->value.identities={{"aerial-home",0}};
+    source->value.poses={Eigen::Isometry3d::Identity()};
+    source->value.poses.front().translation()=points.front();
+    node.keyframe_source_=std::move(source);
+    {
+      std::lock_guard<std::mutex> lock(node.coverage_odometry_mutex_);
+      node.coverage_odometry_.clear();
+      node.coverage_odometry_stamp_=-1;
+      node.coverage_odometry_gap_=false;
+    }
+    const auto first_stamp=node.now().nanoseconds()-static_cast<std::int64_t>(points.size()*100000000);
+    for(std::size_t i=0;i<points.size();++i){
+      auto sample=std::make_shared<nav_msgs::msg::Odometry>();
+      sample->header.frame_id=node.world_frame_;
+      sample->header.stamp=rclcpp::Time(first_stamp+static_cast<std::int64_t>((i+1)*100000000));
+      sample->pose.pose.position.x=points[i].x();
+      sample->pose.pose.position.y=points[i].y();
+      sample->pose.pose.position.z=points[i].z();
+      sample->pose.pose.orientation.w=1;
+      node.recordCoverageOdometry(sample);
+      if (incremental) {
+        node.coverage_skeleton_read_at_.reset();
+        node.refreshCoverageSkeleton();
+      }
+    }
+    node.coverage_skeleton_read_at_.reset();
+    node.refreshCoverageSkeleton();
+    return node.coverageSkeletonReady() &&
+        node.coverageSkeletonHomeRoute().status==mgg::CoverageRouteStatus::kReached;
+  }
+
+  static bool coverageComplete(PlannerNode& node) {
+    node.robot_params_.coverage_type = 3;
+    node.refreshCoverage();
+    return node.coverageComplete();
+  }
+  static void unavailableCoverage(PlannerNode& node) {
+    node.coverage_ = std::make_unique<mgg::CoverageGrid>(mgg::CoverageRevision{"deployment:test"});
+  }
+};
 namespace {
 const std::string kFrame = "world";
 const mgg::StateVec kPose(0.1, 0.1, 1.7, 0.0);
@@ -175,6 +280,17 @@ TEST_F(DronePlanRequest, FarChain) {
   EXPECT_GT(res->path.size(), 2u);
   EXPECT_GT(res->goal_id, 0u);
 }
+TEST_F(DronePlanRequest, CoverageAuthorityLossDoesNotFallBackToLegacyGlobalRoute) {
+  auto node = droneNode();
+  PlannerNodeTestPeer::observeFreeBox(*node, {23, 0, 2}, {50, 5, 5});
+  pose(*node);
+  PlannerNodeTestPeer::droneFarGraph(*node);
+  DroneCoverageTestPeer::unavailableCoverage(*node);
+  const auto response = request(*node);
+  EXPECT_TRUE(response->path.empty());
+  EXPECT_NE(response->status, -3);
+}
+
 TEST_F(DronePlanRequest, UnavailableCoverage) {
   auto node = droneNode(true);
   observeRoom(*node, true);
@@ -183,6 +299,97 @@ TEST_F(DronePlanRequest, UnavailableCoverage) {
   EXPECT_EQ(res->status, PlannerNode::kStatusNoPath);
   EXPECT_EQ(PlannerNodeTestPeer::selector(*node).status().status, "no_local_target");
 }
+TEST_F(DronePlanRequest, FailedCurrentCellRetriesAnotherWithoutClaimingUnreachable) {
+  for (const int missing : {0, 1, 2}) {
+    SCOPED_TRACE(missing); // complete, missing local observations, pending global authority
+    auto node = droneNode(true);
+    MolaFloorProduct product(-1, 6, -1, 4);
+    auto installed = product.serve();
+    auto* map = installed.get();
+    auto authority = product.request();
+    authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+    map->requestSnapshot(authority);
+    for (int i = 0; i < 400 && !map->coverageEvidence(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(map->coverageEvidence());
+    PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+    // Apply the policy before scan work, so a complete report includes it.
+    PlannerNodeTestPeer::receiveNoGoDiscs(*node, kFrame, {{0, 0, 100}});
+    if (missing != 1) observeRoom(*node, true);
+    pose(*node);
+    ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority, {kPose.head<3>()}));
+    const auto first = DroneCoverageTestPeer::choose(*node);
+    ASSERT_TRUE(first);
+    if (missing == 2) {
+      ++authority.graph_revision;
+      authority.geometry_revision.front() = authority.geometry_revision.front() == '0' ? '1' : '0';
+      map->requestSnapshot(authority);
+      ASSERT_FALSE(map->coverageEvidence());
+    }
+    const auto result = request(*node, "coverage_retry", "first");
+    EXPECT_TRUE(result->path.empty());
+    EXPECT_NE(result->status, PlannerNode::kStatusComplete);
+    const auto* failed = DroneCoverageTestPeer::cell(*node, *first);
+    ASSERT_TRUE(failed);
+    EXPECT_NE(failed->state, mgg::CoverageState::kCovered);
+    EXPECT_NE(failed->state, mgg::CoverageState::kUnreachable);
+    if (missing) {
+      EXPECT_FALSE(failed->failures[3].blocked);
+      EXPECT_TRUE(DroneCoverageTestPeer::committed(*node));
+    } else {
+      EXPECT_TRUE(failed->failures[3].blocked);
+      EXPECT_FALSE(failed->failures[3].complete);
+      EXPECT_FALSE(DroneCoverageTestPeer::committed(*node));
+      const auto next = DroneCoverageTestPeer::choose(*node);
+      ASSERT_TRUE(next);
+      EXPECT_FALSE(*next == *first);
+    }
+  }
+}
+
+TEST_F(DronePlanRequest, CompleteRequiresThreeEmptyCyclesAndCurrentGlobalAuthority) {
+  auto node = droneNode(true);
+  MolaFloorProduct product(-1, 6, -1, 4, {}, {}, 1, 0, true);
+  auto installed = product.serve();
+  auto* map = installed.get();
+  auto authority = product.request();
+  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  map->requestSnapshot(authority);
+  for (int i = 0; i < 400 && !map->coverageEvidence(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  ASSERT_TRUE(DroneCoverageTestPeer::coverageComplete(*node));
+
+  // Globally settled coverage cannot hide a worthwhile local viewpoint.
+  observeRoom(*node);
+  auto useful = request(*node, "local_work", "first");
+  EXPECT_EQ(useful->status, useful->FORWARD);
+  EXPECT_FALSE(useful->path.empty());
+
+  observeRoom(*node, true);
+  auto initial = request(*node, "empty_window", "initial");
+  ASSERT_TRUE(initial->path.empty());
+  EXPECT_NE(initial->status, PlannerNode::kStatusComplete);
+  for (int i = 1; i <= mgg::kDroneDoneEmptyCycles; ++i) {
+    pose(*node);
+    PlannerNodeTestPeer::selector(*node).tick(node->now());
+    const auto result = request(*node, "empty_window", std::to_string(i));
+    EXPECT_TRUE(result->path.empty());
+    if (i < mgg::kDroneDoneEmptyCycles)
+      EXPECT_NE(result->status, PlannerNode::kStatusComplete);
+    else EXPECT_EQ(result->status, PlannerNode::kStatusComplete);
+  }
+  // A compatible geometry load preserves navigation, but revokes completion.
+  ++authority.graph_revision;
+  authority.geometry_revision.front() = authority.geometry_revision.front() == '0' ? '1' : '0';
+  map->requestSnapshot(authority);
+  ASSERT_FALSE(map->coverageEvidence());
+  const auto pending = request(*node, "empty_window", "pending_map");
+  EXPECT_TRUE(pending->path.empty());
+  EXPECT_NE(pending->status, PlannerNode::kStatusComplete);
+}
+
 TEST_F(DronePlanRequest, V2Bypass) {
   auto node = droneNode();
   // No local scan/goal: exercise the tour with a 45 m frontier and the
@@ -466,3 +673,348 @@ TEST_F(DronePlanRequest, SelectorRequestEvent) {
   EXPECT_EQ(event["stamp"], events.front()["stamp"]);
 }
 }  // namespace mgg_ros
+
+namespace mgg_ros {
+TEST_F(DronePlanRequest, AerialAnchoredHomeReturnsAdmittedContinuationDespiteStaleGlobalOccupancy) {
+  using Service=mgg_msgs::srv::PlanObjective;
+  for (const double home_x : {-8.0,-2.0}) {
+    SCOPED_TRACE(home_x);
+    auto node=droneNode(true);
+    MolaFloorProduct product(-10,2,-2,2,{{home_x-.2,home_x+.2,-.2,.4}}, {},1,0,false,
+        [](int,int){return std::vector<int>{6};});
+    auto provider=product.serve();
+    auto authority=product.request();
+    authority.coverage_revision=mgg::CoverageRevision{"deployment:test",authority.epoch,7,0,3,1};
+    provider->requestSnapshot(authority);
+    for(int i=0;i<400&&!provider->coverageEvidence();++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(provider->coverageEvidence());
+    // The global product is stale here; current own rolling observations
+    // admit the home goal. Global occupancy must not certify local motion.
+    ASSERT_EQ(provider->getVoxelStatus({home_x,kPose.y(),kPose.z()}),
+              mgg::VoxelStatus::kOccupied);
+    PlannerNodeTestPeer::useMolaMap(*node,std::move(provider));
+    PlannerNodeTestPeer::serveMap(*node,authority.component_id,authority.epoch);
+    observeRoom(*node);
+    std::vector<Eigen::Vector3d> actual_trail;
+    for(double x=home_x;x<kPose.x();x+=.5) actual_trail.emplace_back(x,kPose.y(),kPose.z());
+    actual_trail.push_back(kPose.head<3>());
+    ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,actual_trail));
+    pose(*node);
+    auto request=std::make_shared<Service::Request>();
+    request->objective=Service::Request::RETURN_HOME;
+    request->component_id=authority.component_id;
+    request->map_epoch=authority.epoch;
+    request->goal.position.x=home_x;
+    request->goal.position.y=kPose.y();
+    request->goal.position.z=kPose.z();
+    request->goal.orientation.w=1;
+    auto response=std::make_shared<Service::Response>();
+    PlannerNodeTestPeer::objective(*node,request,response);
+    ASSERT_GE(response->path.size(),2u)<<response->reason;
+    EXPECT_TRUE(response->home_route_length_available);
+    EXPECT_NEAR(response->estimated_home_route_length_m,kPose.x()-home_x,1e-8);
+    const auto& endpoint=response->path.back().position;
+    EXPECT_NEAR(endpoint.z,kPose.z(),1e-9);
+    if(home_x < -6) {
+      EXPECT_EQ(response->status,Service::Response::CONTINUE_ROUTE)<<response->reason;
+      EXPECT_GT(endpoint.x,home_x+1);
+      EXPECT_LT(endpoint.x,kPose.x()-.05);
+    } else {
+      EXPECT_EQ(response->status,Service::Response::SUCCEEDED)<<response->reason;
+      EXPECT_NEAR(endpoint.x,home_x,1e-9);
+      EXPECT_NEAR(endpoint.y,kPose.y(),1e-9);
+    }
+  }
+}
+
+TEST_F(DronePlanRequest, AerialZeroEdgeApproachDoesNotReturnToTakeoffPortal) {
+  auto node = droneNode(true);
+  // Outward observed patch in the same 4 m cell as the takeoff pad.
+  MolaFloorProduct product(2, 3.2, 0, .8);
+  auto installed = product.serve();
+  auto* map = installed.get();
+  auto authority = product.request();
+  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  map->requestSnapshot(authority);
+  for (int i = 0; i < 400 && !map->coverageEvidence(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  observeRoom(*node);
+  const mgg::StateVec current(.1, .1, 2.0, 0);
+  auto odom = std::make_shared<nav_msgs::msg::Odometry>(*odometry(current, node->now()));
+  PlannerNodeTestPeer::acceptOdometry(*node, odom);
+  PlannerNodeTestPeer::selector(*node).onOdometry(odom);
+  const std::vector<Eigen::Vector3d> actual{
+      {.1, .1, 0}, {.1, .1, .000001}, {.1, .1, 1.2}, current.head<3>()};
+  // Live maintenance drains pad and takeoff samples in separate batches.
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority, actual, true));
+  const auto& graph = DroneCoverageTestPeer::skeleton(*node);
+  ASSERT_EQ(graph.portals().size(), 2u);
+  ASSERT_EQ(graph.trail().size(), actual.size());
+  ASSERT_FALSE(graph.portal(graph.trail().back()));
+  const auto home_before = DroneCoverageTestPeer::home(*node);
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(DroneCoverageTestPeer::selectedRoute(*node, route));
+  ASSERT_EQ(route.size(), 1u); // No passage edge: only the optimistic outward approach.
+  EXPECT_GT(std::hypot(route.back().x-current.x(), route.back().y-current.y()), 1);
+  std::vector<mgg::StateVec> sampled{current};
+  const Eigen::Vector3d end(route.back().x, route.back().y, route.back().z);
+  const Eigen::Vector3d delta = end - current.head<3>();
+  const int steps = static_cast<int>(std::ceil(delta.norm() / .5));
+  for (int i = 1; i <= steps; ++i) {
+    auto point = current;
+    point.head<3>() += delta * (double(i) / steps);
+    point[3] = std::atan2(delta.y(), delta.x());
+    sampled.push_back(point);
+  }
+  const auto certified = DroneCoverageTestPeer::certify(*node, sampled);
+  ASSERT_GE(certified.size(), 2u);
+  EXPECT_GT((certified.back().head<2>()-current.head<2>()).norm(), .1);
+  EXPECT_EQ(graph.portals().size(), 2u);
+  EXPECT_EQ(graph.trail().size(), actual.size());
+  const auto home_after = DroneCoverageTestPeer::home(*node);
+  ASSERT_EQ(home_before.points.size(), home_after.points.size());
+  for (std::size_t i = 0; i < home_before.points.size(); ++i)
+    EXPECT_TRUE(home_before.points[i].isApprox(home_after.points[i]));
+}
+
+TEST_F(DronePlanRequest, ExplorationBandDoesNotAlterGenericHomeCertificate) {
+  auto node = droneNode(true);
+  observeRoom(*node);
+  auto& driver = PlannerNodeTestPeer::selector(*node);
+  const auto stamp = node->now();
+  mgg::StateVec valid = kPose;
+  valid[0] += 1;
+  EXPECT_TRUE(driver.explorationEndpointAdmissible(valid, stamp));
+  mgg::StateVec low = kPose;
+  low[2] = .45;
+  const std::vector<mgg::StateVec> home_leg{kPose, low};
+  // A collision-free approach can be valid for a requested home altitude
+  // without qualifying as an exploration dwell endpoint.
+  ASSERT_EQ(DroneCoverageTestPeer::certify(*node, home_leg).size(), 2u);
+  EXPECT_FALSE(driver.explorationEndpointAdmissible(low, stamp));
+}
+
+
+TEST_F(DronePlanRequest, ServiceableLocalCellsPreemptUnusableHeightAndKeepFarFallback) {
+  auto node = droneNode(true);
+  MolaFloorProduct product(-1, 6, -1, 4, {}, {}, 1, 0, false,
+      [](int, int) { return std::vector<int>{-1, 19}; });
+  auto installed = product.serve();
+  auto* map = installed.get();
+  auto authority = product.request();
+  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  map->requestSnapshot(authority);
+  for (int i=0;i<400&&!map->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  pose(*node);
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority, {kPose.head<3>()}));
+  // A prior claim leaves only the upper cell available, so the tour commits
+  // there before this drone receives useful local observations.
+  DroneCoverageTestPeer::claimAerialLayer(*node, 0, 2);
+  const auto upper = DroneCoverageTestPeer::choose(*node);
+  ASSERT_TRUE(upper);
+  ASSERT_EQ(upper->z, 1);
+  DroneCoverageTestPeer::claimAerialLayer(*node, 0, 1);
+  observeRoom(*node);
+  ASSERT_FALSE(DroneCoverageTestPeer::viewpoints(*node).empty());
+  const auto usable = DroneCoverageTestPeer::choose(*node);
+  ASSERT_TRUE(usable);
+  EXPECT_EQ(usable->z, 0);
+  EXPECT_FALSE(*usable == *upper);
+  const auto response = request(*node, "serviceable", "1");
+  ASSERT_EQ(response->status, response->FORWARD);
+  ASSERT_EQ(response->path.size(), 2u);
+  const auto& endpoint = response->path.back().position;
+  EXPECT_TRUE(DroneCoverageTestPeer::admitted(*node,
+      {endpoint.x, endpoint.y, endpoint.z, 0}));
+  EXPECT_NE(DroneCoverageTestPeer::cell(*node, *upper)->state, mgg::CoverageState::kCovered);
+  EXPECT_NE(DroneCoverageTestPeer::cell(*node, *upper)->state, mgg::CoverageState::kUnreachable);
+  // Exhausting this closed local room must restore global guidance, not done.
+  observeRoom(*node, true);
+  ASSERT_TRUE(DroneCoverageTestPeer::viewpoints(*node).empty());
+  DroneCoverageTestPeer::claimAerialLayer(*node, 0, 2);
+  const auto far = DroneCoverageTestPeer::choose(*node);
+  ASSERT_TRUE(far);
+  EXPECT_EQ(far->z, 1);
+  EXPECT_FALSE(DroneCoverageTestPeer::coverageComplete(*node));
+}
+
+TEST_F(DronePlanRequest, CoverageExplorationHandsAdmittedCornerGoalToEgoWithoutBodySweep) {
+  auto node = droneNode(true);
+  MolaFloorProduct product(6, 6.2, 1.5, 1.7);
+  auto installed = product.serve();
+  auto* map = installed.get();
+  auto authority = product.request();
+  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  map->requestSnapshot(authority);
+  for (int i=0;i<400&&!map->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  observeRoom(*node, true);
+  // A finite wall blocks the straight connector; the room remains open
+  // around its ends for EGO to plan the transfer.
+  std::vector<Eigen::Vector3d> wall;
+  for (int y=-5;y<=5;++y) for(int z=0;z<15;++z)
+    wall.emplace_back(.5, cell(y), cell(z));
+  auto& driver = PlannerNodeTestPeer::selector(*node);
+  pose(*node);
+  const auto stamp = node->now();
+  driver.onScanOrigin(origin(kPose.head<3>(), kFrame, stamp));
+  driver.onScanPoints(cloud(wall, kFrame, stamp));
+  for(int i=0;i<50;++i) { pose(*node); driver.tick(node->now()); }
+  ASSERT_TRUE(DroneCoverageTestPeer::viewpoints(*node).empty());
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority, {kPose.head<3>()}));
+  const auto portals = DroneCoverageTestPeer::skeleton(*node).portals().size();
+  const auto response = request(*node, "corner", "1");
+  ASSERT_EQ(response->status, response->FORWARD);
+  ASSERT_EQ(response->path.size(), 2u);
+  EXPECT_GT(response->goal_id, 0u);
+  const auto& p = response->path.back().position;
+  const mgg::StateVec endpoint(p.x,p.y,p.z,0);
+  EXPECT_GT(endpoint.x(), 1.6);
+  EXPECT_TRUE(DroneCoverageTestPeer::admitted(*node, endpoint));
+  EXPECT_TRUE(DroneCoverageTestPeer::certify(*node, {kPose,endpoint}).empty());
+  EXPECT_EQ(DroneCoverageTestPeer::skeleton(*node).portals().size(), portals);
+}
+
+TEST_F(DronePlanRequest, CoverageFarGuidanceCapsThreeDimensionalArcAtTwentyMeters) {
+  auto node = droneNode(true);
+  MolaFloorProduct product(8.2, 8.4, 1.5, 1.7);
+  auto installed = product.serve();
+  auto* map = installed.get();
+  auto authority = product.request();
+  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  map->requestSnapshot(authority);
+  for (int i=0;i<400&&!map->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  observeRoom(*node, true);
+  pose(*node);
+  // A recorded detour inside the observed room has more than 20 m of
+  // travel, although its endpoint is close in Euclidean distance.
+  const std::vector<Eigen::Vector3d> corners{
+      {4.1,1.7,1.7}, {3.7,1.7,1.7}, {3.7,-1.7,1.7},
+      {-.9,.5,1.5}, {-4.9,-1.7,1.7}, {-4.9,.1,1.7}, kPose.head<3>()};
+  std::vector<Eigen::Vector3d> trail{corners.front()};
+  for (std::size_t i=1;i<corners.size();++i) {
+    const auto delta=corners[i]-corners[i-1];
+    const int steps=std::max(1,static_cast<int>(std::ceil(delta.norm()/.5)));
+    for(int j=1;j<=steps;++j) trail.push_back(corners[i-1]+delta*(double(j)/steps));
+  }
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,trail));
+  DroneCoverageTestPeer::claimExceptX(*node,2);
+  ASSERT_TRUE(DroneCoverageTestPeer::viewpoints(*node).empty());
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(DroneCoverageTestPeer::selectedRoute(*node,route));
+  double uncapped=0;
+  Eigen::Vector3d previous=kPose.head<3>();
+  for(const auto& p:route) {
+    const Eigen::Vector3d next(p.x,p.y,p.z);
+    uncapped+=(next-previous).norm(); previous=next;
+  }
+  ASSERT_GT(uncapped,20.);
+  const auto response=request(*node,"arc-cap","1");
+  ASSERT_EQ(response->status,response->FORWARD);
+  double sent_length=0;
+  for(std::size_t i=1;i<response->path.size();++i) {
+    const auto& a=response->path[i-1].position;
+    const auto& b=response->path[i].position;
+    sent_length+=Eigen::Vector3d(b.x-a.x,b.y-a.y,b.z-a.z).norm();
+  }
+  EXPECT_NEAR(sent_length,20.,1e-6);
+  EXPECT_GT(response->path.size(),3u);
+  for(std::size_t i=1;i<response->path.size();++i) {
+    const auto& p=response->path[i].position;
+    EXPECT_TRUE(DroneCoverageTestPeer::admitted(*node,{p.x,p.y,p.z,0}));
+  }
+}
+TEST_F(DronePlanRequest, CoverageFarGuidancePreservesRecordedTurn) {
+  auto node = droneNode(true);
+  MolaFloorProduct product(8.2, 8.4, 1.5, 1.7);
+  auto installed = product.serve();
+  auto* map = installed.get();
+  auto authority = product.request();
+  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  map->requestSnapshot(authority);
+  for (int i=0;i<400&&!map->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  observeRoom(*node, true);
+  pose(*node);
+  const Eigen::Vector3d turn(.1, 1.7, 1.7);
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority,
+      {{4.1,1.7,1.7}, turn, kPose.head<3>()}));
+  DroneCoverageTestPeer::claimExceptX(*node, 2);
+  ASSERT_TRUE(DroneCoverageTestPeer::viewpoints(*node).empty());
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(DroneCoverageTestPeer::selectedRoute(*node, route));
+  ASSERT_TRUE(std::any_of(route.begin(), route.end(), [&](const auto& p) {
+    return (Eigen::Vector3d(p.x,p.y,p.z)-turn).norm()<1e-6;
+  }));
+  const auto response = request(*node, "known-turn", "1");
+  ASSERT_EQ(response->status, response->FORWARD);
+  ASSERT_GE(response->path.size(), 3u);
+  EXPECT_TRUE(std::any_of(response->path.begin()+1, response->path.end()-1, [&](const auto& p) {
+    return (Eigen::Vector3d(p.position.x,p.position.y,p.position.z)-turn).norm()<1e-6;
+  }));
+  for (std::size_t i=1;i<response->path.size();++i) {
+    const auto& p=response->path[i].position;
+    EXPECT_TRUE(DroneCoverageTestPeer::admitted(*node,{p.x,p.y,p.z,0}));
+  }
+  EXPECT_GT(response->goal_id,0u);
+  // A newly occupied turn must truncate guidance, never disappear from a
+  // farther endpoint-only handoff. EGO's motion authority is unchanged.
+  auto& driver = PlannerNodeTestPeer::selector(*node);
+  const auto stamp=node->now();
+  driver.onScanOrigin(origin(kPose.head<3>(), kFrame, stamp));
+  driver.onScanPoints(cloud({turn}, kFrame, stamp));
+  for(int i=0;i<50;++i) { pose(*node); driver.tick(node->now()); }
+  ASSERT_FALSE(DroneCoverageTestPeer::admitted(*node,{turn.x(),turn.y(),turn.z(),0}));
+  const auto blocked = request(*node, "known-turn", "2");
+  for (const auto& pose : blocked->path) {
+    EXPECT_NEAR(pose.position.x,kPose.x(),1e-6);
+    EXPECT_LT(pose.position.y,turn.y());
+  }
+}
+} // namespace mgg_ros
+
+namespace mgg_ros {
+TEST_F(DronePlanRequest, WallFeedbackUsesActualServiceAdmissionAfterCancellation) {
+  auto node=droneNode(true);
+  MolaFloorProduct product(-1,14,-1,4);
+  auto installed=product.serve(); auto* map=installed.get();
+  auto authority=product.request();
+  authority.coverage_revision=mgg::CoverageRevision{"deployment:test",authority.epoch,7,0,3,1};
+  map->requestSnapshot(authority);
+  for(int i=0;i<400 && !map->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node,std::move(installed));
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,{kPose.head<3>()}));
+  observeRoom(*node);
+  DroneCoverageTestPeer::cancelBeforeAdmission(*node);
+  pose(*node);
+  const auto response=DroneCoverageTestPeer::service(*node);
+  ASSERT_EQ(response->status,response->FORWARD);
+  ASSERT_FALSE(response->path.empty());
+  const auto cell=DroneCoverageTestPeer::selectedCell(*node);
+  ASSERT_TRUE(cell);
+  DroneCoverageTestPeer::attempt(*node,{{"session_id",response->session_id},
+      {"request_id",response->request_id},{"goal_id",response->goal_id},
+      {"terminal",false},{"reason","adapter_preflight_wall_refusal"}});
+  const auto* blocked=DroneCoverageTestPeer::cell(*node,*cell);
+  ASSERT_TRUE(blocked);
+  EXPECT_TRUE(blocked->failures[3].blocked);
+  EXPECT_FALSE(blocked->failures[3].complete);
+  EXPECT_FALSE(DroneCoverageTestPeer::committed(*node));
+  EXPECT_FALSE(DroneCoverageTestPeer::coverageComplete(*node));
+}
+}

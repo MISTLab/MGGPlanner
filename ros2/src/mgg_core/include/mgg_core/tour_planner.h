@@ -5,7 +5,7 @@
 // until reached, explored (its cluster vanishes) or reassigned (the
 // assignment version changes and the cluster leaves the robot's set); a new
 // first cluster replaces it only when it lowers the remaining tour cost by
-// more than tour.commit_margin.
+// more than tour.commit_margin and the minimum target residence has elapsed.
 
 #ifndef MGG_CORE_TOUR_PLANNER_H_
 #define MGG_CORE_TOUR_PLANNER_H_
@@ -39,7 +39,9 @@ class TourPlanner {
   /// assignment version or the set of cluster IDs changed, and at least
   /// tour.recompute_interval_s after the last solve. A `now_s` before the
   /// last solve (the clock went backwards, as a simulation reset under
-  /// use_sim_time does) counts as the interval elapsed.
+  /// use_sim_time does) counts as the interval elapsed. A better target held
+  /// back only by residence is reconsidered when that residence expires,
+  /// even without another graph update.
   bool needsSolve(const std::vector<FrontierCluster>& clusters,
                   std::uint64_t graph_revision,
                   std::uint64_t assignment_version, double now_s) const;
@@ -60,6 +62,7 @@ class TourPlanner {
 
  private:
   TourParams params_;
+  bool residence_deferred_ = false;
   TourPlan plan_;
   ClusterId target_ = kNoCluster;
   double target_since_s_ = 0.0;

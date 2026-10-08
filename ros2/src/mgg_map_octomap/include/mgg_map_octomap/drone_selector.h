@@ -111,6 +111,11 @@ class DroneSelector {
   void setExclusions(const NoGoZones& scouting, const NoGoZones& no_go);
   /// Clears the commitment and the retirements; goal ids keep counting.
   void resetSession();
+  /// Restrict selection without discarding cached frontier work. The caller
+  /// invokes this only when the target scope changes; empty means unrestricted.
+  void setEligibility(std::function<bool(const Eigen::Vector3d&)> eligible);
+  /// A skipped/incomplete driver cycle breaks consecutive completion evidence.
+  void withholdCompletion() { empty_cycles_ = 0; }
 
  private:
   struct Candidate {
@@ -168,6 +173,7 @@ class DroneSelector {
   bool workPending() const;
   SelectorReport report(const MapInterface& map, const StateVec& pose) const;
 
+  std::function<bool(const Eigen::Vector3d&)> eligible_;
   DroneSelectorParams params_;
   DroneFrontiers frontiers_;
   NoGoZones scouting_;

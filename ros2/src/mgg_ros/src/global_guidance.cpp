@@ -44,7 +44,7 @@ bool GlobalGuidance::setsTargetAside(const mgg_msgs::msg::LocalPlannerStatus& st
       (status.stamp.sec > last_.header.stamp.sec ||
        (status.stamp.sec == last_.header.stamp.sec &&
         status.stamp.nanosec >= last_.header.stamp.nanosec)) &&
-      (status.guidance_sequence_id == 0 || status.guidance_sequence_id == last_.sequence_id) &&
+      status.guidance_sequence_id == last_.sequence_id &&
       status.status == status.BLOCKED;
 }
 }  // namespace mgg

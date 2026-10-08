@@ -88,6 +88,92 @@ TEST(TourPlanner, ASavingOfExactlyTheMarginKeepsTheTarget) {
   EXPECT_DOUBLE_EQ(kept.cost, 40.0);
 }
 
+TEST(TourPlanner, ResidenceDefersLargeSavingsThenReconsidersWithoutGraphChanges) {
+  mgg::TourParams params;
+  params.minimum_residence_s = 5.0;
+  TourPlanner planner(params);
+  const std::vector<FrontierCluster> clusters{named(1, 10), named(2, -11)};
+  planner.solve(clusters, twoClusters(10, 11, 30), 1, 0, 0);
+  planner.solve(clusters, twoClusters(40, 9, 30), 2, 0, 1);
+  EXPECT_EQ(planner.target(), 1u);
+  EXPECT_TRUE(planner.plan().kept_target);
+  EXPECT_DOUBLE_EQ(planner.targetSince(), 0);
+  EXPECT_FALSE(planner.needsSolve(clusters, 2, 0, 4.999));
+  EXPECT_TRUE(planner.needsSolve(clusters, 2, 0, 5));
+  planner.solve(clusters, twoClusters(40, 9, 30), 2, 0, 5);
+  EXPECT_EQ(planner.target(), 2u);
+  EXPECT_DOUBLE_EQ(planner.targetSince(), 5);
+  // A new target gets its own residence; an alternating advantage cannot
+  // immediately send the robot back in the opposite direction.
+  planner.solve(clusters, twoClusters(9, 40, 30), 3, 0, 6);
+  EXPECT_EQ(planner.target(), 2u);
+  EXPECT_FALSE(planner.needsSolve(clusters, 3, 0, 9.999));
+  EXPECT_TRUE(planner.needsSolve(clusters, 3, 0, 10));
+}
+
+TEST(TourPlanner, ResidenceExpiryStillRequiresImprovementMargin) {
+  mgg::TourParams params;
+  params.minimum_residence_s = 2.0;
+  TourPlanner planner(params);
+  const std::vector<FrontierCluster> clusters{named(1, 10), named(2, -11)};
+  planner.solve(clusters, twoClusters(10, 11, 30), 1, 0, 0);
+  planner.solve(clusters, twoClusters(10, 9, 30), 2, 0, 2);
+  EXPECT_EQ(planner.target(), 1u);
+  EXPECT_TRUE(planner.plan().kept_target);
+  EXPECT_FALSE(planner.needsSolve(clusters, 2, 0, 100));
+}
+
+TEST(TourPlanner, RemovalReleaseAndUnreachabilityBypassResidence) {
+  for (int reason = 0; reason < 3; ++reason) {
+    SCOPED_TRACE(reason);
+    mgg::TourParams params;
+    params.minimum_residence_s = 100.0;
+    TourPlanner planner(params);
+    std::vector<FrontierCluster> clusters{named(1, 10), named(2, -11)};
+    planner.solve(clusters, twoClusters(10, 11, 30), 1, 0, 0);
+    if (reason == 0) {
+      clusters.erase(clusters.begin());
+      TourCostMatrix costs;
+      costs.from_robot = {9}; costs.between = {{0}};
+      EXPECT_TRUE(planner.needsSolve(clusters, 2, 1, .1));
+      planner.solve(clusters, costs, 2, 1, .1);
+    } else {
+      if (reason == 1) planner.releaseTarget();
+      planner.solve(clusters, twoClusters(reason == 2 ? mgg::kUnreachableCost : 40,
+                                           9, 30), 2, 0, .1);
+    }
+    EXPECT_EQ(planner.target(), 2u);
+    EXPECT_FALSE(planner.plan().kept_target);
+  }
+}
+
+TEST(TourPlanner, DeferredResidenceSurvivesNeitherClockRewindNorExplicitRelease) {
+  mgg::TourParams params;
+  params.minimum_residence_s = 10.0;
+  TourPlanner planner(params);
+  const std::vector<FrontierCluster> clusters{named(1, 10), named(2, -11)};
+  planner.solve(clusters, twoClusters(10, 11, 30), 1, 0, 100);
+  planner.solve(clusters, twoClusters(40, 9, 30), 2, 0, 101);
+  ASSERT_EQ(planner.target(), 1u);
+  EXPECT_TRUE(planner.needsSolve(clusters, 2, 0, .5));
+  planner.solve(clusters, twoClusters(40, 9, 30), 2, 0, .5);
+  EXPECT_EQ(planner.target(), 2u);
+  EXPECT_DOUBLE_EQ(planner.targetSince(), .5);
+  planner.releaseTarget();
+  planner.solve(clusters, twoClusters(9, 40, 30), 3, 0, .6);
+  EXPECT_EQ(planner.target(), 1u);
+}
+
+TEST(TourPlanner, ZeroResidenceAllowsImmediateMarginBasedSwitch) {
+  mgg::TourParams params;
+  params.minimum_residence_s = 0.0;
+  TourPlanner planner(params);
+  const std::vector<FrontierCluster> clusters{named(1, 10), named(2, -11)};
+  planner.solve(clusters, twoClusters(10, 11, 30), 1, 0, 0);
+  planner.solve(clusters, twoClusters(40, 9, 30), 2, 0, .1);
+  EXPECT_EQ(planner.target(), 2u);
+}
+
 TEST(TourPlanner, SolvesOnChangeAtMostEveryIntervalAndAtOnceWhenTheTargetGoes) {
   mgg::TourParams params;
   params.recompute_interval_s = 1.0;

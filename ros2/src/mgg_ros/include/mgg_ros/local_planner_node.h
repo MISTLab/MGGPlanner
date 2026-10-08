@@ -101,6 +101,7 @@ class LocalPlannerNode : public rclcpp::Node {
   std::string robot_id_;
   /// Status, reason, session and request of the last local_status event.
   std::string last_status_event_;
+  std::uint64_t attempt_sequence_ = 0;
   std::optional<sensor_msgs::msg::CameraInfo> camera_info_;
   bool depth_body_frame_ = false;
   std::int64_t last_depth_ns_ = 0;

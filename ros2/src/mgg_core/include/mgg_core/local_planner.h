@@ -67,6 +67,14 @@ struct LocalPlanProfile {
   PlanProfile grid_work;
   ProfileCounter grid_build_total, grid_goal_link_total;
   ProfileCounter edge_admissibility, edge_pending_queries, edge_refused_footprints;
+  /// Attribution only: why edges leaving the search root were refused.
+  /// `status` is indexed by ProjectedEdgeStatus (0 counts admitted sweeps);
+  /// `other` is a geofence, a strict endpoint or an over-long hanging edge.
+  struct RootEdges {
+    int tried = 0, admitted = 0, prefix = 0, pending = 0, other = 0,
+        refused_terrain = 0, hanging_departure = 0, departure_segment = 0;
+    int status[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  } root_edges;
   void finish(double cycle_ms) {
     other_ms = std::max(0.0, cycle_ms - ground_ms - lattice_ms -
                                 dijkstra_ms - certification_ms);
@@ -77,6 +85,13 @@ struct LocalPlanResult {
   LocalStatus status = LocalStatus::kBlocked;
   std::string reason;
   bool checks_complete = false;
+  // Completed configured grid attempt to an observed admitted aim. This is
+  // operational failure, never a proof that no physical route exists.
+  bool terminal_failure = false;
+  // Attribution only, of a completed blocked search: "terminal", or why it
+  // was not one: "prefix", "no_goal", "at_goal", "root_ground_unobserved",
+  // "goal_excluded" or "start_uncertified". Empty otherwise.
+  std::string blocked_cause;
   double cycle_ms = 0;
   LocalPlanProfile profile;
   // Driver exposes this cap through its feedback/control boundary. It does

@@ -42,6 +42,19 @@
 #include "mgg_map_octomap/native_mola_grid.h"
 #include "reference_binary_grid.h"
 
+namespace mgg {
+struct MolaMapCoverageTestAccess {
+  static bool requestTaken(MolaMap& map) {
+    std::lock_guard<std::mutex> lock(map.request_mutex_);
+    return map.pending_ == nullptr;
+  }
+  // Only called by on_install on the loader thread, between load attempts.
+  static void setLoadBudget(MolaMap& map, std::chrono::milliseconds budget) {
+    map.config_.max_load_time = budget;
+  }
+};
+}  // namespace mgg
+
 namespace {
 using json = nlohmann::json;
 using mgg::MolaMap;
@@ -304,6 +317,157 @@ MolaMapConfig config(const Publication& publication) {
   value.snapshot_ttl_sec = 2.0;
   value.max_load_time = std::chrono::milliseconds(1000);
   return value;
+}
+
+MolaSnapshotRequest withCoverage(MolaSnapshotRequest request) {
+  request.coverage_revision = mgg::CoverageRevision{"deployment:test", 1, 7, 0, 3, 1};
+  return request;
+}
+
+TEST(MolaMap, CoverageTimeoutInstallsGeometryAndSameHeartbeatRetriesWithoutGenerationChurn) {
+  Publication publication;
+  const auto request = withCoverage(publication.publish(0, {{0, 0, -1}}, {{0, 0, 0}}));
+  auto options = config(publication);
+  // The fixed reserve makes the summary deadline already expired, without
+  // timing sleeps or delaying the mandatory geometry construction.
+  options.max_load_time = std::chrono::milliseconds(200);
+  MolaMap* worker_owned = nullptr;
+  std::atomic<bool> initial_install{false};
+  std::atomic<int> semantic_installs{0};
+  options.on_install = [&](const mgg::MolaInstallation&) {
+    ++semantic_installs;
+    mgg::MolaMapCoverageTestAccess::setLoadBudget(
+        *worker_owned, std::chrono::milliseconds(2000));
+    initial_install.store(true, std::memory_order_release);
+  };
+  MolaMap provider(options);
+  worker_owned = &provider;  // Published before the first worker request.
+  provider.requestSnapshot(request);
+  ASSERT_TRUE(waitFor([&] { return initial_install.load(std::memory_order_acquire); }))
+      << provider.lastError();
+  ASSERT_TRUE(provider.getStatus());
+  EXPECT_TRUE(provider.authorityValid());
+  EXPECT_EQ(provider.getVoxelStatus({.1, .1, .1}), VoxelStatus::kFree);
+  EXPECT_FALSE(provider.coverageEvidence());  // Unknown, never empty/complete.
+  const auto generation = provider.activeGeneration();
+
+  provider.requestSnapshot(request);
+  ASSERT_TRUE(waitFor([&] { return bool(provider.coverageEvidence()); }))
+      << provider.lastError();
+  EXPECT_EQ(provider.activeGeneration(), generation);
+  EXPECT_EQ(semantic_installs.load(), 1);
+  EXPECT_EQ(provider.getVoxelStatus({.1, .1, .1}), VoxelStatus::kFree);
+  EXPECT_FALSE(provider.coverageEvidence()->cells.empty());
+  const auto coverage = provider.coverageEvidence();
+  provider.requestSnapshot(request);
+  EXPECT_EQ(provider.coverageEvidence(), coverage);  // Completed fast path.
+}
+
+TEST(MolaMap, CoverageRequiresExplicitAuthorityAndReloadsUnchangedGeometry) {
+  Publication publication;
+  auto request = publication.publish(0, {{0, 0, -1}}, {{0, 0, 0}});
+  MolaMap provider(config(publication));
+  provider.requestSnapshot(request);
+  ASSERT_TRUE(waitFor([&] { return provider.getStatus(); })) << provider.lastError();
+  EXPECT_EQ(provider.getVoxelStatus({.1, .1, .1}), VoxelStatus::kFree);
+  EXPECT_FALSE(provider.coverageEvidence());
+  const auto generation = provider.activeGeneration();
+
+  request = withCoverage(request);
+  request.deployment_from_component.translation() = Eigen::Vector3d(8, -4, 4);
+  provider.requestSnapshot(request);
+  ASSERT_TRUE(waitFor([&] { return bool(provider.coverageEvidence()); }))
+      << provider.lastError();
+  EXPECT_GT(provider.activeGeneration(), generation);
+  const auto evidence = provider.coverageEvidence();
+  ASSERT_NE(evidence, nullptr);
+  ASSERT_EQ(evidence->cells.size(), 2u);
+  for (const auto layer : {mgg::CoverageLayer::kGround, mgg::CoverageLayer::kAerial}) {
+    const mgg::CoverageCellId id{2, -1, layer == mgg::CoverageLayer::kGround ? 0 : 1, layer};
+    const auto found = evidence->cells.find(id);
+    ASSERT_NE(found, evidence->cells.end());
+    EXPECT_EQ(found->second.observed_voxels, 1u);
+    EXPECT_EQ(found->second.frontier_voxels, 1u);
+    EXPECT_TRUE(found->second.target.isApprox(Eigen::Vector3d(8.1, -3.9, 4.1), 1e-12));
+  }
+  EXPECT_EQ(evidence->revision.deployment_frame, "deployment:test");
+  EXPECT_GT(evidence->revision.map_revision, 0u);
+  EXPECT_EQ(provider.getVoxelStatus({.1, .1, .1}), VoxelStatus::kFree);
+}
+
+TEST(MolaMap, CoverageWithdrawsImmediatelyForFullSolutionOrPlacementChangeUnderLease) {
+  for (const std::string change : {"clock", "optimizer", "origin", "placement"}) {
+    SCOPED_TRACE(change);
+    Publication publication;
+    auto request = withCoverage(publication.publish(0, {{0, 0, -1}}, {{0, 0, 0}}));
+    MolaMap provider(config(publication));
+    provider.requestSnapshot(request);
+    ASSERT_TRUE(waitFor([&] { return bool(provider.coverageEvidence()); }));
+    const auto old_evidence = provider.coverageEvidence();
+    const auto generation = provider.activeGeneration();
+    auto updated = request;
+    if (change == "clock") ++updated.coverage_revision->solution_revision;
+    if (change == "optimizer") --updated.coverage_revision->solution_optimizer;
+    if (change == "origin") --updated.coverage_revision->solution_origin;
+    if (change == "placement") updated.deployment_from_component.translation().x() = 8;
+    {
+      auto lease = provider.acquireReadLease();
+      provider.requestSnapshot(updated);
+      EXPECT_TRUE(provider.getStatus());  // compatible geometry remains usable
+      EXPECT_EQ(provider.activeGeneration(), generation);
+      EXPECT_FALSE(provider.coverageEvidence());  // exact evidence is revoked now
+      lease.allowPublication();
+      ASSERT_TRUE(waitFor([&] { return provider.activeGeneration() > generation; }))
+          << provider.lastError();
+      EXPECT_TRUE(provider.getStatus());
+      EXPECT_FALSE(provider.coverageEvidence());  // this thread still pins old data
+      EXPECT_EQ(provider.getVoxelStatus({.1, .1, .1}), VoxelStatus::kFree);
+    }
+    const auto evidence = provider.coverageEvidence();
+    ASSERT_NE(evidence, nullptr);
+    EXPECT_GT(evidence->revision.map_revision, old_evidence->revision.map_revision);
+    EXPECT_EQ(evidence->revision.solution_revision, updated.coverage_revision->solution_revision);
+    EXPECT_EQ(evidence->revision.solution_optimizer, updated.coverage_revision->solution_optimizer);
+    EXPECT_EQ(evidence->revision.solution_origin, updated.coverage_revision->solution_origin);
+    EXPECT_EQ(old_evidence->revision.solution_optimizer, request.coverage_revision->solution_optimizer);
+    const double x = change == "placement" ? 8.1 : .1;
+    for (const auto& [id, cell] : evidence->cells) {
+      EXPECT_NEAR(cell.target.x(), x, 1e-12);
+      EXPECT_EQ(id.x, change == "placement" ? 2 : 0);
+    }
+  }
+}
+
+TEST(MolaMap, RetainedPredecessorGeometryNeverSuppliesSuccessorCoverageEvidence) {
+  Publication publication;
+  auto request = withCoverage(publication.publish(0, {{0, 0, -1}}, {{0, 0, 0}}));
+  MolaMap provider(config(publication));
+  provider.requestSnapshot(request);
+  ASSERT_TRUE(waitFor([&] { return bool(provider.coverageEvidence()); }));
+  const auto old_evidence = provider.coverageEvidence();
+  const auto generation = provider.activeGeneration();
+  auto successor = publication.build(1, {{1, 0, -1}}, {{1, 0, 0}});
+  successor.request = withCoverage(successor.request);
+  provider.requestSnapshot(successor.request);
+  EXPECT_TRUE(provider.getStatus());
+  EXPECT_FALSE(provider.coverageEvidence());
+  ASSERT_TRUE(waitFor([&] { return provider.retainedPredecessorCount() > 0; }));
+  EXPECT_EQ(provider.activeGeneration(), generation);
+  EXPECT_EQ(provider.getVoxelStatus({.1, .1, .1}), VoxelStatus::kFree);
+  EXPECT_FALSE(provider.coverageEvidence());
+
+  publication.publish(successor);
+  provider.requestSnapshot(successor.request);
+  ASSERT_TRUE(waitFor([&] { return bool(provider.coverageEvidence()); }))
+      << provider.lastError();
+  const auto evidence = provider.coverageEvidence();
+  ASSERT_NE(evidence, nullptr);
+  EXPECT_GT(evidence->revision.map_revision, old_evidence->revision.map_revision);
+  ASSERT_EQ(evidence->cells.size(), 2u);
+  for (const auto& [id, cell] : evidence->cells)
+    EXPECT_TRUE(cell.target.isApprox(Eigen::Vector3d(.3, .1, .1), 1e-12));
+  EXPECT_EQ(provider.getVoxelStatus({.1, .1, .1}), VoxelStatus::kUnknown);
+  EXPECT_EQ(provider.getVoxelStatus({.3, .1, .1}), VoxelStatus::kFree);
 }
 
 TEST(MolaMap, LoadsQualifiedTernaryMapAndAppliesFullSe3) {
@@ -3851,4 +4015,37 @@ TEST(AerialDoor, ClutteredRoomTiming) {
     EXPECT_TRUE(door::crossesTheWall(scene, route.points));
     door::expectWithinBudget(scene, route.points);
   }
+}
+
+TEST(MolaMap, SupersededCoherenceRetryDoesNotDelayLatestCoverage) {
+  Publication publication;
+  auto cfg = config(publication);
+  cfg.max_load_time = std::chrono::milliseconds(1000);
+  std::mutex installs_mutex;
+  std::vector<std::uint64_t> installs;
+  cfg.on_install = [&](const mgg::MolaInstallation& installed) {
+    std::lock_guard<std::mutex> lock(installs_mutex);
+    installs.push_back(installed.graph_revision);
+  };
+  MolaMap provider(cfg);
+  provider.requestSnapshot(withCoverage(publication.publish(0, {{0, 0, -1}}, {{0, 0, 0}})));
+  ASSERT_TRUE(waitFor([&] { return bool(provider.coverageEvidence()); }));
+  const auto generation = provider.activeGeneration();
+  auto absent = withCoverage(publication.build(1, {{0, 0, -1}}, {{0, 0, 0}}).request);
+  provider.requestSnapshot(absent);
+  ASSERT_TRUE(waitFor([&] { return mgg::MolaMapCoverageTestAccess::requestTaken(provider); }));
+  EXPECT_TRUE(provider.getStatus());
+  EXPECT_FALSE(provider.coverageEvidence());
+  const auto latest = withCoverage(publication.publish(2, {{0, 0, -1}}, {{0, 0, 0}}));
+  const auto began = std::chrono::steady_clock::now();
+  provider.requestSnapshot(latest);
+  while (!provider.coverageEvidence() &&
+         std::chrono::steady_clock::now() - began < std::chrono::milliseconds(400))
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  ASSERT_TRUE(provider.coverageEvidence()) << "obsolete retry consumed the load budget";
+  ASSERT_TRUE(provider.activeRequest());
+  EXPECT_EQ(provider.activeRequest()->graph_revision, latest.graph_revision);
+  EXPECT_EQ(provider.activeGeneration(), generation + 1);
+  std::lock_guard<std::mutex> lock(installs_mutex);
+  EXPECT_EQ(std::count(installs.begin(), installs.end(), absent.graph_revision), 0);
 }

@@ -584,14 +584,29 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     ProfileScope lattice_time(in.profile_grid ? &profile.grid_work.lattice : nullptr);
     // Pending ground is never reusable merely because its old edge certificate
     // survived. The ground layer can withdraw descendants beyond changed voxels.
-    // Dijkstra starts at the retained endpoint. Prevent its new suffix
-    // from returning through that untravelled prefix and creating a loop.
+    auto& root_edges = profile.root_edges;
+    if (root_edge) ++root_edges.tried;
     if (extensionCrossesPrefix(prefix, from, to)) {
       prefix_rejected_edge = true;
+      if (root_edge) ++root_edges.prefix;
       return std::nullopt;
     }
-    if (layer_.pending(dependency(from, to))) return std::nullopt;
-    if (!localGridEdgeTraversable(ctx, from, to, root_edge)) return std::nullopt;
+    if (layer_.pending(dependency(from, to))) {
+      if (root_edge) ++root_edges.pending;
+      return std::nullopt;
+    }
+    ExpandGraphReport edge_report;
+    if (!localGridEdgeTraversable(ctx, from, to, root_edge, &edge_report)) {
+      if (root_edge) {
+        bool attributed = false;
+        for (int i = 1; i < 8; ++i) {
+          root_edges.status[i] += edge_report.edge_status[i];
+          attributed |= edge_report.edge_status[i] != 0;
+        }
+        if (!attributed) ++root_edges.other;
+      }
+      return std::nullopt;
+    }
     if (root_edge) {
       // Every descendant shares this connector. Check its actual controller
       // samples, including the retained prefix, before choosing a predecessor.
@@ -602,12 +617,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       departure.reverse = {false};
       appendDrivingSegment(departure, to);
       if (!prefix.poses.empty()) departure = splicePath(prefix, departure);
-      if (!footprintsOffRefusedTerrain(departure)) return std::nullopt;
+      if (!footprintsOffRefusedTerrain(departure)) {
+        ++root_edges.refused_terrain;
+        return std::nullopt;
+      }
       const auto pts = points(departure);
       std::size_t hanging_end = 0;
       if (hangingRoot(departure.poses.front())) {
         hanging_end = hangingDepartureEnd(pts, ground, standing_->radius);
-        if (hanging_end == 0) return std::nullopt;
+        if (hanging_end == 0) {
+          ++root_edges.hanging_departure;
+          return std::nullopt;
+        }
       }
       // Match final certification, which checks the sampled path directly
       // and has no additional projected-curve admission callback.
@@ -615,14 +636,19 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       segment_ctx.projected_edge_admissible = {};
       for (std::size_t i = 1; i < departure.poses.size(); ++i) {
         planningCheckpoint();
-        if (layer_.pending(dependency(departure.poses[i - 1], departure.poses[i])))
+        if (layer_.pending(dependency(departure.poses[i - 1], departure.poses[i]))) {
+          ++root_edges.pending;
           return std::nullopt;
+        }
         if (!groundShortcutSegmentAdmissible(
                 segment_ctx, pts[i - 1], pts[i], true, i <= hanging_end,
                 i == 1 && hanging_end > 0 ? &pts.front() : nullptr,
-                i <= hanging_end ? &*standing_ : nullptr))
+                i <= hanging_end ? &*standing_ : nullptr)) {
+          ++root_edges.departure_segment;
           return std::nullopt;
+        }
       }
+      ++root_edges.admitted;
     }
     return planning_.path_clearance_margin > 0
         ? ground.clearanceCost(from.head<3>(), to.head<3>(), ctx.robot_box_size)
@@ -752,6 +778,28 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     return search(stopped, deadline, profile);
   }
   result.checks_complete = !lattice.hit_limit && layer_.pendingCount() == 0;
+  // Unknown support, synthetic standing starts and excluded aims are not
+  // completed operational reach failures. Do not add any extra search.
+  if (!result.checks_complete) {
+  } else if (prefix_rejected_edge) {
+    result.blocked_cause = "prefix";
+  } else if (!goal) {
+    result.blocked_cause = "no_goal";
+  } else if ((goal->head<2>() - root.head<2>()).norm() <= in.goal_tolerance_m) {
+    result.blocked_cause = "at_goal";
+  } else if (!layer_.observedGroundHeight(root.head<2>()).has_value()) {
+    result.blocked_cause = "root_ground_unobserved";
+  } else if (!in.no_go_zones.pathAdmissible({goal->head<3>()})) {
+    result.blocked_cause = "goal_excluded";
+  } else {
+    // Failure to certify the current body is a temporary invalid start, not
+    // evidence that this robot type failed to reach the cell's admitted aim.
+    auto valid_start = identity;
+    valid_start.poses = {root};
+    valid_start.reverse = {false};
+    result.terminal_failure = timed_certify(valid_start, in.no_go_zones);
+    result.blocked_cause = result.terminal_failure ? "terminal" : "start_uncertified";
+  }
   result.status = LocalStatus::kBlocked;
   result.reason = result.checks_complete
                       ? "no certified local progress toward global target"

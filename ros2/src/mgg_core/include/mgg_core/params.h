@@ -51,6 +51,9 @@ struct RobotParams {
   double relax_ratio = 0.5;
   BoundModeType bound_mode = BoundModeType::kExtendedBound;
   Eigen::Vector3d safety_extension = Eigen::Vector3d::Zero();
+  /// P2 eligibility identity: 0 Bunker, 1 Scout, 2 Spot, 3 Drone.
+  /// Unspecified legacy callers remain ineligible; never infer from ground/air.
+  int coverage_type = -1;
 
   /// Offset in map coordinates for a body facing heading (radians).
   Eigen::Vector3d offsetForHeading(double heading) const;

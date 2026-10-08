@@ -12,12 +12,27 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <array>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <Eigen/Geometry>
 
 namespace mgg_ros {
+
+// Identity is scoped to the source's own robot, never to an array position.
+struct KeyframeIdentity {
+  std::string session;
+  std::uint64_t seq = 0;
+  bool operator==(const KeyframeIdentity& other) const {
+    return session == other.session && seq == other.seq;
+  }
+  bool operator<(const KeyframeIdentity& other) const {
+    return std::tie(session, seq) < std::tie(other.session, other.seq);
+  }
+};
 
 /// A robot's own keyframes in its map's component frame.
 struct KeyframeTrajectory {
@@ -29,6 +44,11 @@ struct KeyframeTrajectory {
   /// T_component_keyframe of each of the robot's keyframes: its home
   /// keyframe first, then in the order they were taken.
   std::vector<Eigen::Isometry3d> poses;
+  /// Parallel to poses in production parses. Legacy synthetic sources may
+  /// omit identities; those poses cannot supply stable P2 skeleton anchors.
+  std::vector<KeyframeIdentity> identities;
+  /// Explicit (clock, optimizer, origin); absent in legacy pose files.
+  std::optional<std::array<std::uint64_t, 3>> solution_identity;
 };
 
 class KeyframeTrajectorySource {
