@@ -151,9 +151,12 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   bool all_driven = path.poses.size() > 1;
   for (size_t i = 1; all_driven && i < path.poses.size(); ++i)
     all_driven = drivenEdgeClear(path.poses[i - 1], path.poses[i]);
+  // The ground robots drive either way round: a path may set off backwards
+  // as readily as forwards, so the first turn is measured from whichever
+  // end of the body already points along it.
   if (!(reversing && all_driven) &&
-      !turns.admissible(points(path),
-                        path.poses.front()[3] + (reversing ? M_PI : 0)))
+      !turns.admissible(points(path), path.poses.front()[3]) &&
+      !turns.admissible(points(path), path.poses.front()[3] + M_PI))
     return refuse("turn");
   path.edge_dependencies.clear();
   if (path.poses.size() == 1) {
@@ -801,7 +804,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     for (const auto& state : route) route_points.push_back(state.head<3>());
     // Geometric Dijkstra does not decide whether heading-dependent turns
     // are safe. Retain the same map-based turn and final path certificates.
-    if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
+    // Either end of the body may lead (see certify).
+    if (route.size() < 2 || (!turns.admissible(route_points, root[3]) &&
+                             !turns.admissible(route_points, root[3] + M_PI))) {
       ++refusals.unrouted;
       continue;
     }

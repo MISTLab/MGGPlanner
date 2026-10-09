@@ -274,6 +274,37 @@ void growDoor(RollingVoxelMap& map) {
                        Eigen::Vector3d(5.1, cell(iy), cell(iz)), kWindowCentre);
 }
 
+TEST(DroneSelector, PrefersAGoalAtLeastTheMinimumDistanceAway) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  // 1.4 m from B's best viewpoint, which gain per travel time picks.
+  const StateVec west(-3.0, 0.1, 1.5, M_PI);
+  DroneSelector nearest(selectorParams());
+  TestClock clock;
+  settle(nearest, map, west, clock);
+  const SelectorAnswer hop = nearest.answer(map, west, false, clock.advance(0.1));
+  ASSERT_TRUE(hop.goal);
+  ASSERT_LT((hop.goal->state - west).head<3>().norm(), 3.0);
+
+  auto params = selectorParams();
+  params.min_goal_distance_m = 3.0;
+  DroneSelector far(params);
+  TestClock far_clock;
+  settle(far, map, west, far_clock);
+  const SelectorAnswer leg = far.answer(map, west, false, far_clock.advance(0.1));
+  ASSERT_TRUE(leg.goal);
+  EXPECT_GE((leg.goal->state - west).head<3>().norm(), 3.0);
+
+  // With nothing that far, the nearer goal is still taken.
+  params.min_goal_distance_m = 100.0;
+  DroneSelector none_far(params);
+  TestClock none_clock;
+  settle(none_far, map, west, none_clock);
+  const SelectorAnswer fallback = none_far.answer(map, west, false, none_clock.advance(0.1));
+  ASSERT_TRUE(fallback.goal);
+  EXPECT_EQ(fallback.goal->state, hop.goal->state);
+}
+
 TEST(DroneSelector, BenignFrontierGrowthRecertifiesExactCommittedEndpoint) {
   RollingVoxelMap map(selectorWindow());
   observe(map, Room{});

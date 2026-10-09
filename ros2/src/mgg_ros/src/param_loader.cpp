@@ -33,6 +33,8 @@ SelectorParams loadSelectorParams(rclcpp::Node& node) {
       declareOrGet<double>(&node, p + "yaw_rate_max_rps", unset);
   selector.retire_radius_m = declareOrGet<double>(
       &node, p + "retire_radius_m", selector.retire_radius_m);
+  selector.min_goal_distance_m = declareOrGet<double>(
+      &node, p + "min_goal_distance_m", selector.min_goal_distance_m);
   selector.deadline_ms =
       declareOrGet<double>(&node, p + "deadline_ms", selector.deadline_ms);
 

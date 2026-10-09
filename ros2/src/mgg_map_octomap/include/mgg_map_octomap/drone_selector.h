@@ -61,6 +61,8 @@ struct DroneSelectorParams {
   /// Fields without a default must be set: construction throws otherwise.
   double handover_distance_m = std::numeric_limits<double>::quiet_NaN();
   double retire_radius_m = 1.0;
+  /// A goal this far away is preferred to any nearer one (0: no preference).
+  double min_goal_distance_m = 0.0;
   double v_max_mps = std::numeric_limits<double>::quiet_NaN();
   double yaw_rate_max_rps = std::numeric_limits<double>::quiet_NaN();
   /// The cycle budget the driver turns into cycle()'s `expired`.

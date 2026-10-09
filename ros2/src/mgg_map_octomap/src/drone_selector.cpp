@@ -493,30 +493,37 @@ void DroneSelector::commit(const DroneViewpoint& view) {
 const DroneSelector::Candidate* DroneSelector::best(
     const MapInterface& map, const StateVec& from,
     const Eigen::Vector3d* outgoing) const {
-  const Candidate* top = nullptr;
-  double top_score = 0.0;
-  for (const auto& [id, entry] : entries_) {
-    for (const Candidate& c : entry.candidates) {
-      if (!c.gain.complete() || c.gain.visible() <= 0) continue;
-      const Eigen::Vector3d position = c.view.state.head<3>();
-      if (eligible_ && !eligible_(position)) continue;
-      if (outgoing && (position - *outgoing).norm() <= params_.retire_radius_m)
-        continue;
-      if (dependsOnPending(c.view.dependency)) continue;
-      if (map.getVoxelStatus(position) != VoxelStatus::kFree) continue;
-      const double distance = (position - from.head<3>()).norm();
-      const double yaw =
-          std::abs(std::remainder(c.view.state[3] - from[3], 2 * kPi));
-      const double score =
-          c.gain.visible() / std::max(0.1, distance / params_.v_max_mps +
-                                               yaw / params_.yaw_rate_max_rps);
-      if (!top || score > top_score) {
-        top = &c;
-        top_score = score;
+  // Gain per travel time favours the nearest viewpoint, and a chain of 1-3 m
+  // goals keeps the drone braking and accelerating. Prefer a goal at least
+  // min_goal_distance_m away; nearer ones only when there is none.
+  for (const double nearest : {params_.min_goal_distance_m, 0.0}) {
+    const Candidate* top = nullptr;
+    double top_score = 0.0;
+    for (const auto& [id, entry] : entries_) {
+      for (const Candidate& c : entry.candidates) {
+        if (!c.gain.complete() || c.gain.visible() <= 0) continue;
+        const Eigen::Vector3d position = c.view.state.head<3>();
+        if (eligible_ && !eligible_(position)) continue;
+        if (outgoing && (position - *outgoing).norm() <= params_.retire_radius_m)
+          continue;
+        if (dependsOnPending(c.view.dependency)) continue;
+        if (map.getVoxelStatus(position) != VoxelStatus::kFree) continue;
+        const double distance = (position - from.head<3>()).norm();
+        if (distance < nearest) continue;
+        const double yaw =
+            std::abs(std::remainder(c.view.state[3] - from[3], 2 * kPi));
+        const double score =
+            c.gain.visible() / std::max(0.1, distance / params_.v_max_mps +
+                                                 yaw / params_.yaw_rate_max_rps);
+        if (!top || score > top_score) {
+          top = &c;
+          top_score = score;
+        }
       }
     }
+    if (top) return top;
   }
-  return top;
+  return nullptr;
 }
 
 bool DroneSelector::dependsOnPending(

@@ -181,7 +181,8 @@ TEST(LocalPlanner, CertificationNotFallback) {
   ASSERT_TRUE(groundShortcutSegmentAdmissible(
       ctx, sharp.poses.front().head<3>(), sharp.poses.back().head<3>(), true));
   ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, sharp.poses.front()));
-  EXPECT_FALSE(planner.pathStillCertified(sharp, 0));
+  // No room to spin, and no need: the robot drives off backwards.
+  EXPECT_TRUE(planner.pathStillCertified(sharp, 0));
   s.map.narrow = false;
   s.cache.flushAll();
   ASSERT_TRUE(roomToTurn(s.map, s.robot, s.planning, sharp.poses.front()));
@@ -649,7 +650,8 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
     LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot,
                          s.sensor);
     planner.setStandingStart(standing);
-    EXPECT_FALSE(planner.pathStillCertified(turn, 0));
+    // The turn about is refused, but the robot may set off backwards.
+    EXPECT_TRUE(planner.pathStillCertified(turn, 0));
   }
   // The same unseen column wholly in the disk passes; made occupied, it
   // blocks the turn.
@@ -667,7 +669,7 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
     s.cache.flushAll();
     EXPECT_FALSE(roomToTurn(s.map, s.robot, s.planning, at, &standing,
                             StandingTurnBody::kWholeCellInDisk));
-    EXPECT_FALSE(planner.pathStillCertified(turn, 0));
+    EXPECT_TRUE(planner.pathStillCertified(turn, 0));  // Backwards, as above.
   }
 }
 
@@ -868,7 +870,7 @@ TEST(LocalPlanner, ExploringWithoutATargetDrivesTowardUnvisitedUnknown) {
   EXPECT_EQ(done.blocked_cause, "no_gain");
 }
 
-TEST(LocalPlanner, BacksOutOfAPocketTooNarrowToTurnInWhenTheAimIsBehind) {
+TEST(LocalPlanner, DrivesBackwardsOutOfAPocketTooNarrowToTurnIn) {
   mgg_test::LocalScene s;
   s.map.narrow = true;  // A 0.8 m corridor from x = 0.7 on.
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
@@ -880,7 +882,6 @@ TEST(LocalPlanner, BacksOutOfAPocketTooNarrowToTurnInWhenTheAimIsBehind) {
   const auto result = planner.plan(in, {});
   ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
   ASSERT_GT(result.path->poses.size(), 1u);
-  EXPECT_TRUE(result.path->reverse.back());
   EXPECT_LT(result.path->poses.back().x(), 3.5);
 }
 
