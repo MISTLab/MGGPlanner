@@ -103,6 +103,7 @@ nlohmann::json localPlanPayload(const LocalPlanResult& result,
   j.update(localPlanProfilePayload(result.profile));
   if (!result.blocked_cause.empty()) {
     j["blocked_cause"] = result.blocked_cause;
+    if (!result.reverse_attempt.empty()) j["reverse_attempt"] = result.reverse_attempt;
     const auto& r = result.profile.root_edges;
     j["root_edges"] = {{"tried", r.tried}, {"admitted", r.admitted},
                        {"prefix", r.prefix}, {"pending", r.pending},

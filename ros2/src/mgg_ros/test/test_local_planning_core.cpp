@@ -732,7 +732,8 @@ TEST(LocalPlanningCore, StandingDiskStartsBlindAnywhere) {
       const auto result = core.plan(soon(5));
       if (radius == 0) {
         EXPECT_FALSE(core.standingStart());
-        EXPECT_EQ(admittedCells(core), 0);
+        // Only the ground under its own footprint: where it stands is driven.
+        EXPECT_LT(admittedCells(core), 80);
         EXPECT_FALSE(result.path) << result.reason;
         continue;
       }

@@ -14,6 +14,13 @@ struct CoverageSkeletonTestPeer {
   static void currentPose(PlannerNode& node, const Eigen::Vector3d& point) {
     node.current_state_.head<3>() = point;
   }
+  static void visited(PlannerNode& node, std::vector<Eigen::Vector2d> trail) {
+    node.coverage_visited_ = std::move(trail);
+  }
+  static bool trailRoute(const PlannerNode& node, const Eigen::Vector3d& goal,
+                         std::vector<geometry_msgs::msg::Point>& route) {
+    return node.coverageTrailRoute(goal, route);
+  }
   static void localExhausted(PlannerNode& node, bool value) {
     node.coverage_local_exhausted_ = value;
   }
@@ -259,6 +266,28 @@ TEST_F(PlannerCoverageSkeleton, ClockRewindResumesSeparateTrailWithoutRestoringH
   const auto& graph = CoverageSkeletonTestPeer::skeleton(*rig.node);
   ASSERT_EQ(graph.trail().size(), 1u);
   EXPECT_EQ(CoverageSkeletonTestPeer::home(*rig.node).status, mgg::CoverageRouteStatus::kDisconnected);
+}
+TEST_F(PlannerCoverageSkeleton, TrailRouteFollowsTheDrivenTrailNotTheStraightLine) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  // An L: 10 m along x, then 10 m along y. The robot is back at its start.
+  std::vector<Eigen::Vector2d> trail;
+  for (double x = 0; x <= 10; x += 2) trail.emplace_back(x, 0);
+  for (double y = 2; y <= 10; y += 2) trail.emplace_back(10, y);
+  CoverageSkeletonTestPeer::visited(*rig.node, trail);
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(0, 0, .3));
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, Eigen::Vector3d(11, 10, .3), route));
+  ASSERT_EQ(route.size(), trail.size() + 1);
+  bool through_corner = false;
+  for (const auto& point : route)
+    through_corner |= std::abs(point.x - 10) < 1e-6 && std::abs(point.y) < 1e-6;
+  EXPECT_TRUE(through_corner);
+  EXPECT_NEAR(route.back().x, 11, 1e-9);
+  // A goal nowhere near any trail is not explored ground.
+  EXPECT_FALSE(CoverageSkeletonTestPeer::trailRoute(*rig.node, Eigen::Vector3d(30, -30, .3), route));
 }
 TEST_F(PlannerCoverageSkeleton, GroundHoldsOneFrontierTargetUntilItArrives) {
   SkeletonRig rig;

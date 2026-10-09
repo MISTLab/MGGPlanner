@@ -161,6 +161,13 @@ class PlannerNode : public rclcpp::Node {
   static constexpr double kVisitedStepM = 2.0;
   std::vector<Eigen::Vector2d> coverage_visited_;
   std::vector<geometry_msgs::msg::Point> coverageVisited() const;
+  void noteCoverageVisited();
+  /// A route to `goal` (navigation frame) over every robot's trail: the
+  /// shortest path on the graph of all trail points, then the goal. False
+  /// when the robot or the goal is not within kTrailReachM of that graph.
+  static constexpr double kTrailReachM = 6.0;
+  bool coverageTrailRoute(const Eigen::Vector3d& goal,
+                          std::vector<geometry_msgs::msg::Point>& route) const;
   // The local planner last reported no exploration gain in its window.
   bool coverage_local_exhausted_ = false;
   // When the local planner first reported the held ground target blocked;

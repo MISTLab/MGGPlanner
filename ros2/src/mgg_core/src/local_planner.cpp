@@ -107,15 +107,18 @@ Eigen::AlignedBox3d LocalPlanner::dependency(const StateVec& a,
   return box;
 }
 bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
+  // Attribution only: the first check that refused the last path.
+  const auto refuse = [this](const char* step) { certify_refusal_ = step; return false; };
+  certify_refusal_ = "";
   if (path.poses.empty() || path.reverse.size() != path.poses.size())
-    return false;
+    return refuse("malformed");
   for (const auto& p : path.poses)
-    if (!p.allFinite()) return false;
+    if (!p.allFinite()) return refuse("malformed");
   const auto window = map_.windowBounds();
   if (window)
     for (const auto& p : path.poses)
-      if (!window->contains(p.head<3>())) return false;
-  if (!zones.pathAdmissible(points(path))) return false;
+      if (!window->contains(p.head<3>())) return refuse("outside_window");
+  if (!zones.pathAdmissible(points(path))) return refuse("no_go_zone");
   GroundProjection ground(map_, planning_, true);
   ground.setSupportedGroundOnly(true);  // as the ground layer measures it
   ground.setStandingStart(standing_);
@@ -137,15 +140,21 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   });
   const bool reversing = path.reverse.front();
   for (bool r : path.reverse)
-    if (r != reversing) return false;
+    if (r != reversing) return refuse("mixed_direction");
   PathTurnCheck turns(graph, robot_, room, slope, reversing,
                       [&](const StateVec& a, const StateVec& b) {
                         return turnTransitionClear(map_, robot_, a, b);
                       });
   turns.setUnmeasuredSlope(standingSlope());
-  if (!turns.admissible(points(path),
+  // A path wholly over ground the robot has driven needs no terrain proof,
+  // and backing along it needs no turning room either: it is the way it came.
+  bool all_driven = path.poses.size() > 1;
+  for (size_t i = 1; all_driven && i < path.poses.size(); ++i)
+    all_driven = drivenEdgeClear(path.poses[i - 1], path.poses[i]);
+  if (!(reversing && all_driven) &&
+      !turns.admissible(points(path),
                         path.poses.front()[3] + (reversing ? M_PI : 0)))
-    return false;
+    return refuse("turn");
   path.edge_dependencies.clear();
   if (path.poses.size() == 1) {
     if (layer_.pending(dependency(path.poses.front(), path.poses.front())))
@@ -163,7 +172,15 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   // MGG is the single terrain authority: Nav2's costmap carries the layer's
   // refusals and checks the footprint against them (MPPI's CostCritic), so
   // no certified pose may stand on one, turning on the spot included.
-  if (!footprintsOffRefusedTerrain(path)) return false;
+  if (!footprintsOffRefusedTerrain(path)) return refuse("footprint_on_refused_terrain");
+  if (all_driven) {
+    for (size_t i = 1; i < path.poses.size(); ++i) {
+      const auto dep = dependency(path.poses[i - 1], path.poses[i]);
+      if (layer_.pending(dep)) return refuse("pending_map");
+      path.edge_dependencies.push_back(dep);
+    }
+    return true;
+  }
   // A departure from a hanging root is the lattice's hanging-root edge:
   // to the last pose over observed ground within the disk's radius of the
   // root (hanging_root_edge_length_max), or the whole path when it stays
@@ -177,31 +194,39 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   std::size_t hanging_end = 0;
   if (!reversing && hangingRoot(path.poses.front())) {
     hanging_end = hangingDepartureEnd(pts, ground, standing_->radius);
-    if (hanging_end == 0) return false;
+    if (hanging_end == 0) return refuse("hanging_departure");
     for (std::size_t k = 1; k < hanging_end; ++k)
       if (!standing_->covers(pts[k].head<2>()) &&
           !groundObserved(ground, pts[k]))
-        return false;
+        return refuse("hanging_departure");
   }
   for (size_t i = 1; i < path.poses.size(); ++i) {
     planningCheckpoint();
     const auto& a = path.poses[i - 1];
     const auto& b = path.poses[i];
     auto dep = dependency(a, b);
-    if (layer_.pending(dep)) return false;
+    if (layer_.pending(dep)) return refuse("pending_map");
     if (reversing) {
       if (!planning_.departure_reverse_allowed ||
           !reverseExitEdgeAdmissible(map_, ground, robot_, planning_, a, b))
-        return false;
+        return refuse("reverse_edge");
     } else if (!groundShortcutSegmentAdmissible(
                    ctx, pts[i - 1], pts[i], true, i <= hanging_end,
                    i == 1 && hanging_end > 0 ? &pts.front() : nullptr,
                    i <= hanging_end ? &*standing_ : nullptr))
-      return false;
+      return refuse("edge");
     path.edge_dependencies.push_back(dep);
   }
-  return ground.groundStepsAdmissible(pts,
-                                      hanging_end > 0 ? &pts.front() : nullptr);
+  return ground.groundStepsAdmissible(pts, hanging_end > 0 ? &pts.front() : nullptr) ||
+         refuse("ground_steps");
+}
+bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to) const {
+  if (!layer_.drivenSegment(from.head<2>(), to.head<2>())) return false;
+  const Eigen::Vector3d step = to.head<3>() - from.head<3>();
+  const Eigen::Vector3d offset =
+      robot_.offsetForHeading(std::atan2(step.y(), step.x()));
+  return map_.getOccupiedOnlyPathStatus(from.head<3>() + offset, to.head<3>() + offset,
+                                        robot_.getPlanningSize()) != VoxelStatus::kOccupied;
 }
 bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
                                               double heading) const {
@@ -408,10 +433,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // Every check a published path passes; certify() fills its dependencies.
   auto admissible = [&](LocalPathPlan& path) -> bool {
     // Legacy's first-goal arrival protection: never stop in the disk.
-    if (path.poses.size() > 1 &&
+    certify_refusal_ = "arrival_in_standing_disk";
+    // Ground the robot has driven is a place it may stop.
+    if (path.poses.size() > 1 && !layer_.driven(path.poses.back().head<2>()) &&
         !standingArrivalAdmissible(path.poses.back(), in.goal_tolerance_m))
       return false;
     if (!timed_certify(path, in.no_go_zones)) return false;
+    certify_refusal_ = "stopping_distance";
     // A stationary terminal is a stop request, not a new motion segment.
     // Accept it even while slowing down; the executor fences velocity and
     // rechecks goal tolerance. Moving terminals still need stopping space.
@@ -459,25 +487,23 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     if (publish(path)) return result;
   }
   if (!prefix.poses.empty() && prefix.reverse.front()) {
-    // Re-certify the original escape to its original refuge. The newly
-    // recorded reverse odometry must not become a fresh backwards escape,
-    // nor may a forward suffix be appended to a reverse commitment.
-    if (!roomToTurn(map_, robot_, planning_, in.pose,
-                    standing_ ? &*standing_ : nullptr,
-                    StandingTurnBody::kWholeCellInDisk)) {
-      auto remaining = committedPrefix(*in.executing_path, in.progress_m,
-                                       pathLength(*in.executing_path));
-      auto continuation = identity;
-      continuation.kind = LocalPathKind::kExtend;
-      continuation.poses = std::move(remaining.poses);
-      continuation.reverse = std::move(remaining.reverse);
-      continuation.prefix_length = prefix.poses.size();
-      continuation.reaches_goal =
-          target && (continuation.poses.back().head<3>() - *target).norm() <=
-                        in.goal_tolerance_m;
-      if (continuation.poses.size() > 1 && publish(continuation)) return result;
-    }
-    // At the refuge (or after failed revalidation), start forward from the
+    // Re-certify the original escape to its original end and keep backing
+    // to it, whether or not the robot now has room to turn: dropping it as
+    // soon as there is room cancels every back-out a cycle after it starts.
+    // The newly recorded reverse odometry must not become a fresh backwards
+    // escape, nor may a forward suffix be appended to a reverse commitment.
+    auto remaining = committedPrefix(*in.executing_path, in.progress_m,
+                                     pathLength(*in.executing_path));
+    auto continuation = identity;
+    continuation.kind = LocalPathKind::kExtend;
+    continuation.poses = std::move(remaining.poses);
+    continuation.reverse = std::move(remaining.reverse);
+    continuation.prefix_length = prefix.poses.size();
+    continuation.reaches_goal =
+        target && (continuation.poses.back().head<3>() - *target).norm() <=
+                      in.goal_tolerance_m;
+    if (continuation.poses.size() > 1 && publish(continuation)) return result;
+    // At its end (or after failed revalidation), start forward from the
     // current pose with BREAK instead of attempting a mixed-direction splice.
     prefix = LocalPathPlan{};
   }
@@ -607,6 +633,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     if (layer_.pending(dependency(from, to))) {
       if (root_edge) ++root_edges.pending;
       return std::nullopt;
+    }
+    // What the robot has driven over stays traversable: only something now
+    // standing in the way, or a keep-out zone, refuses such an edge.
+    if (drivenEdgeClear(from, to) &&
+        in.no_go_zones.pathAdmissible({from.head<3>(), to.head<3>()})) {
+      if (root_edge) ++root_edges.admitted;
+      return (to.head<3>() - from.head<3>()).norm();
     }
     ExpandGraphReport edge_report;
     if (!localGridEdgeTraversable(ctx, from, to, root_edge, &edge_report)) {
@@ -807,16 +840,26 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   result.refusals = refusals;
   // Reverse is an escape to the first turn refuge, never a new reverse plan
   // through unexplored space. Validate all of it against today's map.
+  // ponytail: only where the robot cannot turn. Backing out of any pocket
+  // (every route refused, or no admissible first step) was tried and is
+  // off: the simulated controller reports a reverse path reached the moment
+  // it gets one, so the robot sat still while reporting that it was moving.
+  // Re-enable once the executor drives reverse paths.
   if (planning_.departure_reverse_allowed && !room(in.pose)) {
     auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
+    result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
     auto path = identity;
     for (const auto& p : back) {
       path.poses.push_back(p);
       path.reverse.push_back(true);
-      if (path.poses.size() > 1 && room(p)) {
+      // A refuge counts once it is clear of where the robot stands now.
+      if (path.poses.size() > 1 &&
+          ((room(p) && (p - in.pose).head<2>().norm() > robot_.size.x()) ||
+           &p == &back.back())) {
         path.reaches_goal =
             target && (p.head<3>() - *target).norm() <= in.goal_tolerance_m;
         if (publish(path)) return result;
+        result.reverse_attempt = std::string("refused:") + certify_refusal_;
         break;
       }
     }

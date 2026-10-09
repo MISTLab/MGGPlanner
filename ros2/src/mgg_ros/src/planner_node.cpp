@@ -4926,7 +4926,10 @@ void PlannerNode::onObjectiveRequestImpl(
     }
     refreshCoverageSkeleton();
     std::vector<geometry_msgs::msg::Point> guidance;
-    if (!coverageObjectiveRoute(goal, guidance,
+    // Navigate anywhere any robot has been; home keeps its anchored route.
+    if (!(request->objective == Service::Request::NAVIGATE &&
+          coverageTrailRoute(goal, guidance)) &&
+        !coverageObjectiveRoute(goal, guidance,
         request->objective == Service::Request::RETURN_HOME)) {
       response->status = Service::Response::BLOCKED;
       response->reason = "anchored skeleton/home guidance unavailable";

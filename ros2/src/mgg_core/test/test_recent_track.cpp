@@ -109,3 +109,32 @@ TEST(RecentTrack, ContinuesCertifiedReverseEscape) {
     EXPECT_FALSE(reverse);
   }
 }
+
+TEST(RecentTrack, KeepsBackingOutOnceThereIsRoomToTurn) {
+  mgg_test::LocalScene s;
+  s.map.narrow = true;
+  s.map.wall = true;
+  s.map.wall_x = 2.7;
+  auto in = s.inputs();
+  in.pose = {2, 0, .5, 0};
+  in.target = Eigen::Vector3d(-1, 0, .5);
+  in.speed_mps = .2;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  for (int i = 0; i <= 8; ++i) planner.recordPose(StateVec(i * .25, 0, .5, 0));
+  const auto first = planner.plan(in, {});
+  ASSERT_TRUE(first.path) << first.reason;
+  ASSERT_TRUE(first.path->reverse.front());
+  // The corridor opens up: there is room to turn where the robot now is.
+  s.map.narrow = false;
+  s.cache.flushAll();
+  in.executing_path = first.path;
+  in.progress_m = .25;
+  in.pose = first.path->poses[1];
+  planner.recordPose(in.pose);
+  ASSERT_TRUE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+  const auto next = planner.plan(in, {});
+  ASSERT_TRUE(next.path) << next.reason;
+  EXPECT_EQ(next.path->kind, LocalPathKind::kExtend);
+  EXPECT_EQ(next.path->poses.back(), first.path->poses.back());
+  for (bool reverse : next.path->reverse) EXPECT_TRUE(reverse);
+}

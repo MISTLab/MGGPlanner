@@ -329,6 +329,93 @@ std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
   return visited;
 }
 
+void PlannerNode::noteCoverageVisited() {
+  if (!mola_map_ || !coverage_ || !have_odometry_) return;
+  const auto active = mola_map_->activeRequest();
+  if (!active) return;
+  const Eigen::Vector2d at = (active->deployment_from_component *
+      active->component_from_navigation * current_state_.head<3>()).head<2>();
+  if (coverage_visited_.empty() || (coverage_visited_.back() - at).norm() > kVisitedStepM)
+    coverage_visited_.push_back(at);
+}
+
+bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
+    std::vector<geometry_msgs::msg::Point>& route) const {
+  route.clear();
+  if (!mola_map_ || !coverage_) return false;
+  const auto active = mola_map_->activeRequest();
+  if (!active) return false;
+  const Eigen::Isometry3d deployment_from_navigation =
+      active->deployment_from_component * active->component_from_navigation;
+  const Eigen::Vector3d robot = deployment_from_navigation * current_state_.head<3>();
+  const Eigen::Vector2d end = (deployment_from_navigation * goal).head<2>();
+  // Nodes: every trail point. Edges: neighbours along a trail, and any two
+  // points close enough that the ground between them was driven or seen.
+  std::vector<Eigen::Vector2d> nodes(coverage_visited_.begin(), coverage_visited_.end());
+  std::vector<std::size_t> trail_end{nodes.size()};
+  if (coverage_attempts_)
+    for (const auto& [source, peer] : coverage_attempts_->peers) {
+      if (peer.snapshot.value("deployment_frame", std::string{}) !=
+          coverage_->revision().deployment_frame) continue;
+      const auto trail = peer.snapshot.find("trail");
+      if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
+      for (const auto& point : *trail)
+        if (point.is_array() && point.size() == 2 && point[0].is_number() && point[1].is_number() &&
+            std::isfinite(point[0].get<double>()) && std::isfinite(point[1].get<double>()))
+          nodes.emplace_back(point[0].get<double>(), point[1].get<double>());
+      trail_end.push_back(nodes.size());
+    }
+  if (nodes.empty()) return false;
+  const auto nearest = [&](const Eigen::Vector2d& to) {
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < nodes.size(); ++i)
+      if ((nodes[i] - to).norm() < (nodes[best] - to).norm()) best = i;
+    return best;
+  };
+  const std::size_t from = nearest(robot.head<2>()), to = nearest(end);
+  if ((nodes[from] - robot.head<2>()).norm() > kTrailReachM ||
+      (nodes[to] - end).norm() > kTrailReachM) return false;
+  constexpr double kAlongM = 2.5 * kVisitedStepM, kAcrossM = 1.25 * kVisitedStepM;
+  const auto linked = [&](std::size_t a, std::size_t b) {
+    const double gap = (nodes[a] - nodes[b]).norm();
+    const bool consecutive = b == a + 1 &&
+        std::find(trail_end.begin(), trail_end.end(), b) == trail_end.end();
+    return gap <= (consecutive ? kAlongM : kAcrossM);
+  };
+  // Dijkstra without a queue: a few thousand nodes at most, once a second.
+  std::vector<double> cost(nodes.size(), std::numeric_limits<double>::infinity());
+  std::vector<int> parent(nodes.size(), -1);
+  std::vector<bool> done(nodes.size(), false);
+  cost[from] = 0;
+  for (;;) {
+    int at = -1;
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+      if (!done[i] && std::isfinite(cost[i]) && (at < 0 || cost[i] < cost[at])) at = int(i);
+    if (at < 0 || std::size_t(at) == to) break;
+    done[at] = true;
+    for (std::size_t next = 0; next < nodes.size(); ++next) {
+      if (done[next] || !linked(std::min<std::size_t>(at, next), std::max<std::size_t>(at, next))) continue;
+      const double through = cost[at] + (nodes[at] - nodes[next]).norm();
+      if (through < cost[next]) { cost[next] = through; parent[next] = at; }
+    }
+  }
+  if (!std::isfinite(cost[to])) return false;
+  std::vector<std::size_t> path;
+  for (int at = int(to); at >= 0; at = parent[at]) path.push_back(std::size_t(at));
+  const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
+  for (auto node = path.rbegin(); node != path.rend(); ++node) {
+    const Eigen::Vector3d placed = navigation_from_deployment *
+        Eigen::Vector3d(nodes[*node].x(), nodes[*node].y(), robot.z());
+    geometry_msgs::msg::Point point;
+    point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
+    route.push_back(point);
+  }
+  geometry_msgs::msg::Point last;
+  last.x = goal.x(); last.y = goal.y(); last.z = goal.z();
+  route.push_back(last);
+  return true;
+}
+
 void PlannerNode::publishCoverageAttempts() {
   if (!coverage_attempts_ || !coverage_ || !coverage_ready_ || !mola_map_ ||
       mola_map_->coverageEvidence()!=coverage_evidence_ || robot_params_.coverage_type<0 ||

@@ -868,6 +868,46 @@ TEST(LocalPlanner, ExploringWithoutATargetDrivesTowardUnvisitedUnknown) {
   EXPECT_EQ(done.blocked_cause, "no_gain");
 }
 
+TEST(LocalPlanner, BacksOutOfAPocketTooNarrowToTurnInWhenTheAimIsBehind) {
+  mgg_test::LocalScene s;
+  s.map.narrow = true;  // A 0.8 m corridor from x = 0.7 on.
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  for (double x = 0; x <= 4.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
+  auto in = s.inputs();
+  in.pose = {4, 0, .5, 0};
+  in.target = Eigen::Vector3d(-3, 0, .5);
+  ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  ASSERT_GT(result.path->poses.size(), 1u);
+  EXPECT_TRUE(result.path->reverse.back());
+  EXPECT_LT(result.path->poses.back().x(), 3.5);
+}
+
+TEST(LocalPlanner, GroundTheRobotHasDrivenStaysTraversable) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(-5, 0, .5);
+  // The corridor closes in to 0.8 m around the robot after it drove in: too
+  // narrow to turn, and its footprint no longer passes the strict checks.
+  const auto size = s.robot.getPlanningSize().head<2>();
+  for (double x = -5; x <= 4.0001; x += 0.05) {
+    planner.recordPose({x, 0, .5, 0});
+    s.layer.markDriven({x, 0, .5}, 0, size);
+  }
+  in.pose = {4, 0, .5, 0};
+  EXPECT_TRUE(s.layer.driven({2, 0}));
+  EXPECT_FALSE(s.layer.driven({2, 3}));
+  EXPECT_EQ(s.layer.verdict({2, 0}), GroundVerdict::kAdmitted);
+  s.map.narrow = true;
+  s.cache.flushAll();
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause << " / "
+                           << result.reverse_attempt;
+  EXPECT_LT(result.path->poses.back().x(), 3.5);
+}
+
 TEST(LocalPlanner, RouteWaypointsBehindTheRobotDoNotPullItBack) {
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);

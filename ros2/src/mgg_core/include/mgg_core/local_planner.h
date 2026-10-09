@@ -101,6 +101,9 @@ struct LocalPlanResult {
   // "goal_excluded", "start_uncertified", or "no_gain" (exploring without a
   // target and nothing worth driving to in the window). Empty otherwise.
   std::string blocked_cause;
+  // Attribution only: a backing-out escape was tried and found "no_track"
+  // to follow or was "refused" by certification. Empty when not tried.
+  std::string reverse_attempt;
   double cycle_ms = 0;
   LocalPlanProfile profile;
   // Driver exposes this cap through its feedback/control boundary. It does
@@ -153,6 +156,9 @@ class LocalPlanner {
                          std::chrono::steady_clock::time_point,
                          LocalPlanProfile&);
   bool certify(LocalPathPlan&, const NoGoZones&);
+  /// The segment lies on ground the robot has driven and nothing occupied
+  /// stands in the body's sweep along it.
+  bool drivenEdgeClear(const StateVec& from, const StateVec& to) const;
   /// Whether the planning footprint at `position` (driving height), facing
   /// `heading`, stays off every column the ground layer exports as refused.
   bool footprintOffRefusedTerrain(const Eigen::Vector3d& position,
@@ -181,6 +187,7 @@ class LocalPlanner {
   RecentTrack track_;
   NoGoZones zones_;
   uint64_t sequence_ = 0;
+  const char* certify_refusal_ = "";
 };
 }  // namespace mgg
 #endif

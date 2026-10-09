@@ -307,7 +307,8 @@ TEST(LocalReplay, RealSearchAndTimingScope) {
   // The wall stands beyond the commitment: only the suffix is withdrawn.
   EXPECT_EQ(rows[2]["invalidations"], 0);
   EXPECT_GT(rows[2]["suffix_withdrawals"], 0);
-  EXPECT_EQ(rows[3]["admitted_cells"], 0);
+  // Only the ground under the robot's own footprint.
+  EXPECT_LT(rows[3]["admitted_cells"].get<int>(), 80);
   EXPECT_TRUE(rows[3]["path"].is_null());
   EXPECT_EQ(rows[3]["status"], "waiting_for_map");
   EXPECT_GT(rows[3]["reset_count"], 0);

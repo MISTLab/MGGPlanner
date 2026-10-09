@@ -167,9 +167,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
   // for kTargetRefusedS; either way that cell is not offered again until it
   // holds a fifth more observed voxels.
   if (layer == mgg::CoverageLayer::kGround) {
-    if (coverage_visited_.empty() ||
-        (coverage_visited_.back() - current_deployment.head<2>()).norm() > kVisitedStepM)
-      coverage_visited_.push_back(current_deployment.head<2>());
     const double now_s = now().seconds();
     const Eigen::Vector3d up(0, 0, planning_params_.max_ground_height);
     if (coverage_target_cell_ && coverage_target_position_) {
@@ -219,8 +216,8 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
     cluster.owner_robot_id = static_cast<int>(planning_params_.robot_id);
     cluster.position = navigation_from_deployment * *coverage_target_position_;
     cluster.gain = coverage_evidence_->cells.at(*coverage_target_cell_).frontier_voxels;
-    // Along the trail to the portal nearest the target, then the target.
-    if (!coverageObjectiveRoute(cluster.position, route, false)) {
+    // Over the robots' trails to the point nearest the target, then the target.
+    if (!coverageTrailRoute(cluster.position, route)) {
       geometry_msgs::msg::Point target;
       target.x = cluster.position.x(); target.y = cluster.position.y(); target.z = cluster.position.z();
       route.assign(1, target);

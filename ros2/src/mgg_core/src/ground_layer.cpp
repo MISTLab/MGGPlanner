@@ -65,6 +65,7 @@ Eigen::AlignedBox3d GroundLayer::dependency(int i, double z) const {
 }
 
 void GroundLayer::reset(const Eigen::Vector3d& robot, double ground_z) {
+  driven_.clear();  // A reset is a jump of the frame the memory is kept in.
   place(robot, ground_z, true);
 }
 void GroundLayer::recenter(const Eigen::Vector3d& robot, double ground_z) {
@@ -525,8 +526,13 @@ std::optional<double> GroundLayer::observedGroundHeight(
   if (i < 0) return std::nullopt;
   const auto& column = columns_[i];
   if (column.dirty || !column.observed || column.standing ||
-      column.verdict != GroundVerdict::kAdmitted)
+      column.verdict != GroundVerdict::kAdmitted) {
+    // Driven ground is observed ground: the robot stood on it.
+    const auto found = driven_.find(drivenKey(position));
+    if (found != driven_.end() && column.verdict != GroundVerdict::kPending)
+      return found->second;
     return std::nullopt;
+  }
   return column.ground_z;
 }
 
@@ -549,7 +555,7 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
   for (int y = y0; y <= y1; ++y) {
     for (int x = x0; x <= x1; ++x) {
       const int i = y * width_ + x;
-      if (!refused(columns_[i].verdict)) continue;
+      if (!refused(columns_[i].verdict) || driven(center(i))) continue;
       // Separating axes of the column's square and the footprint: only a
       // true overlap counts, not a shared edge.
       const Eigen::Vector2d d = center(i) - at;
@@ -573,14 +579,41 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
 
 GroundVerdict GroundLayer::verdict(const Eigen::Vector2d& p) const {
   const int i = index(p);
-  return i < 0 ? GroundVerdict::kUnknown : columns_[i].verdict;
+  if (i < 0) return GroundVerdict::kUnknown;
+  // Pending stays pending: that is unfinished work, not a terrain opinion.
+  if (columns_[i].verdict != GroundVerdict::kPending && driven(p))
+    return GroundVerdict::kAdmitted;
+  return columns_[i].verdict;
+}
+void GroundLayer::markDriven(const Eigen::Vector3d& at, double heading,
+                             const Eigen::Vector2d& size) {
+  if (!at.allFinite() || !std::isfinite(heading)) return;
+  const Eigen::Vector2d u(std::cos(heading), std::sin(heading)), v(-u.y(), u.x());
+  // A cell wider than the footprint: every column a footprint check here
+  // would touch, the ones it only clips included.
+  const Eigen::Vector2d half = size / 2 + Eigen::Vector2d::Constant(resolution_);
+  for (double a = -half.x(); a <= half.x() + 1e-9; a += resolution_ / 2)
+    for (double b = -half.y(); b <= half.y() + 1e-9; b += resolution_ / 2)
+      driven_[drivenKey(at.head<2>() + a * u + b * v)] = at.z() - planning_.max_ground_height;
+}
+bool GroundLayer::driven(const Eigen::Vector2d& p) const {
+  return p.allFinite() && driven_.count(drivenKey(p)) != 0;
+}
+bool GroundLayer::drivenSegment(const Eigen::Vector2d& from, const Eigen::Vector2d& to) const {
+  const int samples = std::max(1, static_cast<int>(std::ceil((to - from).norm() / resolution_)));
+  for (int k = 0; k <= samples; ++k)
+    if (!driven(from + (to - from) * (double(k) / samples))) return false;
+  return true;
 }
 std::vector<int8_t> GroundLayer::occupancy() const {
   std::vector<int8_t> result;
   result.reserve(columns_.size());
-  for (const auto& column : columns_)
-    result.push_back(refused(column.verdict) ? 100 :
+  for (std::size_t i = 0; i < columns_.size(); ++i) {
+    const auto& column = columns_[i];
+    result.push_back(column.verdict != GroundVerdict::kPending && driven(center(int(i))) ? 0 :
+                     refused(column.verdict) ? 100 :
                      column.verdict == GroundVerdict::kAdmitted ? 0 : -1);
+  }
   return result;
 }
 }  // namespace mgg

@@ -172,6 +172,7 @@ MapChange LocalPlanningCore::onOdometry(const StateVec& robot) {
     layer_.recenter(anchor.head<3>(), floorUnder(anchor));
   }
   planner_.recordPose(anchor);
+  layer_.markDriven(anchor.head<3>(), anchor[3], params_.robot.getPlanningSize().head<2>());
   afterChange(change);
   return change;
 }

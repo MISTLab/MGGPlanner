@@ -103,6 +103,7 @@ void PlannerNode::guidanceTick() {
       refreshCoverageSkeleton();
       refreshNoGoZones();
       withdrawUnplacedNeighbours();
+      if (objectiveRouteIsGuidance()) noteCoverageVisited();
       const bool fresh = have_odometry_ &&
           std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                         last_odometry_received_).count() <= odometry_stale_s_;

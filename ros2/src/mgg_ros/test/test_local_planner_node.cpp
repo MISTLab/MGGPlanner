@@ -305,7 +305,9 @@ TEST_F(LocalPlannerNodeTest, ResetClearsGroundAndMovesOrigin) {
   ASSERT_FALSE(h.grids.empty());
   const auto& grid = h.grids.back();
   EXPECT_NE(grid.info.origin.position.x, old_origin.x);
-  const int8_t stale_cell = cellAt(grid, 3.1, 0.1);
+  // Ahead of the robot, on the path certified before the jump. The cells
+  // under the robot itself are ground it stands on, and stay admitted.
+  const int8_t stale_cell = cellAt(grid, 5.1, 0.1);
   EXPECT_EQ(stale_cell, -1);
   ASSERT_FALSE(h.statuses.empty());
   EXPECT_EQ(h.statuses.back().status, LocalPlannerStatus::WAITING_FOR_MAP);
