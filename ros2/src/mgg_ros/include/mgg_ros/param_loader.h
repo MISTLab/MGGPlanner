@@ -26,7 +26,6 @@
 
 #include <rclcpp/rclcpp.hpp>
 
-#include "mgg_core/geofence_manager.h"
 #include "mgg_core/grid_graph.h"
 #include "mgg_core/params.h"
 #include "mgg_core/sensor_params.h"

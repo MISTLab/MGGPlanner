@@ -8,12 +8,14 @@ struct CoverageSkeletonTestPeer {
     node.current_state_.head<3>() = point;
   }
   static auto observed(const PlannerNode& node) { return node.coverage_evidence_; }
-  static const auto& settled(const PlannerNode& node) { return node.coverage_settled_; }
   static auto cellOf(const PlannerNode& node, const Eigen::Vector3d& deployment) {
     return node.coverage_->id(deployment, mgg::CoverageLayer::kGround);
   }
   static void currentPose(PlannerNode& node, const Eigen::Vector3d& point) {
     node.current_state_.head<3>() = point;
+  }
+  static void localExhausted(PlannerNode& node, bool value) {
+    node.coverage_local_exhausted_ = value;
   }
   static void aerial(PlannerNode& node) { node.robot_params_.type = mgg::RobotType::kAerialRobot; }
   static auto homeStatus(const PlannerNode& node) { return nlohmann::json::parse(node.coverage_home_last_status_); }
@@ -28,6 +30,8 @@ struct CoverageSkeletonTestPeer {
   static void coverage(PlannerNode& node, int type = 0) {
     node.robot_params_.coverage_type = type;
     node.refreshCoverage();
+    // As after the local planner reported no exploration gain in its window.
+    node.coverage_local_exhausted_ = true;
   }
   static auto target(PlannerNode& node, std::vector<geometry_msgs::msg::Point>& route) {
     return node.selectCoverageTarget(route);
@@ -106,7 +110,6 @@ struct SkeletonRig {
       double reach_distance = .3)
       : product{bounds[0], bounds[1], bounds[2], bounds[3], {}, {}, 1, 0, enclosed, support_layers},
         node(makeNode("skeleton", "world", {
-            rclcpp::Parameter("exploration_architecture", "v2"),
             rclcpp::Parameter("reach_distance", reach_distance),
             rclcpp::Parameter("RobotParams.type", aerial ? "kAerialRobot" : "kGroundRobot"),
             rclcpp::Parameter("viewpoint_selector.handover_distance_m", 4.9),
@@ -257,115 +260,52 @@ TEST_F(PlannerCoverageSkeleton, ClockRewindResumesSeparateTrailWithoutRestoringH
   ASSERT_EQ(graph.trail().size(), 1u);
   EXPECT_EQ(CoverageSkeletonTestPeer::home(*rig.node).status, mgg::CoverageRouteStatus::kDisconnected);
 }
-TEST_F(PlannerCoverageSkeleton, CoverageTargetIsCommittedAndBlockedWorkNeverCompletes) {
+TEST_F(PlannerCoverageSkeleton, GroundHoldsOneFrontierTargetUntilItArrives) {
   SkeletonRig rig;
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1);
-  CoverageSkeletonTestPeer::sample(*rig.node, 4, 0, .2);
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::sample(*rig.node, 4, 0, .2, .3);
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(5, 1, .3));
   CoverageSkeletonTestPeer::refresh(*rig.node);
   CoverageSkeletonTestPeer::coverage(*rig.node);
   std::vector<geometry_msgs::msg::Point> route;
-  const auto first = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(first);
-  ASSERT_FALSE(route.empty());
-  const auto cell = CoverageSkeletonTestPeer::selectedCell(*rig.node);
-  ASSERT_TRUE(cell);
-  EXPECT_EQ(route.back().x, first->position.x());
-  const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(again);
-  EXPECT_EQ(first->id, again->id);
-  EXPECT_EQ(first->position, again->position);
-  EXPECT_EQ(*cell, *CoverageSkeletonTestPeer::selectedCell(*rig.node));
-  CoverageSkeletonTestPeer::blockAll(*rig.node);
+  // While the local planner still finds gain it explores without a target.
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, false);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  EXPECT_TRUE(route.empty());
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-  bool blocked = false;
-  for (const auto& entry : CoverageSkeletonTestPeer::cells(*rig.node))
-    blocked |= entry.second.state == mgg::CoverageState::kBlocked;
-  EXPECT_TRUE(blocked);
-}
-TEST_F(PlannerCoverageSkeleton, GroundColumnSelectsFrontierOnReachableUpperFloor) {
-  SkeletonRig rig(false, [](int, int) { return std::vector<int>{-1, 19}; });
-  // Physical base is half the body height above the observed upper floor.
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, 4 + .15 / 2);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
   const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(target);
-  EXPECT_GT(target->position.z(), 4);
-  EXPECT_LT(target->position.z(), 4.8);
+  const auto cell = *CoverageSkeletonTestPeer::selectedCell(*rig.node);
+  // The nearest open frontier, at the end of the route.
+  const Eigen::Vector3d start(5, 1, .3);
+  double nearest = 1e9;
+  for (const auto& entry : CoverageSkeletonTestPeer::observed(*rig.node)->cells)
+    for (const auto& frontier : entry.second.ground_frontiers)
+      nearest = std::min(nearest, (frontier.surface - start).norm());
+  EXPECT_NEAR((target->position - start).head<2>().norm(), nearest, .5);
   ASSERT_FALSE(route.empty());
-  // No edge is traversed from a self-portal; only the upper-floor target
-  // remains. The recorded driving-height trail is tested independently.
-  ASSERT_EQ(route.size(), 1u);
-  EXPECT_NEAR(route.front().z, target->position.z(), 1e-12);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-}
-TEST_F(PlannerCoverageSkeleton, GroundColumnAllowsObservedUnevenFloorApproach) {
-  SkeletonRig rig(false, [](int x, int) { return std::vector<int>{x >= 5 ? 0 : -1}; });
-  CoverageSkeletonTestPeer::sample(*rig.node, 1.5, 0, .1, .2 + .15 / 2);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
-  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(target);
-  // Both observed floor levels are reachable advisory candidates. Ranking
-  // may prefer the lower one; it must retain an actual frontier height.
-  EXPECT_TRUE(std::abs(target->position.z() - .1) < 1e-12 ||
-              std::abs(target->position.z() - .3) < 1e-12);
-  EXPECT_FALSE(route.empty());
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-}
-TEST_F(PlannerCoverageSkeleton, GroundApproachAllowsRampRiseBeyondStepTolerance) {
-  SkeletonRig rig(false, [](int, int) { return std::vector<int>{3}; });
-  // This is advisory approach selection, not a claim of a traversable ramp:
-  // the measured floor is .8m above the portal floor, across a ~1.27m leg.
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .15 / 2);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
-  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(target);
-  EXPECT_NEAR(target->position.z(), .9, 1e-12);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-}
-TEST_F(PlannerCoverageSkeleton, GroundColumnWithNoCompatibleFloorStaysUnfinished) {
-  SkeletonRig rig;
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, 20 + .15 / 2);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
-  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  EXPECT_TRUE(route.empty());
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-  for (const auto& entry : CoverageSkeletonTestPeer::cells(*rig.node)) {
-    if (entry.first.layer == mgg::CoverageLayer::kGround && entry.second.has_frontiers) {
-      EXPECT_NE(entry.second.state, mgg::CoverageState::kCovered);
-      EXPECT_NE(entry.second.state, mgg::CoverageState::kUnreachable);
-    }
+  EXPECT_EQ(route.back().x, target->position.x());
+  // Kept while the robot moves, even nearer to another cell's frontier.
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(9, 1, .3));
+  const auto held = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(held);
+  EXPECT_EQ(held->position, target->position);
+  // On arrival the cell is done for this robot and the next one is offered.
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, target->position);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));  // Back to local exploring.
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  const auto next = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(next);
+  EXPECT_FALSE(*CoverageSkeletonTestPeer::selectedCell(*rig.node) == cell);
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(5, 1, .3));
+  for (int i = 0; i < 12; ++i) {
+    CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+    if (!CoverageSkeletonTestPeer::target(*rig.node, route)) break;
+    EXPECT_FALSE(*CoverageSkeletonTestPeer::selectedCell(*rig.node) == cell);
+    CoverageSkeletonTestPeer::moveCurrent(*rig.node,
+        Eigen::Vector3d(route.back().x, route.back().y, .3));
   }
 }
 
-TEST_F(PlannerCoverageSkeleton, CoverageGuidanceSurvivesCompatibleLoadButNotAuthorityHandover) {
-  SkeletonRig rig;
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
-  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  auto next = rig.request;
-  ++next.graph_revision;
-  next.geometry_revision.front() = next.geometry_revision.front() == '0' ? '1' : '0';
-  rig.map->requestSnapshot(next);
-  ASSERT_FALSE(rig.map->coverageEvidence());
-  EXPECT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-  ++next.coverage_revision->solution_revision;
-  rig.map->requestSnapshot(next);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  EXPECT_TRUE(route.empty());
-}
 TEST_F(PlannerCoverageSkeleton, CompletionRequiresSealedObservedRoomAndCurrentAuthority) {
   SkeletonRig rig(true);
   CoverageSkeletonTestPeer::coverage(*rig.node);
@@ -448,38 +388,6 @@ TEST_F(PlannerCoverageSkeleton, CorrectionRetiresObsoleteCellsWithoutGhostPendin
   EXPECT_TRUE(retired);
   EXPECT_TRUE(current);
 }
-TEST_F(PlannerCoverageSkeleton, ChangedFrontierRefreshesPointWithoutChangingCellCommitment) {
-  SkeletonRig rig;
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
-  const auto first = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(first);
-  const auto cell = CoverageSkeletonTestPeer::selectedCell(*rig.node);
-  ASSERT_TRUE(cell);
-  const double x = std::floor(first->position.x() / .2) * .2;
-  const double y = std::floor(first->position.y() / .2) * .2;
-  MolaFloorProduct changed{-1, 14, -1, 4, {{x, x + .2, y, y + .2}}, {}, 1, 1};
-  auto installed = changed.serve();
-  auto request = changed.request();
-  request.coverage_revision = rig.request.coverage_revision;
-  installed->requestSnapshot(request);
-  for (int i = 0; i < 400 && !installed->coverageEvidence(); ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  ASSERT_TRUE(installed->coverageEvidence());
-  rig.map = installed.get();
-  PlannerNodeTestPeer::useMolaMap(*rig.node, std::move(installed));
-  rig.source->trajectory.revision = request.graph_revision + 1;
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  const auto next = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(next);
-  ASSERT_TRUE(CoverageSkeletonTestPeer::selectedCell(*rig.node));
-  EXPECT_EQ(*CoverageSkeletonTestPeer::selectedCell(*rig.node), *cell);
-  EXPECT_EQ(next->id, first->id);
-  EXPECT_GT((next->position - first->position).norm(), .1);
-}
 TEST_F(PlannerCoverageSkeleton, HomeConnectivityPublishesLossPendingAndRecovery) {
   SkeletonRig rig;
   auto probe = std::make_shared<rclcpp::Node>("home_connectivity_probe");
@@ -553,28 +461,6 @@ TEST_F(PlannerCoverageSkeleton, HomeConnectivityDistinguishesGapAndRestartAway) 
 }  // namespace mgg_ros
 
 namespace mgg_ros {
-TEST_F(PlannerCoverageSkeleton, GroundRanksApproachesFromCurrentPoseAfterPortalCapacityFills) {
-  SkeletonRig rig;
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1);
-  CoverageSkeletonTestPeer::sample(*rig.node, .1, 0, .2);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::sample(*rig.node, 3.5, 0, .3);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  ASSERT_EQ(CoverageSkeletonTestPeer::skeleton(*rig.node).portals().size(), 2u);
-  // The robot has driven beyond its two retained cell portals. Equal-gain
-  // work .6m ahead must not lose to work 3.6m behind near the original portal.
-  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node,
-      {Eigen::Vector3d(-.1, 0, .1), Eigen::Vector3d(4.1, 0, .1)}, Eigen::Vector3d(3.5, 0, .1));
-  std::vector<geometry_msgs::msg::Point> route;
-  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(target);
-  EXPECT_NEAR(target->position.x(), 4.1, 1e-12);
-  // A self-portal has no edge to retrace. Guidance must not first send the
-  // local rolling grid back to the old pad when the target is outside it.
-  ASSERT_EQ(route.size(), 1u);
-  EXPECT_NEAR(route.back().x, 4.1, 1e-12);
-}
 }  // namespace mgg_ros
 
 
@@ -695,191 +581,21 @@ struct CoverageAttemptTestPeer {
   }
 };
 
-TEST_F(PlannerCoverageSkeleton, ActualConstructorsEnableAttemptsForBothV2RobotTypes) {
+TEST_F(PlannerCoverageSkeleton, ActualConstructorsEnableAttemptsForBothRobotTypes) {
   for (const auto* type : {"kGroundRobot", "kAerialRobot"}) {
-    for (const auto* architecture : {"v2", "legacy"}) {
-      SCOPED_TRACE(std::string(type) + "/" + architecture);
-      auto node = makeNode("attempt_setup", "world", {
-          rclcpp::Parameter("exploration_architecture", architecture),
-          rclcpp::Parameter("RobotParams.type", type),
-          rclcpp::Parameter("viewpoint_selector.handover_distance_m", 4.9),
-          rclcpp::Parameter("viewpoint_selector.v_max_mps", 1.0),
-          rclcpp::Parameter("viewpoint_selector.yaw_rate_max_rps", 1.0)});
-      EXPECT_EQ(CoverageAttemptTestPeer::initialized(*node),
-                std::string(architecture) == "v2");
-    }
+    SCOPED_TRACE(type);
+    auto node = makeNode("attempt_setup", "world", {
+        rclcpp::Parameter("RobotParams.type", type),
+        rclcpp::Parameter("viewpoint_selector.handover_distance_m", 4.9),
+        rclcpp::Parameter("viewpoint_selector.v_max_mps", 1.0),
+        rclcpp::Parameter("viewpoint_selector.yaw_rate_max_rps", 1.0)});
+    EXPECT_TRUE(CoverageAttemptTestPeer::initialized(*node));
   }
 }
 
-TEST_F(PlannerCoverageSkeleton, TypedAttemptsOfferActualWorkAndFencePeerCorrection) {
-  SkeletonRig bunker, scout, spot;
-  for(auto* rig:{&bunker,&scout,&spot}) {
-    CoverageSkeletonTestPeer::sample(*rig->node,0,0,.1);
-    CoverageSkeletonTestPeer::sample(*rig->node,4,0,.2);
-    CoverageSkeletonTestPeer::refresh(*rig->node);
-  }
-  CoverageAttemptTestPeer::configure(*bunker.node,1,0);
-  CoverageAttemptTestPeer::configure(*scout.node,2,1);
-  CoverageAttemptTestPeer::configure(*spot.node,3,2);
-  using Json=nlohmann::json;
-  std::map<int,Json> mesh, reports;
-  auto probe=std::make_shared<rclcpp::Node>("coverage_attempt_wire_probe");
-  auto sub=probe->create_subscription<std_msgs::msg::String>("coverage_attempts",
-      rclcpp::QoS(10).reliable().transient_local(),[&](std_msgs::msg::String::ConstSharedPtr msg){
-        auto value=Json::parse(msg->data); mesh[value.at("source_robot").get<int>()]=value;
-      });
-  auto operator_sub=probe->create_subscription<std_msgs::msg::String>("coverage_failures",
-      rclcpp::QoS(10).reliable().transient_local(),[&](std_msgs::msg::String::ConstSharedPtr msg){
-        auto value=Json::parse(msg->data); reports[value.at("source_robot").get<int>()]=value;
-      });
-  const auto receive=[&](const std::function<bool()>& condition){
-    for(int i=0;i<200;++i) {
-      rclcpp::spin_some(probe);
-      if(condition()) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    return false;
-  };
-  std::vector<geometry_msgs::msg::Point> route;
-  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*bunker.node,route));
-  const auto cell=*CoverageSkeletonTestPeer::selectedCell(*bunker.node);
-  ASSERT_TRUE(CoverageAttemptTestPeer::record(*bunker.node,cell,false,1));
-  ASSERT_TRUE(receive([&]{return mesh.count(1); }));
-  EXPECT_TRUE(mesh.at(1).at("offers").empty()); // Incomplete work cannot offer a completed failure.
-  ASSERT_TRUE(CoverageAttemptTestPeer::record(*bunker.node,cell,true,2));
-  ASSERT_TRUE(receive([&]{return mesh.at(1).at("offers").size()==1;}));
-  const auto original_offer=mesh.at(1);
-  EXPECT_TRUE(original_offer.at("cells").empty()); // Full operator list stays off mesh.
-  const auto token=original_offer.at("offers").at(0).at("offer_id").get<std::string>();
-  for(auto* rig:{&scout,&spot}) {
-    CoverageAttemptTestPeer::receive(*rig->node,original_offer);
-    ASSERT_EQ(CoverageAttemptTestPeer::offered(*rig->node),cell);
-    ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig->node,route));
-    EXPECT_EQ(CoverageSkeletonTestPeer::selectedCell(*rig->node),cell);
-    EXPECT_EQ(CoverageAttemptTestPeer::offerId(*rig->node,cell),token);
-    ASSERT_TRUE(CoverageAttemptTestPeer::record(*rig->node,cell,true,1,token));
-  }
-  ASSERT_TRUE(receive([&]{return mesh.count(2)&&mesh.count(3)&&
-      mesh.at(2).at("results").size()==1&&mesh.at(3).at("results").size()==1;}));
-  const auto scout_result=mesh.at(2), spot_result=mesh.at(3);
-  CoverageAttemptTestPeer::receive(*bunker.node,scout_result);
-  EXPECT_EQ(CoverageAttemptTestPeer::state(*bunker.node,cell),mgg::CoverageState::kBlocked);
-  CoverageAttemptTestPeer::receive(*bunker.node,spot_result);
-  EXPECT_EQ(CoverageAttemptTestPeer::state(*bunker.node,cell),mgg::CoverageState::kUnreachable);
-  ASSERT_TRUE(receive([&]{return reports.count(1)&&!reports.at(1).at("cells").empty()&&
-      reports.at(1).at("cells").at(0).at("state")=="unreachable";}));
-  const auto operator_report=reports.at(1);
-  EXPECT_EQ(operator_report.at("cells").at(0).at("failures").size(),3u);
-  // Exchange current snapshots to convergence. Already-completed own
-  // attempts answer later peer offers with their original provenance.
-  const std::array<PlannerNode*,3> fleet{bunker.node.get(),scout.node.get(),spot.node.get()};
-  for(int round=0;round<8;++round) {
-    for(int source=1;source<=3;++source) {
-      const auto snapshot=mesh.at(source);
-      for(int receiver=1;receiver<=3;++receiver)
-        if(source!=receiver) CoverageAttemptTestPeer::receive(*fleet[receiver-1],snapshot);
-      for(int spin=0;spin<5;++spin) {
-        rclcpp::spin_some(probe);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-      }
-    }
-  }
-  for(auto* node:fleet) {
-    EXPECT_EQ(CoverageAttemptTestPeer::state(*node,cell),mgg::CoverageState::kUnreachable);
-    const auto& own=CoverageAttemptTestPeer::cell(*node,cell);
-    EXPECT_EQ(own.failures[0].attempt.attempt_sequence,2u);
-    EXPECT_EQ(own.failures[1].attempt.attempt_sequence,1u);
-    EXPECT_EQ(own.failures[2].attempt.attempt_sequence,1u);
-  }
-  for(int source=1;source<=3;++source) EXPECT_TRUE(mesh.at(source).at("offers").empty());
-  auto corrected=mesh.at(2);
-  corrected["sequence"]=corrected.at("sequence").get<std::uint64_t>()+1;
-  corrected["geometry_revision"]="changed-peer-geometry";
-  corrected["results"]=Json::array();
-  CoverageAttemptTestPeer::receive(*bunker.node,corrected);
-  EXPECT_EQ(CoverageAttemptTestPeer::state(*bunker.node,cell),mgg::CoverageState::kBlocked);
-  EXPECT_FALSE(CoverageAttemptTestPeer::cell(*bunker.node,cell).failures[1].complete);
-  CoverageAttemptTestPeer::receive(*bunker.node,scout_result); // Old sequence cannot restore evidence.
-  EXPECT_FALSE(CoverageAttemptTestPeer::cell(*bunker.node,cell).failures[1].complete);
-  EXPECT_FALSE(CoverageAttemptTestPeer::record(*bunker.node,cell,true,2)); // Duplicate local attempt.
-  // A later offer cannot steal a committed attempt's return token. The
-  // lower source number deliberately changes map iteration order.
-  SkeletonRig in_flight;
-  CoverageSkeletonTestPeer::sample(*in_flight.node,0,0,.1);
-  CoverageSkeletonTestPeer::sample(*in_flight.node,4,0,.2);
-  CoverageSkeletonTestPeer::refresh(*in_flight.node);
-  CoverageAttemptTestPeer::configure(*in_flight.node,5,1);
-  auto first=original_offer;
-  first["source_robot"]=4;
-  const auto first_token="4:"+std::to_string(first.at("boot").get<std::uint64_t>())+":1";
-  first["offers"][0]["offer_id"]=first_token;
-  for(const auto& field : {"source_robot","robot_type"}) {
-    auto malformed=first; malformed[field]=first.at(field).get<double>();
-    CoverageAttemptTestPeer::receive(*in_flight.node,malformed);
-    EXPECT_FALSE(CoverageAttemptTestPeer::offered(*in_flight.node));
-  }
-  auto malformed=first;
-  malformed["offers"][0]["cell"]["x"]=static_cast<double>(cell.x);
-  CoverageAttemptTestPeer::receive(*in_flight.node,malformed);
-  EXPECT_FALSE(CoverageAttemptTestPeer::offered(*in_flight.node));
-  malformed=first; malformed["offers"][0]["eligible_types"]=6.0;
-  CoverageAttemptTestPeer::receive(*in_flight.node,malformed);
-  EXPECT_FALSE(CoverageAttemptTestPeer::offered(*in_flight.node));
-  CoverageAttemptTestPeer::receive(*in_flight.node,first);
-  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*in_flight.node,route));
-  EXPECT_EQ(CoverageAttemptTestPeer::offerId(*in_flight.node,cell),first_token);
-  CoverageAttemptTestPeer::receive(*in_flight.node,original_offer);
-  EXPECT_EQ(CoverageAttemptTestPeer::offered(*in_flight.node),cell);
-  EXPECT_EQ(CoverageAttemptTestPeer::offerId(*in_flight.node,cell),first_token);
-  auto changed_type=first;
-  changed_type["sequence"]=first.at("sequence").get<std::uint64_t>()+1;
-  changed_type["robot_type"]=2;
-  changed_type["offers"]=Json::array();
-  CoverageAttemptTestPeer::receive(*in_flight.node,changed_type);
-  EXPECT_EQ(CoverageAttemptTestPeer::offerId(*in_flight.node,cell),first_token);
-  // A real replacement boot retires the previous one; delayed old offers
-  // cannot restore the in-flight binding after withdrawal.
-  auto reboot=first;
-  reboot["boot"]=first.at("boot").get<std::uint64_t>()+1;
-  reboot["sequence"]=1;
-  reboot["offers"]=Json::array();
-  CoverageAttemptTestPeer::receive(*in_flight.node,reboot);
-  EXPECT_TRUE(CoverageAttemptTestPeer::offerId(*in_flight.node,cell).empty());
-  CoverageAttemptTestPeer::receive(*in_flight.node,first);
-  EXPECT_TRUE(CoverageAttemptTestPeer::offerId(*in_flight.node,cell).empty());
-  if(const char* path=std::getenv("P2_COVERAGE_ATTEMPT_WIRE")) {
-    std::ofstream stream(path);
-    stream << Json{{"offer",original_offer},{"scout_result",scout_result},
-        {"spot_result",spot_result},{"operator",operator_report}}.dump(2);
-  }
-}
 } // namespace mgg_ros
 
 namespace mgg_ros {
-TEST_F(PlannerCoverageSkeleton, LocalTerminalFailureRequiresMatchingCompletedGuidance) {
-  for (bool completed : {false,true}) {
-    SkeletonRig rig;
-    CoverageSkeletonTestPeer::sample(*rig.node,0,0,.1);
-    CoverageSkeletonTestPeer::sample(*rig.node,4,0,.2);
-    CoverageSkeletonTestPeer::refresh(*rig.node);
-    CoverageAttemptTestPeer::configure(*rig.node,1,0);
-    auto status=CoverageAttemptTestPeer::status(*rig.node);
-    ASSERT_TRUE(CoverageSkeletonTestPeer::selectedCell(*rig.node));
-    const auto cell=*CoverageSkeletonTestPeer::selectedCell(*rig.node);
-    auto stale=status; ++stale.guidance_sequence_id;
-    CoverageAttemptTestPeer::localStatus(*rig.node,stale);
-    EXPECT_FALSE(CoverageAttemptTestPeer::cell(*rig.node,cell).failures[0].blocked);
-    stale=status; stale.session_id="old-session";
-    CoverageAttemptTestPeer::localStatus(*rig.node,stale);
-    EXPECT_FALSE(CoverageAttemptTestPeer::cell(*rig.node,cell).failures[0].blocked);
-    status.checks_complete=completed;
-    CoverageAttemptTestPeer::localStatus(*rig.node,status);
-    EXPECT_TRUE(CoverageAttemptTestPeer::cell(*rig.node,cell).failures[0].blocked);
-    EXPECT_EQ(CoverageAttemptTestPeer::cell(*rig.node,cell).failures[0].complete,completed);
-    EXPECT_EQ(CoverageAttemptTestPeer::cell(*rig.node,cell).failures[0].attempt.planner_epoch,71u);
-    EXPECT_EQ(CoverageAttemptTestPeer::state(*rig.node,cell),mgg::CoverageState::kBlocked);
-  }
-}
 } // namespace mgg_ros
 
 namespace mgg_ros {
@@ -1258,131 +974,6 @@ TEST_F(PlannerCoverageSkeleton, DeferredWallRefusalRequiresOriginalOfferStillCur
 
 
 namespace mgg_ros {
-TEST_F(PlannerCoverageSkeleton, ReachedGroundRepresentativeSelectsFarObservedWork) {
-  SkeletonRig rig;
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
-  const auto first = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(first);
-  const auto evidence = rig.map->coverageEvidence();
-  ASSERT_TRUE(evidence);
-  const auto cell = CoverageSkeletonTestPeer::selectedCell(*rig.node);
-  ASSERT_TRUE(cell);
-  const auto& observed = evidence->cells.at(*cell);
-  ASSERT_TRUE(std::any_of(observed.ground_frontiers.begin(), observed.ground_frontiers.end(),
-      [&](const auto& frontier) { return frontier.point == first->position; }));
-  EXPECT_GT(observed.frontier_voxels, 0u);
-  // Same producer evidence remains current. Physical arrival changes only pose;
-  // it does not turn a whole frontier-bearing coverage cell into covered work.
-  Eigen::Vector3d arrived(first->position.x(), first->position.y(), 0);
-  CoverageSkeletonTestPeer::currentPose(*rig.node, arrived);
-  const auto next = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(next);
-  EXPECT_GT((next->position - arrived).head<2>().norm(), .3);
-  EXPECT_EQ(rig.map->coverageEvidence(), evidence);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-}
-
-TEST_F(PlannerCoverageSkeleton, GroundCellTheRobotStandsInThatDoesNotChangeIsNotOfferedAgain) {
-  SkeletonRig rig;
-  auto* clock = rig.node->get_clock()->get_clock_handle();
-  const auto initial_time = rig.node->now().nanoseconds();
-  ASSERT_EQ(rcl_enable_ros_time_override(clock), RCL_RET_OK);
-  ASSERT_EQ(rcl_set_ros_time_override(clock, initial_time), RCL_RET_OK);
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  const auto evidence = rig.map->coverageEvidence();
-  ASSERT_TRUE(evidence);
-  const Eigen::Vector3d robot(0, 0, 0);
-  CoverageSkeletonTestPeer::currentPose(*rig.node, robot);
-  const auto own = CoverageSkeletonTestPeer::cellOf(*rig.node, robot);
-  ASSERT_TRUE(own);
-  std::vector<geometry_msgs::msg::Point> route;
-  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // Nineteen seconds in an unchanged cell settle nothing.
-  for (int second = 1; second <= 19; ++second) {
-    ASSERT_EQ(rcl_set_ros_time_override(clock, initial_time + second * 1000000000LL), RCL_RET_OK);
-    CoverageSkeletonTestPeer::target(*rig.node, route);
-  }
-  EXPECT_TRUE(CoverageSkeletonTestPeer::settled(*rig.node).empty());
-  for (int second = 20; second <= 22; ++second) {
-    ASSERT_EQ(rcl_set_ros_time_override(clock, initial_time + second * 1000000000LL), RCL_RET_OK);
-    CoverageSkeletonTestPeer::target(*rig.node, route);
-  }
-  const auto& settled = CoverageSkeletonTestPeer::settled(*rig.node);
-  ASSERT_FALSE(settled.empty());
-  for (const auto& entry : evidence->cells) {
-    if (entry.first.layer != mgg::CoverageLayer::kGround || !entry.second.frontier_voxels) continue;
-    // The robot's own cell, and no cell it has not entered.
-    EXPECT_EQ(settled.count(entry.first) != 0, entry.first == *own);
-    if (settled.count(entry.first)) {
-      EXPECT_EQ(settled.at(entry.first).observed_voxels, entry.second.observed_voxels);
-      EXPECT_FALSE(std::isfinite(settled.at(entry.first).until_s));
-    }
-  }
-  const auto next = CoverageSkeletonTestPeer::target(*rig.node, route);
-  if (next) {
-    const auto cell = CoverageSkeletonTestPeer::selectedCell(*rig.node);
-    ASSERT_TRUE(cell);
-    EXPECT_EQ(settled.count(*cell), 0u);
-  }
-  // Still unfinished work in the ledger: never a completion.
-  EXPECT_EQ(rig.map->coverageEvidence(), evidence);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-}
-
-TEST_F(PlannerCoverageSkeleton, AllGroundRepresentativesNearRemainUnfinishedAndCanReenter) {
-  SkeletonRig rig(false, {}, false, {0, .2, 0, .2});
-  auto* clock = rig.node->get_clock()->get_clock_handle();
-  const auto initial_time = rig.node->now().nanoseconds();
-  ASSERT_EQ(rcl_enable_ros_time_override(clock), RCL_RET_OK);
-  ASSERT_EQ(rcl_set_ros_time_override(clock, initial_time), RCL_RET_OK);
-  CoverageSkeletonTestPeer::sample(*rig.node, .1, .1, .1);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  CoverageSkeletonTestPeer::currentPose(*rig.node, Eigen::Vector3d(.1, .1, 0));
-  const auto evidence = rig.map->coverageEvidence();
-  ASSERT_TRUE(evidence);
-  unsigned frontier_cells = 0;
-  for (const auto& entry : evidence->cells) {
-    if (entry.first.layer != mgg::CoverageLayer::kGround) continue;
-    ++frontier_cells;
-    ASSERT_GT(entry.second.frontier_voxels, 0u);
-    for (const auto& representative : entry.second.ground_frontiers)
-      ASSERT_LT((representative.point - Eigen::Vector3d(.1, .1, 0)).head<2>().norm(), .3);
-  }
-  ASSERT_EQ(frontier_cells, 1u);
-  std::vector<geometry_msgs::msg::Point> route;
-  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  EXPECT_TRUE(route.empty());
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-  for (const auto& entry : CoverageSkeletonTestPeer::cells(*rig.node)) {
-    if (entry.first.layer != mgg::CoverageLayer::kGround) continue;
-    EXPECT_TRUE(entry.second.work_complete);
-    EXPECT_TRUE(entry.second.has_frontiers);
-    EXPECT_NE(entry.second.state, mgg::CoverageState::kCovered);
-    EXPECT_NE(entry.second.state, mgg::CoverageState::kUnreachable);
-  }
-  // No visited-point cache or permanent omission: current geometric eligibility
-  // changes as the robot leaves, without a new map or coverage revision.
-  CoverageSkeletonTestPeer::currentPose(*rig.node, Eigen::Vector3d(1, .1, 0));
-  // Empty-to-nonempty tours obey the normal recomputation cadence. Advance
-  // ROS time, not map/evidence state, instead of sleeping or resetting the tour.
-  ASSERT_EQ(rcl_set_ros_time_override(clock, initial_time + 10000000000LL), RCL_RET_OK);
-  const auto next = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(next);
-  EXPECT_NEAR(next->position.x(), .1, 1e-12);
-  EXPECT_NEAR(next->position.y(), .1, 1e-12);
-  EXPECT_EQ(rig.map->coverageEvidence(), evidence);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-}
-
-}  // namespace mgg_ros
-
-namespace mgg_ros {
 TEST_F(PlannerCoverageSkeleton, GroundArrivalFilterDoesNotChangeAerialRepresentativeSelection) {
   SkeletonRig rig(false, {}, true);
   CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1);
@@ -1398,110 +989,3 @@ TEST_F(PlannerCoverageSkeleton, GroundArrivalFilterDoesNotChangeAerialRepresenta
 }
 }  // namespace mgg_ros
 
-namespace mgg_ros {
-TEST_F(PlannerCoverageSkeleton, EligibleGroundPointSurvivesOtherFrontierChangeAndMotion) {
-  const auto layers = [](int x, int) { return std::vector<int>{x < 1 ? -1 : 0}; };
-  SkeletonRig rig(false, layers);
-  CoverageSkeletonTestPeer::sample(*rig.node, .1, 3.8, .1, .075);
-  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(.1, 3.8, .1));
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  std::vector<geometry_msgs::msg::Point> route;
-  const auto first = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(first);
-  const auto cell = CoverageSkeletonTestPeer::selectedCell(*rig.node);
-  ASSERT_TRUE(cell);
-  const auto prior = CoverageSkeletonTestPeer::observed(*rig.node);
-  const auto& representatives = prior->cells.at(*cell).ground_frontiers;
-  ASSERT_GE(representatives.size(), 2u);
-  const auto alternative = std::find_if(representatives.begin(), representatives.end(),
-      [&](const auto& representative) { return representative.point != first->position; });
-  ASSERT_NE(alternative, representatives.end());
-  // Retention is only promised while the old point is still progressing.
-  // The former fixture stood at a representative only .2m from the old one,
-  // already inside the controller's .3m arrival radius.
-  ASSERT_LT((alternative->point - first->position).head<2>().norm(), .3);
-  const Eigen::Vector3d moved = alternative->point + Eigen::Vector3d(.5, 0, 0);
-  ASSERT_GT((moved - first->position).head<2>().norm(), .3);
-  ASSERT_LT((moved - alternative->point).norm(), (moved - first->position).norm());
-  CoverageSkeletonTestPeer::moveCurrent(*rig.node, moved);
-
-  // A new unknown observation changes current frontier evidence elsewhere;
-  // the selected old representative must remain explicitly present.
-  MolaFloorProduct changed(-1, 14, -1, 4, {},
-      {{int(cell->x) * 20 + 5, int(cell->y) * 20 + 17, 1}}, 1, 1, false, layers);
-  auto installed = changed.serve();
-  auto request = changed.request();
-  request.coverage_revision = rig.request.coverage_revision;
-  installed->requestSnapshot(request);
-  for (int i = 0; i < 400 && !installed->coverageEvidence(); ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  ASSERT_TRUE(installed->coverageEvidence());
-  rig.map = installed.get();
-  PlannerNodeTestPeer::useMolaMap(*rig.node, std::move(installed));
-  rig.source->trajectory.revision = request.graph_revision + 1;
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  const auto next_evidence = CoverageSkeletonTestPeer::observed(*rig.node);
-  const auto& next_cell = next_evidence->cells.at(*cell);
-  ASSERT_NE(next_cell.evidence_hash, prior->cells.at(*cell).evidence_hash);
-  ASSERT_TRUE(std::any_of(next_cell.ground_frontiers.begin(), next_cell.ground_frontiers.end(),
-      [&](const auto& representative) { return representative.point == first->position; }));
-  CoverageSkeletonTestPeer::moveCurrent(*rig.node, moved);
-  const auto next = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(next);
-  EXPECT_EQ(*CoverageSkeletonTestPeer::selectedCell(*rig.node), *cell);
-  EXPECT_EQ(next->position, first->position);
-}
-}  // namespace mgg_ros
-
-namespace mgg_ros {
-TEST_F(PlannerCoverageSkeleton, GroundArrivalUsesConfiguredInclusivePlanarBoundary) {
-  for (const double radius : {.5, 1.0}) {
-    for (const double outside : {0.0, .01}) {
-      SkeletonRig rig(false, {}, false, {0, .2, 0, .2}, radius);
-      CoverageSkeletonTestPeer::sample(*rig.node, .1, .1, .1);
-      CoverageSkeletonTestPeer::refresh(*rig.node);
-      CoverageSkeletonTestPeer::coverage(*rig.node);
-      // The sole producer representative is (.1,.1); radius is binary exact.
-      CoverageSkeletonTestPeer::currentPose(*rig.node,
-          Eigen::Vector3d(.1 + radius + outside, .1, 0));
-      std::vector<geometry_msgs::msg::Point> route;
-      const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
-      EXPECT_EQ(bool(target), outside > 0) << "radius=" << radius;
-      EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-    }
-  }
-}
-TEST_F(PlannerCoverageSkeleton, GroundArrivalUsesNavigationXYWithRotatedTranslatedDeployment) {
-  SkeletonRig rig(false, {}, false, {0, .2, 0, .2});
-  rig.request.deployment_from_component.linear() =
-      Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  rig.request.deployment_from_component.translation() = Eigen::Vector3d(8, 12, 0);
-  rig.map->requestSnapshot(rig.request);
-  for (int i = 0; i < 400 && !rig.map->coverageEvidence(); ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  ASSERT_TRUE(rig.map->coverageEvidence());
-  CoverageSkeletonTestPeer::sample(*rig.node, .1, .1, .1);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  CoverageSkeletonTestPeer::currentPose(*rig.node, Eigen::Vector3d(.1, .1, 0));
-  const auto evidence = rig.map->coverageEvidence();
-  bool saw_frontier = false;
-  for (const auto& entry : evidence->cells) {
-    if (entry.first.layer != mgg::CoverageLayer::kGround) continue;
-    for (const auto& frontier : entry.second.ground_frontiers) {
-      saw_frontier = true;
-      EXPECT_GT((frontier.point - Eigen::Vector3d(.1, .1, 0)).head<2>().norm(), 5);
-      const auto navigation = rig.request.deployment_from_component.inverse() * frontier.point;
-      EXPECT_NEAR(navigation.x(), .1, 1e-12);
-      EXPECT_NEAR(navigation.y(), .1, 1e-12);
-    }
-  }
-  ASSERT_TRUE(saw_frontier);
-  std::vector<geometry_msgs::msg::Point> route;
-  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  EXPECT_TRUE(route.empty());
-  EXPECT_FALSE(CoverageSkeletonTestPeer::complete(*rig.node));
-}
-}  // namespace mgg_ros

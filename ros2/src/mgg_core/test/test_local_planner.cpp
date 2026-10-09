@@ -835,6 +835,51 @@ TEST(LocalPlanner, DijkstraUsesGlobalRouteToGoAwayFromFinalGoal) {
   EXPECT_FALSE(result.path->reaches_goal);
 }
 
+TEST(LocalPlanner, ExploringWithoutATargetDrivesTowardUnvisitedUnknown) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target.reset();
+  in.coarse_route.clear();
+  const auto waiting = planner.plan(in, {});
+  EXPECT_FALSE(waiting.path);
+  EXPECT_EQ(waiting.reason, "waiting for global target");
+  in.explore = true;
+  // Robots have been everywhere behind the robot: only ahead is new.
+  for (double x = -12; x <= 0; x += 1)
+    for (double y = -12; y <= 12; y += 1) in.visited.push_back({x, y, .5});
+  const auto ahead = planner.plan(in, {});
+  ASSERT_TRUE(ahead.path) << ahead.reason;
+  EXPECT_GT(ahead.path->poses.back().x(), 1);
+  // Another robot's trail ahead lowers the gain there but does not remove it.
+  auto shared = in;
+  for (double x = 1; x <= 12; x += 1)
+    for (double y = -12; y <= 12; y += 1) shared.visited_by_others.push_back({x, y, .5});
+  planner.reset();
+  const auto following = planner.plan(shared, {});
+  ASSERT_TRUE(following.path) << following.reason;
+  EXPECT_GT(following.path->poses.back().x(), 1);
+  // Everywhere visited: nothing to gain, and it says so.
+  for (double x = 1; x <= 12; x += 1)
+    for (double y = -12; y <= 12; y += 1) in.visited.push_back({x, y, .5});
+  planner.reset();
+  const auto done = planner.plan(in, {});
+  EXPECT_FALSE(done.path);
+  EXPECT_EQ(done.blocked_cause, "no_gain");
+}
+
+TEST(LocalPlanner, RouteWaypointsBehindTheRobotDoNotPullItBack) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(30, 0, .5);
+  // The trail the robot drove, ending 2 m behind it, then a goal past the window.
+  in.coarse_route = {{-10, 0, .5}, {-6, 0, .5}, {-2, 0, .5}, {30, 0, .5}};
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().x(), 1);
+}
+
 TEST(LocalPlanner, HomewardProgressIgnoresNewReturnBreadcrumbs) {
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);

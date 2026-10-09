@@ -36,56 +36,8 @@ mgg::PlanningParams planning() {
   p.max_negative_inclination = 0.3;
   p.min_observed_ground_fraction = 0.75;
   p.max_footprint_cell_rise = 0.12;
-  p.path_direction_penalty = 0.0;
   p.path_length_penalty = 0.0;
   return p;
-}
-
-TEST(ReverseExit, LongNarrowCorridorNeedsExplicitReverseValidationAndRespectsBound) {
-  Tops tops = floor();
-  for (int x = 4; x < 40; ++x) {
-    tops[{x, 2}] = 0.5;
-    tops[{x, -3}] = 0.5;
-  }
-  mgg_test::TerrainFixture map(0.2, tops);
-  auto p = planning();
-  const auto r = robot();
-  mgg::GroundProjection ground(map, p, true);
-  mgg::GraphManager graph;
-  for (int i = 0; i <= 10; ++i) {
-    auto* v = new mgg::Vertex(i, mgg::StateVec(i * 0.5, 0, 0.5, 0));
-    v->vol_gain.gain = i == 10 ? 100 : 0;
-    graph.addVertex(v);
-    if (i) graph.addEdge(v, graph.getVertex(i - 1), 0.5);
-  }
-  mgg::SlopeEndRetreat retreat;
-  retreat.admitted_on_slope = [](const mgg::Vertex&) { return false; };
-  retreat.refuge_admissible = [&](const auto& path, std::size_t, std::size_t refuge) {
-    const auto& v = *path[refuge];
-    return mgg::roomToTurn(map, r, p, v.state);
-  };
-  const auto clear = [&](const mgg::Vertex& v) {
-    return mgg::viewpointClear(map, r, p, v.state, 0.0);
-  };
-  ASSERT_TRUE(retreat.refuge_admissible({graph.getVertex(0)}, 0, 0));
-  ASSERT_FALSE(retreat.refuge_admissible({graph.getVertex(10)}, 0, 0));
-  const auto select = [&] {
-    return mgg::selectBestPath(graph, p, r, {}, 0.2, 0, {}, 0, clear,
-                                {}, {}, 0.25, retreat);
-  };
-  EXPECT_NE(select().best_path_id, 10);  // no callback: still the old bound
-  int root_checks = 0;
-  retreat.reverse_edge_admissible = [&](const mgg::Vertex& a, const mgg::Vertex& b) {
-    if (b.id == 0) ++root_checks;
-    return mgg::reverseExitEdgeAdmissible(map, ground, r, p, a.state, b.state);
-  };
-  EXPECT_EQ(select().best_path_id, 10);
-  EXPECT_GT(root_checks, 0);  // the forward-only root edge is checked too
-  p.reverse_exit_max_length = 3.0;
-  EXPECT_NE(select().best_path_id, 10);
-  p.reverse_exit_max_length = 6.0;
-  p.departure_reverse_allowed = false;
-  EXPECT_NE(select().best_path_id, 10);
 }
 
 TEST(ReverseExit, AForwardOnlyRootWithBlindOrDropBackedSupportIsRefused) {
@@ -176,60 +128,6 @@ TEST(ReverseExit, ANoGoZoneAllowsDepartureButNotReverseReentry) {
   };
   EXPECT_FALSE(mgg::reverseExitEdgeAdmissible(map, ground, r, p,
       mgg::StateVec(2, 0, 0.5, 0), mgg::StateVec(0, 0, 0.5, 0), allowed));
-}
-
-TEST(ReverseExit, SelectionKeepsTheSlopeTurnVetoEvenWithAValidatedExit) {
-  auto p = planning();
-  const auto r = robot();
-  const double grade = std::tan(16 * M_PI / 180);
-  Tops tops = floor();
-  for (int x = -10; x < 40; ++x) {
-    for (int y = 10; y < 20; ++y) tops[{x, y}] = 0;
-  }
-  for (auto& [cell, top] : tops) {
-    top = grade * std::max(0.0, (cell.first + 0.5) * 0.2 - 1.0);
-  }
-  mgg_test::TerrainFixture map(0.2, tops);
-  mgg::GroundProjection ground(map, p);
-  mgg::GraphManager graph;
-  const std::vector<Eigen::Vector2d> xy{{0.1, 0.1}, {1.1, 0.1},
-                                      {2.1, 0.1}, {2.1, 1.1}, {2.1, 2.1}};
-  for (std::size_t i = 0; i < xy.size(); ++i) {
-    auto* v = new mgg::Vertex(i, {xy[i].x(), xy[i].y(),
-        0.5 + grade * std::max(0.0, xy[i].x() - 1.0), 0});
-    v->vol_gain.gain = i + 1 == xy.size() ? 100 : 0;
-    graph.addVertex(v);
-    if (i) graph.addEdge(v, graph.getVertex(i - 1), 1.0);
-  }
-  mgg::SlopeEndRetreat retreat;
-  retreat.admitted_on_slope = [](const mgg::Vertex&) { return true; };
-  retreat.refuge_admissible = [&](const auto& path, std::size_t, std::size_t refuge) {
-    const auto& v = *path[refuge];
-    return v.id == 0 && mgg::roomToTurn(map, r, p, v.state);
-  };
-  int validated = 0;
-  retreat.reverse_edge_admissible = [&](const mgg::Vertex& a, const mgg::Vertex& b) {
-    const bool ok = mgg::reverseExitEdgeAdmissible(map, ground, r, p, a.state, b.state);
-    if (ok) ++validated;
-    return ok;
-  };
-  mgg::PathTurnCheck check(graph, r, [&](const auto& pose) {
-    return mgg::roomToTurn(map, r, p, pose);
-  }, [&](const Eigen::Vector3d& at) { return mgg::groundSlope(ground, at, 0.5); });
-  const auto select = [&](const mgg::PathTurnsFn& turns) {
-    return mgg::selectBestPath(graph, p, r, {}, 0.2, 0, {}, 0,
-        [](const mgg::Vertex&) { return false; }, turns, {}, 0.25, retreat);
-  };
-  const auto refused = select(std::ref(check));
-  EXPECT_TRUE(refused.sharp_turn_fallback);
-  EXPECT_GT(refused.paths_with_sharp_turns, 0);
-  EXPECT_GT(check.refused_on_slope, 0);
-  EXPECT_GT(validated, 0);
-  // Escape admission itself succeeds; only the independent corner veto
-  // prevents this being classified as a turn-compliant path.
-  const auto exit_only = select({});
-  EXPECT_EQ(exit_only.best_path_id, 4);
-  EXPECT_FALSE(exit_only.sharp_turn_fallback);
 }
 
 TEST(ReverseExit, SlopeTurnVetoRemainsIndependentOfTheExit) {

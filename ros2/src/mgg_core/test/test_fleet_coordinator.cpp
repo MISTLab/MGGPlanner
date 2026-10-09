@@ -389,66 +389,6 @@ TEST(FleetCoordinator, ASilentPeersClaimsPersistUntilTheTtl) {
   EXPECT_TRUE(r1.coordinator->claimedByOthers(now).empty());
 }
 
-TEST(FleetCoordinator, IdleRobotsTakeOverTheLongestSilentClaimFirst) {
-  const FleetParams params;
-  SimRobot r1(1, 0.0, 0.0, params), r2(2, 10.0, 0.0, params),
-      r3(3, 20.0, 0.0, params), r4(4, 30.0, 0.0, params);
-  r1.known = {cluster(11, 1, 2.0)};
-  r2.known = {cluster(21, 2, 12.0)};
-  r3.known = {cluster(31, 3, 22.0)};
-  r4.known = {cluster(41, 4, 32.0)};
-  Radio radio{{&r1, &r2, &r3, &r4}};
-  double now = 0.0;
-  radio.runUntil(now, 5.0);
-  ASSERT_EQ(r4.front(), 41u);
-  // Robot 4 falls silent first, robot 3 two seconds later.
-  for (const int other : {1, 2, 3}) radio.cut(4, other);
-  radio.runUntil(now, 7.0);
-  for (const int other : {1, 2}) radio.cut(3, other);
-  radio.runUntil(now, 15.0);
-
-  // Robots 1 and 2 finish their bundles with nothing left to explore.
-  r1.known.clear();
-  r2.known.clear();
-  r1.coordinator->requestAuction();
-  r2.coordinator->requestAuction();
-  const std::size_t first = radio.awards.size();
-  radio.runUntil(now, 22.0);
-  ASSERT_GT(radio.awards.size(), first);
-  bool released_four = false;
-  for (std::size_t i = first; i < radio.awards.size(); ++i) {
-    const auto& ids = radio.awards[i].second.released_robot_ids;
-    released_four |= std::find(ids.begin(), ids.end(), 4) != ids.end();
-  }
-  EXPECT_TRUE(released_four);
-  EXPECT_TRUE(r1.front() == 41u || r2.front() == 41u);
-  // Robot 3's claim, younger, stays.
-  const std::vector<ClusterId> held = idsOf(r1.coordinator->claimedByOthers(now));
-  EXPECT_TRUE(std::find(held.begin(), held.end(), 31u) != held.end());
-}
-
-TEST(FleetCoordinator, ARobotAloneTakesOverTheLongestSilentClaimFirst) {
-  const FleetParams params;
-  SimRobot r1(1, 0.0, 0.0, params), r2(2, 10.0, 0.0, params),
-      r3(3, 20.0, 0.0, params);
-  r1.known = {cluster(11, 1, 2.0)};
-  r2.known = {cluster(21, 2, 12.0)};
-  r3.known = {cluster(31, 3, 22.0)};
-  Radio radio{{&r1, &r2, &r3}};
-  double now = 0.0;
-  radio.runUntil(now, 5.0);
-  radio.cut(3, 1);
-  radio.cut(3, 2);
-  radio.runUntil(now, 7.0);
-  radio.cut(2, 1);
-  radio.runUntil(now, 20.0);
-  ASSERT_EQ(r1.coordinator->group(now), std::vector<int>{1});
-  EXPECT_EQ(r1.coordinator->takeOverOldestClaim(now), 3);
-  EXPECT_EQ(r1.coordinator->takeOverOldestClaim(now), 2);
-  EXPECT_EQ(r1.coordinator->takeOverOldestClaim(now), -1);
-  EXPECT_TRUE(r1.coordinator->claimedByOthers(now).empty());
-}
-
 TEST(FleetCoordinator, WithoutATransformARobotIsAloneAndJoinsWhenOneAppears) {
   const FleetParams params;
   SimRobot r1(1, 0.0, 0.0, params), r2(2, 20.0, 0.0, params);
@@ -776,50 +716,6 @@ TourBidData emptyBid(int robot_id) {
   bid.robot_id = robot_id;
   bid.auctioneer_id = robot_id;
   return bid;
-}
-
-// §3.5: the request is answered by an award of the auctioneer asked, even
-// when the award of the round the robot first bid in was lost.
-TEST(FleetCoordinator, ARequestIsAnsweredByALaterAwardWhenTheFirstIsLost) {
-  FleetCoordinator coordinator(2, FleetParams{}, 0.2);
-  coordinator.requestAuction();
-  coordinator.onAward(makeCall(1, 100, 0.0), 0.0);
-  ASSERT_TRUE(coordinator.tick(0.0, noClusters, nullptr, nullptr).bid);
-  // Round 100's award is lost.
-  coordinator.onAward(makeCall(1, 101, 2.0), 2.0);
-  const mgg::FleetTickOutput out =
-      coordinator.tick(2.0, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(out.bid.has_value());
-  EXPECT_TRUE(out.bid->request_auction);
-  EXPECT_TRUE(coordinator.awaitingAuction());
-  EXPECT_FALSE(coordinator.requestAnswered());
-  // The award echoes the seq of the bid it collected from this robot.
-  coordinator.onAward(
-      makeAward(1, 101, 3.0, {mgg::RobotBundle{2, {}, 0.0, out.bid->seq}}, {}),
-      3.0);
-  EXPECT_FALSE(coordinator.awaitingAuction());
-  EXPECT_TRUE(coordinator.requestAnswered());
-}
-
-// The auctioneer asked falls silent: the request goes to the next one, here
-// this robot, whose award answers it.
-TEST(FleetCoordinator, ARequestFollowsTheAuctioneerWhenItChanges) {
-  const FleetParams params;
-  FleetCoordinator coordinator(2, params, 0.2);
-  coordinator.onBid(emptyBid(3), 0.0);
-  coordinator.requestAuction();
-  coordinator.onAward(makeCall(1, 100, 0.0), 0.0);
-  ASSERT_TRUE(coordinator.tick(0.0, noClusters, nullptr, nullptr).bid);
-  for (double now = 0.1; now < 12.0; now += 0.1) {
-    coordinator.onBid(emptyBid(3), now);  // robot 1 is not heard again
-    coordinator.tick(now, noClusters, nullptr, nullptr);
-    if (now < params.peer_timeout_s) {
-      EXPECT_TRUE(coordinator.awaitingAuction()) << "at " << now;
-    }
-  }
-  EXPECT_EQ(coordinator.auctioneer(12.0), 2);
-  EXPECT_FALSE(coordinator.awaitingAuction());
-  EXPECT_TRUE(coordinator.requestAnswered());
 }
 
 /// A well-formed bid from `robot_id` standing at (x, 0) that knows `known`
@@ -1344,16 +1240,6 @@ TEST(FleetCoordinator, ADelayedBidDoesNotUndoAnOperatorRelease) {
             std::vector<ClusterId>{22});
 }
 
-// The same for a robot alone taking the oldest silent claim over.
-TEST(FleetCoordinator, ADelayedBidDoesNotUndoATakeOver) {
-  FleetCoordinator coordinator(1, FleetParams{}, 0.2);
-  coordinator.onBid(claimOf2(0.0, {21}), 0.0);
-  ASSERT_EQ(coordinator.group(20.0), std::vector<int>{1});
-  ASSERT_EQ(coordinator.takeOverOldestClaim(20.0), 2);
-  coordinator.onBid(claimOf2(1.0, {21}), 21.0);
-  EXPECT_TRUE(coordinator.claimedByOthers(21.0).empty());
-}
-
 // And for the take-over an auction makes for an idle bidder (§4 release 2):
 // robot 1, idle, gets robot 2's cluster; robot 2's delayed bid must not
 // leave it claimed by robot 2 as well.
@@ -1496,7 +1382,6 @@ TEST(FleetCoordinator, WhileLeavingNeitherCallsNorAwardsRestoreAnAward) {
   peer.robot_id = 1;
   robot.onBid(peer, 0.0);
   robot.tick(0.0, noClusters, euclid, nullptr);
-  robot.requestAuction();
   robot.leave(0.1);
   robot.onAward(makeCall(1, 42, 0.2), 0.2);
   robot.onAward(makeAward(1, 42, 0.3, {{2, {77}}},
@@ -1509,21 +1394,7 @@ TEST(FleetCoordinator, WhileLeavingNeitherCallsNorAwardsRestoreAnAward) {
     }
     EXPECT_FALSE(robot.hasAward());
     EXPECT_TRUE(robot.bundle().empty());
-    EXPECT_FALSE(robot.awaitingAuction());
   }
-}
-
-TEST(FleetCoordinator, RequestingAnAuctionWhileLeavingDoesNothing) {
-  FleetCoordinator robot(2, FleetParams{}, 0.2);
-  robot.leave(0.0);
-  robot.requestAuction();
-  EXPECT_FALSE(robot.awaitingAuction());
-  EXPECT_FALSE(robot.requestAnswered());
-  const auto out = robot.tick(0.1, noClusters, euclid, nullptr);
-  ASSERT_TRUE(out.bid);
-  EXPECT_TRUE(out.bid->leaving);
-  EXPECT_FALSE(out.bid->request_auction);
-  EXPECT_FALSE(out.award);
 }
 
 TEST(FleetCoordinator, ARejoinerAnswersTheNextCallAndIsNamedInItsAward) {
@@ -1691,40 +1562,6 @@ TEST(FleetCoordinator, AnAwardCannotResurrectTheClaimOfAPeerKnownToHaveLeft) {
 
 }  // namespace
 
-TEST(FleetCoordinator, AnOmittedBidderKeepsRequestingUntilNamedInAnAward) {
-  FleetCoordinator leader(1, FleetParams{}, 0.2), follower(2, FleetParams{}, 0.2);
-  leader.onBid(emptyBid(2), 0.0);
-  follower.onBid(emptyBid(1), 0.0);
-  leader.tick(0.0, noClusters, nullptr, nullptr);  // call lost
-  follower.requestAuction();
-  auto reply = follower.tick(0.1, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(reply.bid);
-  leader.onBid(*reply.bid, 0.1);  // not an answer to the current call
-  auto out = leader.tick(1.1, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(out.award);
-  ASSERT_EQ(out.award->bundleOf(2), nullptr);
-  follower.onAward(*out.award, 1.1);
-  EXPECT_FALSE(follower.requestAnswered());
-  EXPECT_TRUE(follower.awaitingAuction());
-  reply = follower.tick(3.2, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(reply.bid);
-  EXPECT_TRUE(reply.bid->request_auction);
-  leader.onBid(*reply.bid, 3.2);
-  out = leader.tick(3.2, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(out.award && out.award->call);
-  follower.onAward(*out.award, 3.2);
-  reply = follower.tick(3.3, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(reply.bid);
-  leader.onBid(*reply.bid, 3.3);
-  out = leader.tick(4.3, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(out.award && !out.award->call);
-  ASSERT_NE(out.award->bundleOf(1), nullptr);
-  ASSERT_NE(out.award->bundleOf(2), nullptr);
-  EXPECT_TRUE(out.award->bundleOf(2)->clusters.empty());
-  follower.onAward(*out.award, 4.3);
-  EXPECT_TRUE(follower.requestAnswered());
-}
-
 TEST(FleetCoordinator, ReleaseClaimsRejectsOwnAndUnknownIdsWithoutChangingAssignment) {
   FleetCoordinator coordinator(1, FleetParams{}, 0.2);
   const auto version = coordinator.assignmentVersion();
@@ -1733,205 +1570,6 @@ TEST(FleetCoordinator, ReleaseClaimsRejectsOwnAndUnknownIdsWithoutChangingAssign
   EXPECT_EQ(coordinator.assignmentVersion(), version);
   coordinator.onBid(emptyBid(2), 0.0);
   EXPECT_TRUE(coordinator.releaseClaims(2, 0.0));
-}
-
-// A request that reaches the auctioneer mid-collection makes its sender a
-// holder in that round, not a bidder. Its claim is on a cluster it reported
-// explored, so the holder entry is empty; that entry does not answer the
-// request. The award of a round it bid in does.
-TEST(FleetCoordinator, AnEmptyHolderEntryDoesNotAnswerARequest) {
-  const FleetParams params;
-  SimRobot r1(1, 0.0, 0.0, params), r2(2, 20.0, 0.0, params);
-  r1.known = {cluster(11, 1, 2.0)};
-  r2.known = {cluster(21, 2, 18.0)};
-  Radio radio{{&r1, &r2}};
-  double now = 0.0;
-  radio.runUntil(now, 5.0);
-  ASSERT_EQ(r2.front(), 21u);
-
-  // Robot 2 explores its cluster and asks for more. Robot 1 finds a new
-  // cluster and calls an auction, but robot 2 misses the call.
-  r2.known.clear();
-  r2.explored = {21};
-  r2.coordinator->requestAuction();
-  r1.known.push_back(cluster(12, 1, 6.0));
-  now += 2.5;
-  mgg::FleetTickOutput out =
-      r1.coordinator->tick(now, [&r1] { return r1.ownBid(); }, euclid, nullptr);
-  ASSERT_TRUE(out.award && out.award->call);
-  if (out.bid) r2.coordinator->onBid(*out.bid, now);
-  const mgg::FleetTickOutput request = r2.coordinator->tick(
-      now + 0.05, [&r2] { return r2.ownBid(); }, euclid, nullptr);
-  ASSERT_TRUE(request.bid);
-  ASSERT_EQ(request.bid->auction_id, 0u);
-  ASSERT_TRUE(request.bid->request_auction);
-  ASSERT_EQ(request.bid->bundle, std::vector<ClusterId>{21});
-  r1.coordinator->onBid(*request.bid, now + 0.05);
-  now += 1.0;
-  out = r1.coordinator->tick(now, [&r1] { return r1.ownBid(); }, euclid,
-                             nullptr);
-  ASSERT_TRUE(out.award && !out.award->call);
-  const mgg::RobotBundle* held = out.award->bundleOf(2);
-  ASSERT_NE(held, nullptr);
-  EXPECT_TRUE(held->clusters.empty());
-  r2.coordinator->onAward(*out.award, now);
-  EXPECT_FALSE(r2.coordinator->requestAnswered());
-  EXPECT_TRUE(r2.coordinator->awaitingAuction());
-
-  // Its next bid still asks; it bids in the round that follows, and that
-  // round's award answers it.
-  radio.runUntil(now, now + 6.0);
-  EXPECT_TRUE(r2.coordinator->requestAnswered());
-  EXPECT_TRUE(r2.coordinator->bundle().empty());
-}
-
-// Review r0 I-1: auction IDs are reused by a restarted auctioneer, so they
-// cannot tell which round answers a request. The award of a round bid in
-// before the request, delayed past the request and a new call reusing its
-// ID, echoes an older bid's seq and does not answer it.
-TEST(FleetCoordinator, ADelayedAwardOfARoundBeforeTheRequestDoesNotAnswerIt) {
-  FleetCoordinator coordinator(2, FleetParams{}, 0.2);
-  coordinator.onAward(makeCall(1, 7, 10.0), 10.0);
-  const mgg::FleetTickOutput before =
-      coordinator.tick(10.0, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(before.bid);
-  ASSERT_EQ(before.bid->auction_id, 7u);
-  ASSERT_FALSE(before.bid->request_auction);
-  // Round 7's award, stamped 11, is delayed. The robot then asks.
-  coordinator.requestAuction();
-  const mgg::FleetTickOutput request =
-      coordinator.tick(10.5, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(request.bid);
-  ASSERT_TRUE(request.bid->request_auction);
-  // The auctioneer restarted and calls auction 7 again; the robot answers.
-  coordinator.onAward(makeCall(1, 7, 12.0), 12.0);
-  const mgg::FleetTickOutput answer =
-      coordinator.tick(12.0, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(answer.bid);
-  ASSERT_EQ(answer.bid->auction_id, 7u);
-  coordinator.onAward(
-      makeAward(1, 7, 11.0, {mgg::RobotBundle{2, {}, 0.0, before.bid->seq}},
-                {}),
-      12.1);
-  EXPECT_FALSE(coordinator.requestAnswered());
-  EXPECT_TRUE(coordinator.awaitingAuction());
-  coordinator.onAward(
-      makeAward(1, 7, 13.0, {mgg::RobotBundle{2, {}, 0.0, answer.bid->seq}},
-                {}),
-      13.0);
-  EXPECT_TRUE(coordinator.requestAnswered());
-}
-
-// Review r0 M-1: an answer to the call that reaches the auctioneer after
-// the deadline is not collected. The robot is a holder in that round, with
-// no bid seq, and its empty holder entry does not answer the request.
-TEST(FleetCoordinator, ALateAnswerLeavesAHolderEntryThatDoesNotAnswerTheRequest) {
-  const FleetParams params;
-  SimRobot r1(1, 0.0, 0.0, params), r2(2, 20.0, 0.0, params);
-  r1.known = {cluster(11, 1, 2.0)};
-  r2.known = {cluster(21, 2, 18.0)};
-  Radio radio{{&r1, &r2}};
-  double now = 0.0;
-  radio.runUntil(now, 5.0);
-  ASSERT_EQ(r2.front(), 21u);
-
-  // Robot 2 explores its cluster and asks for more; robot 1 finds a new
-  // cluster and calls. Robot 2 hears the call, but its answer is late.
-  r2.known.clear();
-  r2.explored = {21};
-  r2.coordinator->requestAuction();
-  r1.known.push_back(cluster(12, 1, 6.0));
-  now += 2.5;
-  mgg::FleetTickOutput out =
-      r1.coordinator->tick(now, [&r1] { return r1.ownBid(); }, euclid, nullptr);
-  ASSERT_TRUE(out.award && out.award->call);
-  if (out.bid) r2.coordinator->onBid(*out.bid, now);
-  r2.coordinator->onAward(*out.award, now);
-  const mgg::FleetTickOutput answer = r2.coordinator->tick(
-      now + 0.05, [&r2] { return r2.ownBid(); }, euclid, nullptr);
-  ASSERT_TRUE(answer.bid);
-  ASSERT_EQ(answer.bid->auction_id, out.award->auction_id);
-  ASSERT_TRUE(answer.bid->request_auction);
-  r1.coordinator->onBid(*answer.bid, now + params.bid_deadline_s + 0.05);
-  now += params.bid_deadline_s + 0.1;
-  out = r1.coordinator->tick(now, [&r1] { return r1.ownBid(); }, euclid,
-                             nullptr);
-  ASSERT_TRUE(out.award && !out.award->call);
-  const mgg::RobotBundle* held = out.award->bundleOf(2);
-  ASSERT_NE(held, nullptr);
-  EXPECT_TRUE(held->clusters.empty());
-  EXPECT_EQ(held->bid_seq, 0u);
-  EXPECT_NE(out.award->bundleOf(1)->bid_seq, 0u);
-  r2.coordinator->onAward(*out.award, now);
-  EXPECT_FALSE(r2.coordinator->requestAnswered());
-  EXPECT_TRUE(r2.coordinator->awaitingAuction());
-
-  // A later round collects its bid on time and answers it.
-  const std::size_t first = radio.awards.size();
-  radio.runUntil(now, now + 6.0);
-  EXPECT_TRUE(r2.coordinator->requestAnswered());
-  bool collected = false;
-  for (std::size_t i = first; i < radio.awards.size(); ++i) {
-    const mgg::RobotBundle* bundle = radio.awards[i].second.bundleOf(2);
-    collected |= bundle != nullptr && bundle->bid_seq != 0;
-  }
-  EXPECT_TRUE(collected);
-}
-
-// After a clock rollback the request is sent again, and only an award that
-// collected a bid sent since answers it: the rounds before the reset are
-// forgotten with the rest of the round state.
-TEST(FleetCoordinator, AfterAClockRollbackARequestIsSentAgain) {
-  FleetCoordinator coordinator(2, FleetParams{}, 0.2);
-  coordinator.onAward(makeCall(1, 100, 100.0), 100.0);
-  coordinator.requestAuction();
-  const mgg::FleetTickOutput first =
-      coordinator.tick(100.0, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(first.bid);
-  ASSERT_TRUE(first.bid->request_auction);
-  // The clock goes back: the request goes out again at once.
-  const mgg::FleetTickOutput again =
-      coordinator.tick(5.0, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(again.bid);
-  EXPECT_TRUE(again.bid->request_auction);
-  EXPECT_GT(again.bid->seq, first.bid->seq);
-  // An award collecting the bid sent before the reset does not answer it.
-  coordinator.onAward(
-      makeAward(1, 100, 6.0, {mgg::RobotBundle{2, {}, 0.0, first.bid->seq}},
-                {}),
-      6.0);
-  EXPECT_FALSE(coordinator.requestAnswered());
-  EXPECT_TRUE(coordinator.awaitingAuction());
-  coordinator.onAward(
-      makeAward(1, 101, 7.0, {mgg::RobotBundle{2, {}, 0.0, again.bid->seq}},
-                {}),
-      7.0);
-  EXPECT_TRUE(coordinator.requestAnswered());
-}
-
-// Review r1 R1-I1: a restarted requester must not take an acknowledgement
-// from its previous lifetime for one of its new request. Bid seqs start
-// from the wall clock, so the new lifetime's bids are newer than any bid
-// the old one sent (bid_seq 42 here).
-TEST(FleetCoordinator, ARestartedRequesterIgnoresAnAwardOfItsPreviousLifetime) {
-  FleetCoordinator restarted(2, FleetParams{}, 0.2);
-  restarted.requestAuction();
-  restarted.onAward(makeCall(1, 8, 12.0), 12.0);
-  const mgg::FleetTickOutput answer =
-      restarted.tick(12.0, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(answer.bid);
-  ASSERT_TRUE(answer.bid->request_auction);
-  EXPECT_GT(answer.bid->seq, 42u);
-  // The previous lifetime's award of auction 7, delayed.
-  restarted.onAward(
-      makeAward(1, 7, 11.0, {mgg::RobotBundle{2, {}, 0.0, 42}}, {}), 12.1);
-  EXPECT_FALSE(restarted.requestAnswered());
-  EXPECT_TRUE(restarted.awaitingAuction());
-  restarted.onAward(
-      makeAward(1, 8, 13.0, {mgg::RobotBundle{2, {}, 0.0, answer.bid->seq}},
-                {}),
-      13.0);
-  EXPECT_TRUE(restarted.requestAnswered());
 }
 
 // Production seeds bid seqs with the wall clock in microseconds since the
@@ -1946,35 +1584,4 @@ TEST(FleetCoordinator, BidSeqsStartFromTheWallClock) {
       coordinator.tick(0.0, noClusters, nullptr, nullptr);
   ASSERT_TRUE(out.bid);
   EXPECT_GT(out.bid->seq, before);
-}
-
-// The same with injected seeds: the previous lifetime really sent bid 42 in
-// auction 7; the requester restarts with a later seed.
-TEST(FleetCoordinator, ARequesterRestartedWithALaterSeedIgnoresItsOldAward) {
-  mgg::FleetTickOutput old_bid;
-  {
-    FleetCoordinator previous(2, FleetParams{}, 0.2, /*seq_seed=*/41);
-    previous.onAward(makeCall(1, 7, 10.0), 10.0);
-    old_bid = previous.tick(10.0, noClusters, nullptr, nullptr);
-    ASSERT_TRUE(old_bid.bid);
-    ASSERT_EQ(old_bid.bid->seq, 42u);
-  }
-  FleetCoordinator restarted(2, FleetParams{}, 0.2, /*seq_seed=*/1000);
-  restarted.requestAuction();
-  restarted.onAward(makeCall(1, 8, 12.0), 12.0);
-  const mgg::FleetTickOutput answer =
-      restarted.tick(12.0, noClusters, nullptr, nullptr);
-  ASSERT_TRUE(answer.bid);
-  EXPECT_EQ(answer.bid->seq, 1001u);
-  restarted.onAward(
-      makeAward(1, 7, 11.0,
-                {mgg::RobotBundle{2, {}, 0.0, old_bid.bid->seq}}, {}),
-      12.1);
-  EXPECT_FALSE(restarted.requestAnswered());
-  EXPECT_TRUE(restarted.awaitingAuction());
-  restarted.onAward(
-      makeAward(1, 8, 13.0, {mgg::RobotBundle{2, {}, 0.0, answer.bid->seq}},
-                {}),
-      13.0);
-  EXPECT_TRUE(restarted.requestAnswered());
 }

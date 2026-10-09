@@ -103,8 +103,8 @@ class FleetCoordinator {
   /// from that auctioneer (a replayed or overtaken one is stale). A
   /// restarted auctioneer reuses auction IDs but not stamps.
   void onAward(const TourAwardData& award, double now_s);
-  /// One step. Returns this robot's bid when an auction was called, every
-  /// fleet.auction_interval_s, and at once when it requests an auction; as
+  /// One step. Returns this robot's bid when an auction was called and every
+  /// fleet.auction_interval_s; as
   /// auctioneer, a call when one is due and the award once the bid deadline
   /// has passed (applied here too). `own_bid` is called only for a bid; it
   /// is required: without it the step sends and does nothing, and says so
@@ -113,26 +113,10 @@ class FleetCoordinator {
                        const CostEstimateFn& estimate,
                        const ExploredFn& explored);
 
-  /// §3.5: this robot's bundle is done; its bids ask for an auction. An
-  /// award from the auctioneer asked answers it only if the bid it collected
-  /// from this robot (RobotBundle::bid_seq) is the first one sent with the
-  /// request or newer, even with an empty bundle; a holder's entry, or one
-  /// collecting an older bid, does not. When the auctioneer changes first,
-  /// or the clock goes back, the request goes out again.
-  void requestAuction();
-  /// A request is out and no award has answered it yet.
-  bool awaitingAuction() const { return requested_ && !answered_; }
-  /// The auctioneer answered the request with an award that left this robot
-  /// nothing.
-  bool requestAnswered() const { return requested_ && answered_; }
   /// §4 release 3, on the auctioneer only: `robot_id`'s claims are released
   /// here and forwarded in the next award. False for this robot's own ID,
   /// an ID never heard or named by an award, or when not the auctioneer.
   bool releaseClaims(int robot_id, double now_s);
-  /// §3.5 and §4 release 2 for a robot alone: the claim of the robot silent
-  /// longest is released so this robot may take its clusters over. Returns
-  /// that robot's ID, or -1 when no silent robot holds one.
-  int takeOverOldestClaim(double now_s);
 
   /// Drop the local award and stop bidding/auctioneering until rejoin().
   /// Announce the exit on the next tick and every auction interval, using
@@ -190,7 +174,7 @@ class FleetCoordinator {
   /// so a silent robot counts as just heard once and then ages normally, and
   /// the next bid, award or call waits at most one interval or deadline. The
   /// rounds applied and answered are forgotten, as their stamps are of the
-  /// old clock, a pending request is sent again, and a claim's source stamp
+  /// old clock, and a claim's source stamp
   /// in the future becomes `now_s`, as do leave/normal bid order stamps
   /// (their seqs are kept). Called first by every member that takes
   /// the time.
@@ -265,14 +249,6 @@ class FleetCoordinator {
   std::set<ClusterId> own_cluster_ids_;
   std::size_t broadcast_explored_turn_ = 0;
   std::size_t collected_explored_turn_ = 0;
-  bool requested_ = false;
-  bool request_sent_ = false;
-  bool answered_ = false;
-  // The auctioneer the request went to, and the seq of the first bid that
-  // carried it there: an award answers the request only if the bid it
-  // collected from this robot is that one or newer.
-  int request_auctioneer_ = -1;
-  std::uint64_t request_seq_ = 0;
 
   // Auctioneering.
   std::optional<Collection> collecting_;

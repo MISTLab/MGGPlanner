@@ -32,23 +32,6 @@ Eigen::Vector3d centerOf(const VoxelKey& key, double resolution) {
                        Eigen::Vector3d::Constant(0.5));
 }
 
-std::vector<Eigen::AlignedBox3d> dirtyRegions(const MapChange& change,
-                                              double halo_m) {
-  if (change.everything) {
-    const double inf = std::numeric_limits<double>::infinity();
-    return {Eigen::AlignedBox3d(Eigen::Vector3d::Constant(-inf),
-                                Eigen::Vector3d::Constant(inf))};
-  }
-  const Eigen::Vector3d halo =
-      Eigen::Vector3d::Constant(std::isfinite(halo_m) && halo_m > 0 ? halo_m
-                                                                    : 0.0);
-  std::vector<Eigen::AlignedBox3d> regions;
-  regions.reserve(change.boxes.size());
-  for (const auto& box : change.boxes)
-    regions.emplace_back(box.min() - halo, box.max() + halo);
-  return regions;
-}
-
 bool changeReaches(const MapChange& change,
                    const Eigen::AlignedBox3d& dependency) {
   if (change.everything) return true;

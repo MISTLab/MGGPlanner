@@ -250,59 +250,6 @@ TEST(PathTurnCheck, SharpTurnOnTheRampIsRefused) {
   for (Vertex* v : from_ramp) delete v;
 }
 
-TEST(PathTurnCheck, SelectionTurnsOnLevelGroundRatherThanOnTheRamp) {
-  GraphManager ground;
-  addRampLattice(ground);
-  // A trunk from the level ground up the ramp's axis. Branch A leaves it
-  // across the ramp from x = 1.6; branch B carries on to the level top and
-  // turns there.
-  GraphManager graph;
-  const auto trunk = rampPath(line({-1.2, 0.0}, {0.4, 0.0}, 8), 0.0);
-  const auto a = rampPath(line({1.6, 0.4}, {0.0, 0.4}, 5), 0.0, 8);
-  const auto b_axis = rampPath(line({2.0, 0.0}, {0.4, 0.0}, 5), 0.0, 13);
-  const auto b_top = rampPath(line({3.6, 0.4}, {0.0, 0.4}, 5), 0.0, 18);
-  const auto chain = [&graph](Vertex* from, const std::vector<Vertex*>& to) {
-    for (Vertex* v : to) {
-      graph.addVertex(v);
-      graph.addEdge(v, from, (v->state - from->state).head<3>().norm());
-      from = v;
-    }
-  };
-  graph.addVertex(trunk.front());
-  chain(trunk.front(), std::vector<Vertex*>(trunk.begin() + 1, trunk.end()));
-  chain(trunk.back(), a);
-  chain(trunk.back(), b_axis);
-  chain(b_axis.back(), b_top);
-  a.back()->vol_gain.gain = 100.0;
-  b_top.back()->vol_gain.gain = 50.0;
-
-  mgg::PlanningParams planning;
-  planning.path_length_penalty = 0.0;
-  planning.path_direction_penalty = 0.0;
-  mgg::EdgeInclinations flat;
-  const auto unchecked =
-      mgg::selectBestPath(graph, planning, robot(), flat, 0.2, 0.0);
-  EXPECT_EQ(unchecked.best_path_id, a.back()->id);
-
-  PathTurnCheck check(ground, robot());
-  const auto r = mgg::selectBestPath(graph, planning, robot(), flat, 0.2, 0.0,
-                                     {}, 0.0, nullptr, std::ref(check));
-  EXPECT_EQ(r.best_path_id, b_top.back()->id);
-  EXPECT_EQ(r.paths_with_sharp_turns, 1);
-  EXPECT_FALSE(r.sharp_turn_fallback);
-  EXPECT_EQ(check.refused_on_slope, 1);
-
-  // With nothing to gain on level ground, the ramp turn is still taken
-  // rather than no path at all, and flagged.
-  b_top.back()->vol_gain.gain = 0.0;
-  const auto fallback = mgg::selectBestPath(
-      graph, planning, robot(), flat, 0.2, 0.0, {}, 0.0, nullptr,
-      std::ref(check));
-  EXPECT_EQ(fallback.best_path_id, a.back()->id);
-  EXPECT_TRUE(fallback.sharp_turn_fallback);
-  EXPECT_EQ(fallback.paths_with_sharp_turns, 1);
-}
-
 /// Flat ground with walls, 0 to 2 m tall, standing on the map's 0.2 m cells.
 /// Only what turnClear asks is answered: cell centres, and whether a column
 /// of a cell is occupied.
@@ -758,93 +705,6 @@ TEST(ChooseTurnCompliantRoute, RouteHomeTurnsOnLevelGroundRatherThanOnTheRamp) {
   EXPECT_EQ(route, shortest);
 }
 
-/// A corridor 0.8 m wide along +x, x in [-1, 4.4], opening into a room
-/// beyond; halfway along, at x in [1.6, 2.4], a passage leaves it to +y.
-bool corridorWall(double x, double y) {
-  if (x < -1.0 || x > 4.4 || std::abs(y) < 0.4 || std::abs(y) > 1.2) {
-    return false;
-  }
-  return !(y > 0.0 && x > 1.6 && x < 2.4);
-}
-
-TEST(PathTurnCheck, TurnWithoutRoomIsAvoidedWhenThereIsAnother) {
-  // On level ground: branch A turns into the side passage, where the
-  // corridor's far wall is 0.4 m away; branch B turns in the room.
-  GraphManager graph;
-  const auto trunk = rampPath(line({-2.4, 0.0}, {0.4, 0.0}, 12), 0.0);
-  for (Vertex* v : trunk) v->state.z() = 0.5;
-  const auto a = rampPath(line({2.0, 0.4}, {0.0, 0.4}, 5), 0.0, 12);
-  const auto b_axis = rampPath(line({2.4, 0.0}, {0.4, 0.0}, 8), 0.0, 17);
-  const auto b_room = rampPath(line({5.2, 0.4}, {0.0, 0.4}, 5), 0.0, 25);
-  for (const auto* part : {&a, &b_axis, &b_room}) {
-    for (Vertex* v : *part) v->state.z() = 0.5;
-  }
-  const auto chain = [&graph](Vertex* from, const std::vector<Vertex*>& to) {
-    for (Vertex* v : to) {
-      graph.addVertex(v);
-      graph.addEdge(v, from, (v->state - from->state).head<3>().norm());
-      from = v;
-    }
-  };
-  graph.addVertex(trunk.front());
-  chain(trunk.front(), std::vector<Vertex*>(trunk.begin() + 1, trunk.end()));
-  chain(trunk.back(), a);
-  chain(trunk.back(), b_axis);
-  chain(b_axis.back(), b_room);
-  a.back()->vol_gain.gain = 100.0;
-  b_room.back()->vol_gain.gain = 50.0;
-
-  const Walls map(corridorWall);
-  const RobotParams bot = robot();
-  const auto room = [&map, &bot](const StateVec& pose) {
-    return mgg::turnClear(map, bot, pose);
-  };
-  mgg::PlanningParams planning;
-  planning.path_length_penalty = 0.0;
-  planning.path_direction_penalty = 0.0;
-  mgg::EdgeInclinations flat;
-
-  // Level ground: without room to check, the richer branch A wins.
-  PathTurnCheck slope_only(graph, bot);
-  EXPECT_EQ(mgg::selectBestPath(graph, planning, bot, flat, 0.2, 0.0, {}, 0.0,
-                                nullptr, std::ref(slope_only))
-                .best_path_id,
-            a.back()->id);
-
-  PathTurnCheck check(graph, bot, room);
-  const auto r = mgg::selectBestPath(graph, planning, bot, flat, 0.2, 0.0, {},
-                                     0.0, nullptr, std::ref(check));
-  EXPECT_EQ(r.best_path_id, b_room.back()->id);
-  EXPECT_EQ(r.paths_with_sharp_turns, 1);
-  EXPECT_FALSE(r.sharp_turn_fallback);
-  EXPECT_EQ(check.refused_without_room, 1);
-  EXPECT_EQ(check.refused_on_slope, 0);
-
-  // With nothing to gain in the room, the corridor turn is still taken.
-  b_room.back()->vol_gain.gain = 0.0;
-  const auto fallback = mgg::selectBestPath(
-      graph, planning, bot, flat, 0.2, 0.0, {}, 0.0, nullptr, std::ref(check));
-  EXPECT_EQ(fallback.best_path_id, a.back()->id);
-  EXPECT_TRUE(fallback.sharp_turn_fallback);
-  EXPECT_FALSE(fallback.detour_searched);
-
-  // Searching for a way round finds none either: every way into the side
-  // passage turns where the corridor leaves no room. The search ran to
-  // completion, which the planner reports apart from a capped one.
-  const mgg::SharpTurnAllowedFn allowed = [&check](const Vertex& v) {
-    return check.sharpTurnAllowedAt(v.state.head<3>());
-  };
-  const auto searched =
-      mgg::selectBestPath(graph, planning, bot, flat, 0.2, 0.0, {}, 0.0,
-                          nullptr, std::ref(check), allowed);
-  EXPECT_EQ(searched.best_path_id, a.back()->id);
-  EXPECT_TRUE(searched.sharp_turn_fallback);
-  EXPECT_TRUE(searched.detour_searched);
-  EXPECT_FALSE(searched.detour_search_capped);
-  EXPECT_GT(searched.detour_states_expanded, 0);
-  EXPECT_EQ(searched.detour_routes_found, 0);
-}
-
 TEST(PathTurnCheck, ShortcutMakesNoTurnTheChosenPathDidNotHave) {
   // Review r0, P1 1: segment headings of 0, 30, 60 and 90 degrees, one
   // metre each, over the 16 degree ramp. Each turn is 30 degrees, so the
@@ -866,17 +726,10 @@ TEST(PathTurnCheck, ShortcutMakesNoTurnTheChosenPathDidNotHave) {
   }
   branch.back()->vol_gain.gain = 100.0;
   PathTurnCheck check(ground, robot());
-  mgg::PlanningParams planning;
-  mgg::EdgeInclinations flat;
-  const auto sel = mgg::selectBestPath(graph, planning, robot(), flat, 0.2,
-                                       0.0, {}, 0.0, nullptr,
-                                       std::ref(check));
-  ASSERT_EQ(sel.best_path_id, branch.back()->id);
-  ASSERT_FALSE(sel.sharp_turn_fallback);
 
   // The planner's shortcut, with only leaps over one point free.
   mgg::PathType points;
-  for (const Vertex* v : sel.best_path) points.push_back(v->state.head<3>());
+  for (const Vertex* v : branch) points.push_back(v->state.head<3>());
   const auto index = [&points](const Eigen::Vector3d& p) {
     return std::find(points.begin(), points.end(), p) - points.begin();
   };
@@ -897,72 +750,6 @@ TEST(PathTurnCheck, ShortcutMakesNoTurnTheChosenPathDidNotHave) {
   EXPECT_LT(kept.size(), points.size());  // it still shortcuts where it can
   EXPECT_EQ(kept.front(), points.front());
   EXPECT_EQ(kept.back(), points.back());
-}
-
-TEST(PathTurnCheck, LongerRouteToTheSameFrontierWinsOverATurnOnTheRamp) {
-  // Review r0, P1 2. The frontier F lies up the ramp to the left. The short
-  // way turns left across the ramp from its axis; the long way carries on
-  // to the level top, turns there, and comes back down onto F. The detour's
-  // vertices carry no gain, so every leaf's shortest path to gain turns on
-  // the ramp.
-  GraphManager ground;
-  addRampLattice(ground);
-  GraphManager graph;
-  const auto trunk = rampPath(line({-1.2, 0.0}, {0.4, 0.0}, 7), 0.0);
-  const auto left = rampPath(line({1.2, 0.4}, {0.0, 0.4}, 4), 0.0, 7);
-  const auto axis = rampPath(line({1.6, 0.0}, {0.4, 0.0}, 6), 0.0, 11);
-  const auto top = rampPath(line({3.6, 0.4}, {0.0, 0.4}, 4), 0.0, 17);
-  const auto back = rampPath(line({3.2, 1.6}, {-0.4, 0.0}, 5), 0.0, 21);
-  const auto chain = [&graph](Vertex* from, const std::vector<Vertex*>& to) {
-    for (Vertex* v : to) {
-      graph.addVertex(v);
-      graph.addEdge(v, from, (v->state - from->state).head<3>().norm());
-      from = v;
-    }
-  };
-  graph.addVertex(trunk.front());
-  chain(trunk.front(), std::vector<Vertex*>(trunk.begin() + 1, trunk.end()));
-  chain(trunk.back(), left);
-  chain(trunk.back(), axis);
-  chain(axis.back(), top);
-  chain(top.back(), back);
-  Vertex* frontier = left.back();  // (1.2, 1.6)
-  graph.addEdge(frontier, back.back(),
-                (frontier->state - back.back()->state).head<3>().norm());
-  frontier->vol_gain.gain = 100.0;
-
-  mgg::PlanningParams planning;
-  planning.path_length_penalty = 0.0;
-  planning.path_direction_penalty = 0.0;
-  mgg::EdgeInclinations flat;
-  PathTurnCheck check(ground, robot());
-  const mgg::SharpTurnAllowedFn allowed = [&check](const Vertex& v) {
-    return check.sharpTurnAllowedAt(v.state.head<3>());
-  };
-
-  // Without the search, the only paths to the frontier's gain turn on the
-  // ramp, and one of them is taken as the fallback.
-  const auto before = mgg::selectBestPath(graph, planning, robot(), flat, 0.2,
-                                          0.0, {}, 0.0, nullptr,
-                                          std::ref(check));
-  EXPECT_TRUE(before.sharp_turn_fallback);
-
-  const auto r = mgg::selectBestPath(graph, planning, robot(), flat, 0.2, 0.0,
-                                     {}, 0.0, nullptr, std::ref(check),
-                                     allowed);
-  EXPECT_FALSE(r.sharp_turn_fallback);
-  EXPECT_TRUE(r.sharp_turn_detour);
-  EXPECT_FALSE(r.detour_search_capped);
-  EXPECT_GT(r.detour_states_expanded, 0);
-  EXPECT_EQ(r.best_path_id, frontier->id);
-  ASSERT_GE(r.best_path.size(), 2u);
-  // The long way round: over the level top, and into F from (1.6, 1.6).
-  EXPECT_NE(std::find(r.best_path.begin(), r.best_path.end(), top.back()),
-            r.best_path.end());
-  EXPECT_EQ(r.best_path[r.best_path.size() - 2], back.back());
-  EXPECT_TRUE(check(r.best_path));
-  // Re-parented along the route it takes.
-  EXPECT_EQ(frontier->parent, back.back());
 }
 
 TEST(FindTurnCompliantRoutes, StopsAtItsBound) {
@@ -1024,37 +811,6 @@ TEST(PathTurnCheck, ArrivalTurningWhereItMayNotLeavesTheSearchLooking) {
   EXPECT_NEAR(routes.to.at(f->id).along.back(), 28.0, 1e-9);
   EXPECT_EQ(routes.arrivals_refused, 1);
   EXPECT_FALSE(routes.capped);
-
-  // Through selection: the full check forbids the same turns (no room at
-  // A), and the long way is taken rather than the fallback. The ground is
-  // level, measured under a lattice laid over it: the five route vertices
-  // alone are too sparse to measure it.
-  GraphManager level;
-  for (int i = -8; i <= 3; ++i) {
-    for (int j = -3; j <= 8; ++j) {
-      level.addVertex(new Vertex(level.generateVertexID(),
-                                 StateVec(0.4 * i, 0.4 * j, 0.5, 0.0)));
-    }
-  }
-  const Eigen::Vector3d at_a = a->state.head<3>();
-  PathTurnCheck check(level, robot(), [at_a](const StateVec& pose) {
-    return (pose.head<3>() - at_a).norm() > 1e-6;
-  });
-  const mgg::SharpTurnAllowedFn allowed = [&check](const Vertex& v) {
-    return check.sharpTurnAllowedAt(v.state.head<3>());
-  };
-  mgg::PlanningParams planning;
-  planning.path_length_penalty = 0.25;
-  planning.path_direction_penalty = 0.0;
-  mgg::EdgeInclinations flat;
-  const auto sel = mgg::selectBestPath(graph, planning, robot(), flat, 0.2,
-                                       0.0, {}, 0.0, nullptr, std::ref(check),
-                                       allowed);
-  EXPECT_NEAR(sel.best_gain, 100 * std::exp(-0.25 * 5.6), 1e-9);
-  EXPECT_NEAR(sel.best_full_gain, 100 * std::exp(-0.25 * 5.6), 1e-9);
-  EXPECT_TRUE(sel.sharp_turn_detour);
-  EXPECT_FALSE(sel.sharp_turn_fallback);
-  EXPECT_EQ(sel.best_path, (std::vector<Vertex*>{r, b, c, f}));
 }
 
 // Review r0, I-2: the turn-compliant search walked edge_map_ and ignored

@@ -24,16 +24,6 @@
 
 namespace mgg {
 
-/// A departure ends at least this far out, past the controller's goal
-/// tolerance and about a robot's length, metres...
-inline constexpr double kDepartureMinM = 0.5;
-/// ...and goes no farther than this.
-inline constexpr double kDepartureMaxM = 2.0;
-/// The most a departure turns in place before it drives, radians (30
-/// degrees), in steps of kDepartureTurnStepRad (5 degrees), nearest first.
-inline constexpr double kDepartureMaxTurnRad = 0.5235987755982988;
-inline constexpr double kDepartureTurnStepRad = 0.08726646259971647;
-
 /// An upright box standing at a pose: `size` x long along `heading`, y
 /// wide, z tall, centred on `center`.
 struct OrientedBox {
@@ -137,58 +127,6 @@ bool reverseExitEdgeAdmissible(
     const StateVec& from, const StateVec& to,
     const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>&
         segment_admissible = {});
-
-/// A way out for a robot boxed in at a pose.
-struct Departure {
-  /// Where the robot stands, at the heading it departs with, then every
-  /// pose out to the first with room to turn; each pose has that heading,
-  /// so a departure back is driven in reverse.
-  std::vector<StateVec> path;
-  bool reverse = false;
-  /// What the robot turns in place before it drives, radians,
-  /// anticlockwise positive.
-  double turn = 0.0;
-};
-
-/// Reference after a stationary ground-robot spin about its physical centre.
-/// The planning vertical band and aerial reference are unchanged.
-StateVec referenceAfterChassisSpin(const RobotParams& robot,
-                                  const StateVec& start, double heading);
-
-/// A departure for a ground robot boxed in at `start`, at driving height,
-/// facing start[3]. Straight ahead along its heading, or else, with
-/// PlanningParams::departure_reverse_allowed, straight back, in steps of
-/// path_interpolation_distance (at most kDepartureMinM) up to
-/// kDepartureMaxM, to the first pose at least kDepartureMinM out where
-/// the robot has room to turn in place (roomToTurn). Each step is projected
-/// to driving height and checked with getProjectedEdgeStatus, through
-/// known free space only, its body the robot's planning box turned to the
-/// heading (orientedBoxPathStatus, the cells under the robot where it
-/// stands not checked, nor the cross slope and footprint plane there).
-/// With no way out at its heading, the robot may
-/// first turn in place by up to kDepartureMaxTurnRad, nearest first: at
-/// every kDepartureTurnStepRad of the turn the body turned there must be
-/// free, checked the same way. These are discrete poses, not the swept
-/// arc: halfway between two steps a Bunker's corners reach about 2 cm
-/// outside both (review r0, M-1). The path turns only in its first pose,
-/// the start at the new heading; a controller such as SwarmDeck's DWB
-/// blends that turn into the drive rather than turning in place first, so
-/// the body it drives is not exactly the one checked, and its own costmap
-/// stays the collision authority (review r0, M-6). The ground observed
-/// ahead and the room to turn count the disk of `ground`'s standing start
-/// (GroundProjection::setStandingStart) as observed ground. Returns false,
-/// with `departure.path` empty, when there is no way out.
-/// For aerial robots the original hover body may contain unknown cells;
-/// bounded outward-only occupied-root recovery is backend-dependent. All
-/// non-exempt swept cells and the endpoint must be observed-free. The body
-/// uses RobotParams::center_offset.
-bool findDeparture(const MapInterface& map, const GroundProjection& ground,
-                   const RobotParams& robot, const PlanningParams& planning,
-                   const StateVec& start, Departure& departure,
-                   const std::function<bool(const std::vector<StateVec>&)>&
-                       end_admissible = {},
-                   double max_distance = kDepartureMaxM,
-                   bool straight_only = false);
 
 }  // namespace mgg
 

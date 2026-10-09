@@ -54,6 +54,25 @@ TEST(NativeCoverage, GroundRepresentativesKeepUnevenObservedSupportBuckets) {
   EXPECT_NEAR(ground->ground_frontiers[1].surface.z(), .17, 1e-12);
   EXPECT_NEAR(ground->ground_frontiers[2].surface.z(), .36, 1e-12);
 }
+TEST(NativeCoverage, GroundFrontierClusterBelowMinimumSizeIsNotWork) {
+  // A floor strip three columns long and, four cells away, a lone column.
+  NativeMolaGrid grid(.2, {{0,0,-1}, {1,0,-1}, {2,0,-1}, {6,0,-1}},
+      {{0,0,0}, {1,0,0}, {2,0,0}, {6,0,0}}, {});
+  const auto run = [&](std::size_t minimum) {
+    return grid.coverageEvidence(stamp(), Eigen::Isometry3d::Identity(), 2.0, {}, minimum);
+  };
+  const auto all = run(1), strip = run(3), none = run(4);
+  ASSERT_TRUE(all && strip && none);
+  EXPECT_EQ(evidence(*all, CoverageLayer::kGround)->frontier_voxels, 4u);
+  EXPECT_EQ(evidence(*all, CoverageLayer::kGround)->ground_frontiers.size(), 2u);
+  const auto* kept = evidence(*strip, CoverageLayer::kGround);
+  EXPECT_EQ(kept->frontier_voxels, 3u);
+  ASSERT_EQ(kept->ground_frontiers.size(), 1u);
+  EXPECT_NEAR(kept->ground_frontiers[0].point.x(), .3, 1e-12);  // Middle of the strip.
+  EXPECT_EQ(kept->observed_voxels, 4u);
+  EXPECT_EQ(evidence(*none, CoverageLayer::kGround)->frontier_voxels, 0u);
+  EXPECT_TRUE(evidence(*none, CoverageLayer::kGround)->ground_frontiers.empty());
+}
 TEST(NativeCoverage, EnclosureHasNoFrontierAndUnknownGapHasNoSupport) {
   std::vector<Cell> shell{{-1,0,0},{1,0,0},{0,-1,0},{0,1,0},{0,0,-1},{0,0,1}};
   NativeMolaGrid enclosed(1, shell, {{0,0,0}}, {});
@@ -274,8 +293,9 @@ TEST(NativeCoverage, RevisitedCellsKeepBaselineHashesTargetsAndLayerIdentity) {
         for (std::size_t floor = 0; floor != 2; ++floor) {
           const auto& representative = value->ground_frontiers[floor];
           EXPECT_EQ(representative.support_bucket, std::int64_t(floor)*4-1);
-          EXPECT_EQ(representative.point, Eigen::Vector3d(e.px,e.py,e.pz+4*floor));
-          EXPECT_EQ(representative.surface, Eigen::Vector3d(e.px,e.py,e.pz+4*floor-.5));
+          // The cluster's middle column, so only the height is the baseline's.
+          EXPECT_EQ(representative.point.z(), e.pz+4*floor);
+          EXPECT_EQ(representative.surface.z(), e.pz+4*floor-.5);
         }
       }
     }

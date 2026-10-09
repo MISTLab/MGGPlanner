@@ -13,6 +13,9 @@ class AerialHomeTrajectorySource : public KeyframeTrajectorySource {
 struct DroneCoverageTestPeer {
   static void cancelBeforeAdmission(PlannerNode& node) { node.cancelPlanning(); node.cancelExplorationPlanning(); }
   static auto selectedCell(const PlannerNode& node) { return node.coverage_target_cell_; }
+  static bool planUsedConfiguration(const PlannerNode& node) {
+    return node.planner_config_state_.last_plan_generation == node.planner_config_state_.generation;
+  }
   static void attempt(PlannerNode& node, const nlohmann::json& event) {
     auto message=std::make_shared<std_msgs::msg::String>(); message->data=event.dump();
     node.onCoverageDroneAttempt(message);
@@ -203,7 +206,6 @@ std::vector<Scan> roomScans() {
 
 std::shared_ptr<PlannerNode> droneNode(bool mola = false) {
   auto node = makeNode("drone_request", kFrame, {
-      rclcpp::Parameter("exploration_architecture", "v2"),
       rclcpp::Parameter("map.backend", "mola_snapshot"),
       rclcpp::Parameter("map.mola.peer_root", "/nonexistent/drone_plan_request"),
       rclcpp::Parameter("RobotParams.type", "kAerialRobot"),
@@ -397,8 +399,10 @@ TEST_F(DronePlanRequest, V2Bypass) {
   PlannerNodeTestPeer::observeFreeBox(*node, {23, 0, 2}, {50, 5, 5});
   pose(*node);
   PlannerNodeTestPeer::droneFarGraph(*node);
+  EXPECT_FALSE(DroneCoverageTestPeer::planUsedConfiguration(*node));
   auto res = request(*node);
   EXPECT_EQ(res->status, res->FORWARD);
+  EXPECT_TRUE(DroneCoverageTestPeer::planUsedConfiguration(*node));
   EXPECT_GT(res->path.size(), 2u);
   EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
   EXPECT_NEAR(PlannerNodeTestPeer::tourTargetClusterPosition(*node).x(), 45.0, 0.1);

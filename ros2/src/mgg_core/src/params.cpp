@@ -69,11 +69,6 @@ void BoundedSpaceParams::setBound(const Eigen::Vector3d& min_in,
   max_val = max_in;
 }
 
-void BoundedSpaceParams::setRotation(const Eigen::Vector3d& rotations_in) {
-  rotations = rotations_in;
-  updateRotation();
-}
-
 bool BoundedSpaceParams::isInsideSpace(const Eigen::Vector3d& pos) const {
   if (type == BoundedSpaceType::kSphere) {
     const double r = radius_total_ > 0.0 ? radius_total_ : radius;

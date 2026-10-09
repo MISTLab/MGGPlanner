@@ -97,11 +97,7 @@ class Graph {
   void getEdgeIterator(
       std::pair<GraphType::edge_iterator, GraphType::edge_iterator>& ei);
   std::tuple<int, int, double> getEdgeProperty(GraphType::edge_iterator e);
-  void getVertexIterator(
-      std::pair<GraphType::vertex_iterator, GraphType::vertex_iterator>& vi);
-  int getVertexProperty(GraphType::vertex_iterator v);
 
-  void printResults(const ShortestPathsReport& rep);
   void clear();
 
  private:

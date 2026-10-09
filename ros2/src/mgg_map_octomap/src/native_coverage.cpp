@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <tuple>
 
 namespace mgg {
 namespace {
@@ -25,7 +27,8 @@ std::uint64_t doubleBits(double value) {
 }  // namespace
 std::optional<CoverageEvidence> NativeMolaGrid::coverageEvidence(
     const CoverageRevision& revision, const Eigen::Isometry3d& transform,
-    double ground_height, const std::function<bool()>& expired) const {
+    double ground_height, const std::function<bool()>& expired,
+    std::size_t min_frontier_columns) const {
   if ((expired && expired()) || revision.deployment_frame.empty() ||
       !std::isfinite(resolution_) || resolution_ <= 0 ||
       !std::isfinite(ground_height) || ground_height <= 0 ||
@@ -151,10 +154,15 @@ std::optional<CoverageEvidence> NativeMolaGrid::coverageEvidence(
     if (supported) supported_cells.push_back({&cell, voxel_hash, free_neighbors, horizontal_frontier,
                                                 support_bucket, support_surface_z});
   }
-  for (const auto& supported : supported_cells) {
+  // A ground frontier column is one (x, y, floor); columns touching in x, y
+  // and floor height form a cluster, and a cluster narrower than
+  // min_frontier_columns is sensor residue rather than work (FUEL cluster_min).
+  struct Column { Cell key; std::size_t first; int cluster; };
+  std::vector<Column> columns;  // Sorted: supported cells follow the native order.
+  std::vector<int> column_of(supported_cells.size(), -1);
+  for (std::size_t i = 0; i < supported_cells.size(); ++i) {
+    auto& supported = supported_cells[i];
     if ((work++ % 512 == 0) && expired && expired()) return std::nullopt;
-    bool frontier = supported.frontier;
-    auto hash = supported.hash;
     for (int axis = 0; axis < 2; ++axis) for (int sign : {-1, 1}) {
       const auto bit = 1u << (2 * axis + (sign > 0));
       if (!(supported.free_neighbors & bit)) continue; // Occupied is a barrier.
@@ -168,24 +176,56 @@ std::optional<CoverageEvidence> NativeMolaGrid::coverageEvidence(
             [](const Cell& item, std::int64_t z) { return item.z < z; });
         has_support = found != end && found->z == neighbor.z && known_support[found - free_.begin()];
       }
-      hashValue(hash, has_support ? 1 : 0);
-      frontier |= !has_support;
+      hashValue(supported.hash, has_support ? 1 : 0);
+      supported.frontier |= !has_support;
     }
-    const Eigen::Vector3d point = transform * center(*supported.cell);
-    if (!add(point, CoverageLayer::kGround, frontier, hash)) return std::nullopt;
-    if (frontier) {
-      const auto id = coordinates.id(point, CoverageLayer::kGround);
-      auto& representatives = result.cells.at(*id).ground_frontiers;
-      const auto existing = std::find_if(representatives.begin(), representatives.end(),
-          [&](const CoverageGroundFrontier& entry) {
-            return entry.support_bucket == supported.support_bucket;
-          });
-      if (existing == representatives.end()) {
-        Eigen::Vector3d surface = center(*supported.cell);
-        surface.z() = supported.surface_z;
-        representatives.push_back({supported.support_bucket, point, transform * surface});
+    if (!supported.frontier) continue;
+    const Cell key{supported.cell->x, supported.cell->y, supported.support_bucket};
+    if (columns.empty() || columns.back().key < key) columns.push_back({key, i, -1});
+    column_of[i] = int(columns.size()) - 1;
+  }
+  std::vector<std::size_t> cluster_columns;
+  std::vector<std::size_t> open;
+  for (std::size_t seed = 0; seed < columns.size(); ++seed) {
+    if (columns[seed].cluster >= 0) continue;
+    columns[seed].cluster = int(cluster_columns.size());
+    cluster_columns.push_back(0);
+    open.assign(1, seed);
+    while (!open.empty()) {
+      const Cell at = columns[open.back()].key;
+      open.pop_back();
+      ++cluster_columns.back();
+      for (int dx : {-1, 0, 1}) for (int dy : {-1, 0, 1}) for (int dz : {-1, 0, 1}) {
+        const Cell next{at.x + dx, at.y + dy, at.z + dz};
+        const auto found = std::lower_bound(columns.begin(), columns.end(), next,
+            [](const Column& item, const Cell& key) { return item.key < key; });
+        if (found == columns.end() || next < found->key || found->cluster >= 0) continue;
+        found->cluster = columns[seed].cluster;
+        open.push_back(found - columns.begin());
       }
     }
+  }
+  // One representative per (coverage cell, cluster, floor height).
+  std::map<std::tuple<CoverageCellId, int, std::int64_t>, std::vector<std::size_t>> parts;
+  for (std::size_t i = 0; i < supported_cells.size(); ++i) {
+    const auto& supported = supported_cells[i];
+    if ((work++ % 512 == 0) && expired && expired()) return std::nullopt;
+    const bool frontier = column_of[i] >= 0 &&
+        cluster_columns[columns[column_of[i]].cluster] >= min_frontier_columns;
+    const Eigen::Vector3d point = transform * center(*supported.cell);
+    if (!add(point, CoverageLayer::kGround, frontier, supported.hash)) return std::nullopt;
+    if (frontier && columns[column_of[i]].first == i)
+      parts[{*coordinates.id(point, CoverageLayer::kGround),
+             columns[column_of[i]].cluster, supported.support_bucket}].push_back(i);
+  }
+  for (const auto& part : parts) {
+    // ponytail: the middle column in storage order stands for the part; use
+    // the member nearest the centroid if targets land off the frontier.
+    const auto& supported = supported_cells[part.second[part.second.size() / 2]];
+    Eigen::Vector3d surface = center(*supported.cell);
+    surface.z() = supported.surface_z;
+    result.cells.at(std::get<0>(part.first)).ground_frontiers.push_back(
+        {supported.support_bucket, transform * center(*supported.cell), transform * surface});
   }
   if (expired && expired()) return std::nullopt;
   return result;

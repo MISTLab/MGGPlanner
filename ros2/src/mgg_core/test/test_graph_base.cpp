@@ -78,7 +78,6 @@ TEST(SampleStatistic, TotalTimeSumsTheStages) {
   s.shortest_path_time = 0.5;
   s.evaluate_graph_time = 0.25;
   EXPECT_DOUBLE_EQ(s.totalTime(), 3.75);
-  EXPECT_NE(s.formatTimes("local").find("local"), std::string::npos);
 }
 
 }  // namespace

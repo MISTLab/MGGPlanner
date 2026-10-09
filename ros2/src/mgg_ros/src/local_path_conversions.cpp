@@ -144,6 +144,7 @@ LocalGuidance fromGuidanceMsg(const mgg_msgs::msg::GlobalGuidance& msg) {
   guidance.frame_id = msg.header.frame_id;
   guidance.target = fromPointMsg(msg.target);
   guidance.route = fromPointMsgs(msg.route);
+  guidance.visited = fromPointMsgs(msg.visited);
   guidance.reason = msg.reason;
   return guidance;
 }

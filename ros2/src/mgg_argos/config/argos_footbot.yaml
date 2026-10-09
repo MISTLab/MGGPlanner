@@ -11,8 +11,7 @@
 # rescaled, because they encode a particular field trial and not a robot:
 #   - NoGainZones "g1" suppressed all gain for x < 2, which here would blind
 #     the planner to most of the arena.
-#   - GeofenceParams fenced three corridors around the origin; with
-#     geofence_checking_enable the robot could not leave its start.
+#   - GeofenceParams fenced three corridors around the origin.
 
 mggplanner_node:
   ros__parameters:
@@ -154,7 +153,6 @@ mggplanner_node:
       free_frustum_before_planning: false
       use_ray_model_for_volumetric_gain: true
       path_length_penalty: 0.07
-      path_direction_penalty: 0.3
       hanging_vertex_penalty: 5.0
       exp_gain_voxel_size: 0.25
       occupied_voxel_gain: 0.0
@@ -197,8 +195,6 @@ mggplanner_node:
       global_frame_id: map
       global_path_inclination_check: true
       go_home_if_fully_explored: true
-      # The arena is the geofence; there is nothing to fence off inside it.
-      geofence_checking_enable: false
 
     AdaptiveObbParams:
       type: kPca

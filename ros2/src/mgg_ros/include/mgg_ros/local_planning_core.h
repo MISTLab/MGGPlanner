@@ -82,6 +82,8 @@ struct LocalGuidance {
   std::string frame_id;
   Eigen::Vector3d target = Eigen::Vector3d::Zero();
   std::vector<Eigen::Vector3d> route;
+  /// Where the other robots have been (GlobalGuidance.visited), in frame_id.
+  std::vector<Eigen::Vector3d> visited;
   std::string reason;
 };
 
@@ -279,6 +281,7 @@ class LocalPlanningCore {
 
   bool have_pose_ = false;
   StateVec anchor_ = StateVec::Zero();
+  std::vector<Eigen::Vector3d> visited_;
 
   std::string session_id_, request_id_;
   LocalMode mode_ = LocalMode::kIdle;

@@ -261,10 +261,8 @@ struct RoadmapRebuildReport {
   int chain_edges_refused = 0;
   int chain_gaps = 0;
   /// The refusals: by ProjectedEdgeStatus (ground robots; index 0
-  /// unused), by the geofence, and across a stretch where the robot was
-  /// tipped.
+  /// unused), and across a stretch where the robot was tipped.
   int chain_refusals_by_status[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  int chain_refusals_geofence = 0;
   int chain_refusals_tilted = 0;
   /// Edges added between other vertices within link_radius.
   int link_edges = 0;
@@ -406,7 +404,6 @@ void transformFlownTrail(FlownTrail& trail, const Eigen::Isometry3d& delta);
 /// block, and the body swept is the robot's planning box turned along the
 /// edge (orientedBoxPathStatus), not the map-aligned box grown to hold it.
 /// Aerial edges instead require a strict observed-free axis-aligned body sweep.
-/// A geofence refusal sets rep.status to kErrorGeofenceViolated.
 bool drivenEdgeTraversable(const ExpandContext& ctx, const Vertex& from,
                            const Vertex& to, ExpandGraphReport& rep);
 

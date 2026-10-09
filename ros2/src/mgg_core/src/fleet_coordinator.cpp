@@ -94,9 +94,6 @@ void FleetCoordinator::rebaseFutureTimes(double now_s) {
     answered_call_s_.clear();
     called_round_.reset();
     round_heard_s_ = now_s;
-    // A pending request goes out again, and only an award that collected a
-    // bid sent since answers it.
-    request_sent_ = false;
   }
 }
 
@@ -238,14 +235,6 @@ void FleetCoordinator::onAward(const TourAwardData& award, double now_s) {
   applyAward(award, now_s);
 }
 
-void FleetCoordinator::requestAuction() {
-  if (leaving_) return;
-  requested_ = true;
-  request_sent_ = false;
-  answered_ = false;
-  request_auctioneer_ = -1;
-}
-
 FleetTickOutput FleetCoordinator::tick(double now_s, const OwnBidFn& own_bid,
                                        const CostEstimateFn& estimate,
                                        const ExploredFn& explored) {
@@ -284,11 +273,6 @@ FleetTickOutput FleetCoordinator::tick(double now_s, const OwnBidFn& own_bid,
   const std::vector<int> members = group(now_s);
   const int elected = auctioneer(now_s);
   const bool leader = members.size() > 1 && elected == robot_id_;
-  const bool requesting = requested_ && !answered_;
-  // The auctioneer asked is gone: ask the new one.
-  if (requesting && request_sent_ && request_auctioneer_ != elected) {
-    request_sent_ = false;
-  }
 
   const auto makeBid = [&](std::uint64_t auction_id,
                            std::size_t& explored_turn) {
@@ -300,14 +284,13 @@ FleetTickOutput FleetCoordinator::tick(double now_s, const OwnBidFn& own_bid,
     bid.auctioneer_id = elected;
     bid.bundle = idsOf(bundle_);
     capBidLists(bid, explored_turn);
-    bid.request_auction = bid.request_auction || requesting;
     own_cluster_ids_.clear();
     for (const FleetCluster& c : bid.clusters) own_cluster_ids_.insert(c.id);
     return bid;
   };
 
-  // §3.3: bid on a call, every auction interval so peers hear this robot,
-  // and at once when its bundle is done.
+  // §3.3: bid on a call, and every auction interval so peers hear this
+  // robot.
   bool called = false;
   if (called_round_) {
     const auto answered = answered_call_s_.find(called_round_->auctioneer_id);
@@ -315,17 +298,11 @@ FleetTickOutput FleetCoordinator::tick(double now_s, const OwnBidFn& own_bid,
              called_round_->stamp_s > answered->second;
   }
   const bool periodic = now_s - last_bid_s_ >= params_.auction_interval_s;
-  const bool request_now = requesting && !request_sent_;
-  if (called || periodic || request_now) {
+  if (called || periodic) {
     out.bid = makeBid(called ? called_auction_ : 0, broadcast_explored_turn_);
     last_bid_s_ = now_s;
     if (called) {
       answered_call_s_[called_round_->auctioneer_id] = called_round_->stamp_s;
-    }
-    if (requesting) {
-      if (!request_sent_) request_seq_ = out.bid->seq;
-      request_sent_ = true;
-      request_auctioneer_ = elected;
     }
   }
 
@@ -352,8 +329,7 @@ FleetTickOutput FleetCoordinator::tick(double now_s, const OwnBidFn& own_bid,
   const std::set<ClusterId> signature = poolSignature(members);
   const bool due = !has_award_ || members != auctioned_members_ ||
                    signature != auctioned_signature_ || peer_requested_ ||
-                   requesting || !pending_releases_.empty() ||
-                   explored_reported_;
+                   !pending_releases_.empty() || explored_reported_;
   if (!due || now_s - last_auction_s_ < params_.auction_interval_s) return out;
   Collection collection;
   collection.auction_id =
@@ -589,23 +565,7 @@ void FleetCoordinator::applyAward(const TourAwardData& award, double now_s) {
     claims_.record(bundle.robot_id, std::move(clusters), heard_s);
   }
   // A robot the award does not name (its bid missed the deadline) keeps its
-  // previous bundle. Only an award that collected a bid this robot sent
-  // with its request, or later, answers the request: a holder's entry (no
-  // bid seq) or one collecting an older bid is from a round that did not
-  // consider it. Auction IDs cannot tell: a restarted auctioneer reuses
-  // them.
-  const RobotBundle* own = award.bundleOf(robot_id_);
-  if (requested_ && request_sent_ &&
-      award.auctioneer_id == request_auctioneer_ && own != nullptr &&
-      own->bid_seq != 0 && own->bid_seq >= request_seq_) {
-    answered_ = true;
-  }
-  if (!bundle_.empty()) {
-    requested_ = false;
-    answered_ = false;
-    request_sent_ = false;
-    request_auctioneer_ = -1;
-  }
+  // previous bundle.
   ++assignment_version_;
 }
 
@@ -620,21 +580,6 @@ bool FleetCoordinator::releaseClaims(int robot_id, double now_s) {
   pending_releases_.push_back(robot_id);
   ++assignment_version_;
   return true;
-}
-
-int FleetCoordinator::takeOverOldestClaim(double now_s) {
-  rebaseFutureTimes(now_s);
-  const std::vector<int> members = group(now_s);
-  std::set<int> silent;
-  for (const int robot_id : claims_.robots()) {
-    if (!isMember(members, robot_id)) silent.insert(robot_id);
-  }
-  const int taken = claims_.releaseOldest(silent);
-  if (taken >= 0) {
-    noteReleased(taken, now_s);
-    ++assignment_version_;
-  }
-  return taken;
 }
 
 void FleetCoordinator::noteReleased(int robot_id, double now_s) {
@@ -700,7 +645,6 @@ void FleetCoordinator::leave(double) {
   leave_announced_ = false;
   bundle_.clear();
   has_award_ = false;
-  requested_ = false;
   collecting_.reset();
   called_round_.reset();
   ++assignment_version_;

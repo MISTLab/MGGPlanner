@@ -206,9 +206,6 @@ TEST(RollingVoxelMap, VerticalPolicyAndHalo) {
   ASSERT_EQ(change.boxes.size(), 1u);
   const Eigen::Vector3d neighbour(0.1, 0.1, 1.5);
   EXPECT_FALSE(mgg::changeReaches(change, probe(neighbour)));
-  EXPECT_TRUE(mgg::dirtyRegions(change, 0.2)[0].contains(neighbour));
-  EXPECT_FALSE(mgg::dirtyRegions(change, 0.2)[0].contains(
-      Eigen::Vector3d(0.1, 0.1, 1.7)));
 }
 
 TEST(RollingVoxelMap, StableScanAndSingleContraryRay) {

@@ -72,36 +72,11 @@ struct Aerial {
     grid.resolution = {0.4, 0.4, 0.2};
     mgg::buildGridGraph(graph, start, grid, ctx, 0.0);
   }
-  mgg::PathSelectionResult select() {
-    mgg::SensorParams sensor;
-    sensor.type = mgg::SensorType::kLidar;
-    sensor.max_range = 4.0;
-    sensor.fov = {2 * M_PI, M_PI / 2};
-    sensor.resolution = {M_PI / 12, M_PI / 12};
-    sensor.update();
-    std::unordered_map<std::string, mgg::SensorParams> sensors{{"lidar", sensor}};
-    planning.exp_sensor_list = {"lidar"};
-    planning.unknown_voxel_gain = 1.0;
-    mgg::BoundedSpaceParams region;
-    region.min_val = {-5, -5, 0.8};
-    region.max_val = {5, 5, 2.2};
-    region.setCenter(Eigen::Vector3d(0, 0, 0), false);
-    mgg::GainContext gain;
-    gain.map = const_cast<mgg::MapInterface*>(ctx.map);
-    gain.robot = &robot;
-    gain.planning = &planning;
-    gain.global_space = &region;
-    gain.gain_region = &region;
-    gain.sensors = &sensors;
-    mgg::computeExplorationGain(graph, gain, false, false);
-    return mgg::selectBestPath(graph, planning, robot, inclinations, 0.2, 0.0);
-  }
   StateVec start{0.1, 0.1, 1.5, 0};
   mgg::RobotParams robot;
   mgg::PlanningParams planning;
   mgg::ExpandContext ctx;
   mgg::GraphManager graph;
-  mgg::EdgeInclinations inclinations;
 };
 
 TEST(AerialExploration, WalledRoomKeepsVerticesAndSelectedPathObservedFree) {
@@ -118,14 +93,7 @@ TEST(AerialExploration, WalledRoomKeepsVerticesAndSelectedPathObservedFree) {
     EXPECT_LT(v->state.x(), 3.0);
   }
   EXPECT_TRUE(reached_gap);  // not a vacuous no-motion safety test
-  const auto chosen = drone.select();
-  ASSERT_GE(chosen.best_path.size(), 2u);
-  for (std::size_t i = 1; i < chosen.best_path.size(); ++i) {
-    EXPECT_EQ(map->getStrictPathStatus(chosen.best_path[i - 1]->state.head<3>(),
-                                      chosen.best_path[i]->state.head<3>(),
-                                      drone.robot.size), VoxelStatus::kFree);
-  }
-  // Check every graph edge, not merely the chosen tree path.
+  // Check every graph edge.
   drone.graph.setEdgeBlocked([&](const mgg::Vertex& a, const mgg::Vertex& b) {
     EXPECT_EQ(map->getStrictPathStatus(a.state.head<3>(), b.state.head<3>(),
                                       drone.robot.size), VoxelStatus::kFree);
@@ -147,7 +115,7 @@ TEST(AerialExploration, UnknownHoverBodyCanDepartButNotUnknownJustOutsideIt) {
   auto map = room(true);
   Aerial drone(*map);
   drone.build();
-  ASSERT_GE(drone.select().best_path.size(), 2u);
+  ASSERT_GE(drone.graph.getNumVertices(), 2);
 }
 
 TEST(AerialExploration, FreeEndpointCannotBridgeUnknownOrAnOccupiedWall) {

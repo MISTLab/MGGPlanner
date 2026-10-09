@@ -32,18 +32,6 @@ void recordProjectedEdge(GraphManager* projected_graph,
   }
 }
 
-bool geofenceBlocks(const ExpandContext& ctx, const Eigen::Vector3d& start,
-                    const Eigen::Vector3d& end) {
-  if (!ctx.planning->geofence_checking_enable || ctx.geofence == nullptr) {
-    return false;
-  }
-  return ctx.geofence->getPathStatus(
-             Eigen::Vector2d(start[0], start[1]),
-             Eigen::Vector2d(end[0], end[1]),
-             Eigen::Vector2d(ctx.robot_box_size[0], ctx.robot_box_size[1])) ==
-         GeofenceManager::CoordinateStatus::kViolated;
-}
-
 /// Mean inclination of a ground-projected polyline, as the ROS 1 code
 /// computed it before storing.
 double averageInclination(const std::vector<Eigen::Vector3d>& edge) {
@@ -285,12 +273,6 @@ void expandGraphFrom(GraphManager& graph, Vertex& new_vertex,
     if (footprint < direction_norm) start_pos += footprint * unit;
   }
 
-
-  if (geofenceBlocks(ctx, start_pos, end_pos)) {
-    rep.status = ExpandGraphStatus::kErrorGeofenceViolated;
-    return;
-  }
-
   std::vector<Eigen::Vector3d> projected_edge;
   const bool is_hanging = nearest_vertex->is_hanging || new_vertex.is_hanging;
   // An edge out of the root, when the root is where the robot stands, is
@@ -400,8 +382,6 @@ void expandGraphFrom(GraphManager& graph, Vertex& new_vertex,
     Eigen::Vector3d p_end = new_origin + offset + to_neighbour;
     if (neighbour->id != 0) p_end += p_overshoot;
 
-    if (geofenceBlocks(ctx, p_start, p_end)) continue;
-
     std::vector<Eigen::Vector3d> neighbour_edge;
     if (!edgeTraversable(ctx, p_start, p_end, false, false, neighbour_edge,
                          rep, ctx.stop_at_unknown, EdgeTravel::kBothWays,
@@ -445,7 +425,6 @@ static bool checkedExistingEdge(const ExpandContext& ctx, const Vertex& from,
   const Eigen::Vector3d p_start = origin + offset - p_overshoot;
   Eigen::Vector3d p_end = origin + offset + direction;
   if (to.id != 0) p_end += p_overshoot;
-  if (geofenceBlocks(ctx, p_start, p_end)) return false;
   std::vector<Eigen::Vector3d> edge;
   if (!edgeTraversable(ctx, p_start, p_end, false, false, edge, rep,
                        stop_at_unknown, EdgeTravel::kBothWays, nullptr,
@@ -479,7 +458,6 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
       std::atan2(direction.y(), direction.x()));
   const Eigen::Vector3d start = origin + offset;
   const Eigen::Vector3d finish = end + offset;
-  if (geofenceBlocks(ctx, start, finish)) return false;
   if (ctx.strict_projected_endpoint &&
       ctx.map->getStrictBoxStatus(finish, ctx.robot_box_size) != VoxelStatus::kFree)
     return false;

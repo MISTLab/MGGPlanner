@@ -11,3 +11,6 @@ uint8 kind
 geometry_msgs/Point target
 geometry_msgs/Point[] route
 string reason
+# Where the other robots have been, in the header's frame. The local planner
+# counts reduced exploration gain near these.
+geometry_msgs/Point[] visited

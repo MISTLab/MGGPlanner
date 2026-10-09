@@ -35,15 +35,6 @@ TEST(DirtyRegion, TouchAndOutside) {
   MapChange everything;
   everything.everything = true;
   EXPECT_TRUE(mgg::changeReaches(everything, dep));
-
-  // The halo grows each box on every side: the outside change, 0.1 m away,
-  // reaches the dependency once grown by 0.15 m.
-  const auto grown = mgg::dirtyRegions(outside, 0.15);
-  ASSERT_EQ(grown.size(), 1u);
-  EXPECT_TRUE(grown[0].intersects(dep));
-  const auto all = mgg::dirtyRegions(everything, 0.1);
-  ASSERT_EQ(all.size(), 1u);
-  EXPECT_TRUE(all[0].contains(Eigen::Vector3d(1e6, -1e6, 1e6)));
 }
 
 TEST(DirtyRegion, WorldAnchoredKeys) {

@@ -1075,55 +1075,6 @@ TEST(LocalPlanningCore, CancelledParentSkipsGroundRetryWithoutThrowing) {
   EXPECT_TRUE(core.takeInvalidations().empty());
 }
 
-TEST(LocalPlanningCore, WaitingForTargetDrainsColdGroundWithoutClaimingExplorationDone) {
-  auto params = mgg_test::sceneParams();
-  params.window.window_size_m = {6, 6, 3};
-  params.ground_recheck_s = 0;
-  LocalPlanningCore core(params);
-  core.setGridProfiling(true);
-  const mgg_test::Corridor corridor;
-  observe(core, corridor, basePose(.1, .1));
-  const int pending = core.ground().pendingCount();
-  ASSERT_GT(pending, 0);
-  auto request = follow("waiting", "guidance", drivingPoint(1.5, .1));
-  request.mode = LocalMode::kExplore;
-  ASSERT_TRUE(core.setMode(request).accepted);
-  const auto revision = core.map().revision();
-  // Zero ground budget and expired cycle deadline both leave real work pending.
-  auto result = core.plan(soon(5));
-  EXPECT_FALSE(result.checks_complete);
-  EXPECT_FALSE(result.path);
-  EXPECT_EQ(core.ground().pendingCount(), pending);
-  core.setGroundRecheckBudget(.02);
-  result = core.plan(std::chrono::steady_clock::time_point::min());
-  EXPECT_FALSE(result.checks_complete);
-  EXPECT_FALSE(result.path);
-  EXPECT_EQ(core.ground().pendingCount(), pending);
-  const auto callback_ns = core.callbackProfile().total.ns;
-  std::size_t checkpoints = 0;
-  {
-    // Deterministically leave the initial repair pending. The additional
-    // repair must do the actual work; a telemetry relabel cannot pass.
-    PlanningCancellationScope once([&] { return checkpoints++ == 0; });
-    result = core.plan(soon(5));
-  }
-  EXPECT_GT(checkpoints, 1u);
-  EXPECT_EQ(core.ground().pendingCount(), 0);
-  EXPECT_TRUE(result.checks_complete);
-  EXPECT_FALSE(result.path);
-  EXPECT_EQ(result.status, LocalStatus::kBlocked);
-  EXPECT_EQ(result.reason, "waiting for global target");
-  EXPECT_EQ(core.executingSequenceId(), 0u);
-  EXPECT_EQ(core.guidanceSequenceId(), 0u);
-  EXPECT_EQ(core.map().revision(), revision);
-  EXPECT_GT(result.profile.ground_ms, 0);
-  EXPECT_EQ(result.profile.lattice_vertices, 0u);
-  EXPECT_EQ(core.callbackProfile().total.ns, callback_ns); // Plan work stays out of callback accounting.
-  EXPECT_NEAR(result.profile.ground_ms + result.profile.lattice_ms +
-      result.profile.dijkstra_ms + result.profile.certification_ms + result.profile.other_ms,
-      result.cycle_ms, 1e-6);
-  EXPECT_TRUE(core.takeInvalidations().empty());
-}
 
 TEST(LocalPlanningCore, CancellationDuringNoTargetDrainReturnsIncomplete) {
   auto params = mgg_test::sceneParams();

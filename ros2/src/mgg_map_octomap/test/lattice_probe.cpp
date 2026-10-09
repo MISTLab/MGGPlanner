@@ -65,7 +65,6 @@ int main(int argc, char** argv) {
   robot.safety_extension = Eigen::Vector3d(0.5, 0.75, 0.05);
   robot.bound_mode = mgg::BoundModeType::kExtendedBound;
   mgg::GroundProjection ground(map, planning);
-  mgg::GeofenceManager geofence;
   mgg::GridGraphParams grid;
   grid.min_val = Eigen::Vector3d(-6.0, -6.0, -0.2);
   grid.max_val = Eigen::Vector3d(6.0, 6.0, 0.3);
@@ -131,7 +130,7 @@ int main(int argc, char** argv) {
       mgg::EdgeInclinations incl;
       mgg::ExpandContext ctx;
       ctx.map = &map; ctx.planning = &planning; ctx.robot = &robot; ctx.ground = &ground;
-      ctx.geofence = &geofence; ctx.inclinations = &incl; ctx.robot_id = 1;
+      ctx.inclinations = &incl; ctx.robot_id = 1;
       box = robot.getPlanningSize(); ctx.robot_box_size = box;
       ctx.allow_unknown_lattice_body = true;
       ctx.hanging_root_edge_length_max = reach;

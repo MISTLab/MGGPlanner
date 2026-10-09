@@ -162,7 +162,6 @@ inline PlanningParams botmanPlanning() {
   p.max_footprint_step = 0.10;
   p.path_clearance_margin = 0.6;
   p.path_interpolation_distance = 0.25;
-  p.geofence_checking_enable = false;
   return p;
 }
 
@@ -286,7 +285,6 @@ struct Outcome {
   double graph_radius_m = 0.0;
   int no_room_refusals = 0;
   bool root_turn_clear = false;
-  bool departure_found = false;
   double diagnostic_ms = 0.0;
   int corners = 0;           ///< points after shortcutting
   double length_m = 0.0;     ///< sent path length
@@ -407,9 +405,6 @@ inline Outcome run(const MapInterface& map, const Scenario& scenario,
     bool hanging = false;
     const StateVec root = localRouteRoot(diagnostic_ctx, scenario.start, hanging);
     out.root_turn_clear = roomToTurn(map, robot, planning, root, nullptr);
-    Departure departure;
-    out.departure_found = findDeparture(map, diagnostic_ground, robot, planning,
-                                         root, departure);
     out.diagnostic_ms = ms(started, Clock::now());
   };
   const auto t0 = Clock::now();
@@ -594,8 +589,7 @@ inline std::string describe(const Scenario& s, const Outcome& o) {
   return std::string(buf) + lattice + "\n    " + o.profile.summary() +
       "\n    diagnostics (outside plan timing): no-room refusals " +
       std::to_string(o.no_room_refusals) + ", root turn " +
-      (o.root_turn_clear ? "clear" : "refused") + ", departure " +
-      (o.departure_found ? "found" : "refused") + ", " +
+      (o.root_turn_clear ? "clear" : "refused") + ", " +
       std::to_string(o.diagnostic_ms) + " ms";
 }
 
@@ -621,7 +615,6 @@ inline std::string toJson(const Scenario& s, const Outcome& o) {
   j["profile"] = o.profile.summary();
   j["no_room_refusals"] = o.no_room_refusals;
   j["root_turn_clear"] = o.root_turn_clear;
-  j["departure_found"] = o.departure_found;
   j["diagnostic_ms"] = o.diagnostic_ms;
   j["occupied_edges"] = o.lattice.edge_status[2];
   return j.dump();

@@ -697,13 +697,6 @@ bool drivenEdgeTraversable(const ExpandContext& ctx, const Vertex& from,
   const Eigen::Vector3d start = origin + offset - overshoot;
   Eigen::Vector3d end = origin + offset + direction;
   if (to.id != 0) end += overshoot;
-  if (ctx.planning->geofence_checking_enable && ctx.geofence != nullptr &&
-      ctx.geofence->getPathStatus(
-          start.head<2>(), end.head<2>(), ctx.robot_box_size.head<2>()) ==
-          GeofenceManager::CoordinateStatus::kViolated) {
-    rep.status = ExpandGraphStatus::kErrorGeofenceViolated;
-    return false;
-  }
   OrientedBox body;
   body.heading = std::atan2(direction.y(), direction.x());
   body.size = ctx.robot_box_size;
@@ -755,13 +748,6 @@ bool correctedRoadmapEdgeTraversable(const ExpandContext& ctx,
     const Eigen::Vector3d start = from.state.head<3>() + offset - overshoot;
     Eigen::Vector3d end = to.state.head<3>() + offset;
     if (to.id != 0) end += overshoot;
-    if (ctx.planning->geofence_checking_enable && ctx.geofence != nullptr &&
-        ctx.geofence->getPathStatus(start.head<2>(), end.head<2>(),
-                                   ctx.robot_box_size.head<2>()) ==
-            GeofenceManager::CoordinateStatus::kViolated) {
-      rep.status = ExpandGraphStatus::kErrorGeofenceViolated;
-      return false;
-    }
     if (orientedBoxPathStatus(*ctx.map, start, end, body, false, nullptr, true) !=
         VoxelStatus::kFree) return false;
     body.heading += M_PI;
@@ -957,9 +943,6 @@ RoadmapRebuildReport rebuildRoadmapFromTrajectory(
       ++report.chain_gaps;
     } else {
       ++report.chain_edges_refused;
-      if (first_refusal.status == ExpandGraphStatus::kErrorGeofenceViolated) {
-        ++report.chain_refusals_geofence;
-      }
       for (int s = 1; s < 8; ++s) {
         planningCheckpoint();
         report.chain_refusals_by_status[s] += first_refusal.edge_status[s];
@@ -1766,7 +1749,7 @@ bool sampleVertex(RandomSampler& sampler, const StateVec& root_state,
     // rrg.cpp:468 rejected draws outside the world-fixed global bound, less
     // half a robot. The port's local graph has no such bound (its global
     // space is re-centred on the robot for gain scoring), so neither does
-    // this; the geofence still applies to every edge in expandGraph.
+    // this.
 
     if (ctx.robot->type == RobotType::kGroundRobot) {
       Eigen::Vector3d sample = state.head<3>() + ctx.robot->center_offset;

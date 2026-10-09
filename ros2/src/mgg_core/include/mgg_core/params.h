@@ -87,7 +87,6 @@ class BoundedSpaceParams {
   void setCenter(const StateVec& state, bool use_extension);
   void setCenter(const Eigen::Vector3d& root, bool use_extension);
   void setBound(const Eigen::Vector3d& min_in, const Eigen::Vector3d& max_in);
-  void setRotation(const Eigen::Vector3d& rotations_in);
 
   Eigen::Vector3d getCenter() const { return root_pos_; }
   Eigen::Matrix3d getRotationMatrix() const { return rot_b2w_; }
@@ -171,7 +170,6 @@ struct PlanningParams {
   double nearest_range_max = 2.0;
   bool build_grid_local_graph = false;
   bool use_current_state = true;
-  bool geofence_checking_enable = false;
 
   // Ground robots.
   double max_ground_height = 1.2;
@@ -244,13 +242,6 @@ struct PlanningParams {
   double ground_gain_max_range = 0.0;
   double unknown_voxel_gain = 10.0;
   double path_length_penalty = 0.0;
-  /// How strongly selectBestPath prefers paths along the robot's heading:
-  /// a path's score is multiplied by exp(-this * its deviation from the
-  /// heading, a length-normalised DTW distance). Upstream's default was 0,
-  /// and 0.3 let a 5 times richer path back the way the robot came win;
-  /// robots in run 6 turned back into an explored hangar. At 1.0 corridor
-  /// runs go on forward on the run-6 probe cases; 1.5 chose the same ends.
-  double path_direction_penalty = 1.0;
   /// The least that factor may be, 0 to 1: at 1.0 an unbounded exp(-dev)
   /// multiplied a path back the way the robot faced by 0.007, and in run 8
   /// robot_3, restarted facing west, left an unexplored east for the
@@ -264,22 +255,6 @@ struct PlanningParams {
   /// unbounded penalty. Not an upstream parameter.
   double path_direction_min_factor = 0.42;
   double hanging_vertex_penalty = 0.0;
-  /// A local plan whose best path scores less than this many unknown
-  /// voxels (times unknown_voxel_gain) is a low-gain round, frontiers or
-  /// not: it counts towards auto_global_planner_low_gain_rounds, and once
-  /// those are due the global planner is consulted before the path is
-  /// sent. In run 8 every lattice vertex was a frontier, so robot_3 lapped
-  /// an explored hangar on 2 to 150 voxels' gain and never repositioned;
-  /// on its logged hangar laps 150 hands over twice, 50 never. 0 counts
-  /// only rounds without a frontier, as upstream. Not an upstream
-  /// parameter.
-  double low_gain_voxels = 150.0;
-  /// The least a global frontier must be worth, in unknown voxels (times
-  /// unknown_voxel_gain, after the global planner's distance discount), to
-  /// take over a low-gain local path. Separate from low_gain_voxels, so
-  /// that raising the local threshold does not reject more global
-  /// alternatives. Not an upstream parameter.
-  double low_gain_handoff_min_voxels = 50.0;
   bool leafs_only_for_volumetric_gain = false;
   bool cluster_vertices_for_gain = false;
   double clustering_radius = 2.0;
@@ -305,15 +280,10 @@ struct PlanningParams {
   double aerial_viewpoint_clearance_margin = 0.65;
   /// Whether a ground robot boxed in where it stands, with no room to turn
   /// in place, may be sent straight back out along its heading when there is
-  /// no room ahead (mgg::findDeparture). SwarmDeck's Nav2
+  /// no room ahead. SwarmDeck's Nav2
   /// controllers drive backwards (DWB min_vel_x below zero). Not an
   /// upstream parameter.
   bool departure_reverse_allowed = true;
-  /// Maximum metres backed along a candidate's own route to observed, level
-  /// turn room. Every reverse edge is validated at plan time, including the
-  /// root edge. Six metres covers a short tunnel without promising a long
-  /// blind retreat. Zero disables the longer exit (legacy 2 m still checked).
-  double reverse_exit_max_length = 6.0;
   /// A ground robot never drives or turns onto space it has not observed
   /// (operator decision after run 5, 2026-09-25). At every pose of an edge
   /// (GroundProjection::getProjectedEdgeStatus), at least this fraction of

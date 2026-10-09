@@ -38,7 +38,8 @@ class NativeMolaGrid final : public MapInterface {
   std::optional<CoverageEvidence> coverageEvidence(
       const CoverageRevision&, const Eigen::Isometry3d& deployment_from_component,
       double ground_interest_height_m = 2.0,
-      const std::function<bool()>& expired = {}) const;
+      const std::function<bool()>& expired = {},
+      std::size_t min_frontier_columns = 1) const;
   double getResolution() const override { return resolution_; }
   bool getAxisAlignedXYCellCenter(const Eigen::Vector2d&,
                                   Eigen::Vector2d&) const override;

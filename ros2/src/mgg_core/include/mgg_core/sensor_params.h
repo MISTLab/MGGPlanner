@@ -75,9 +75,6 @@ class SensorParams {
 
   // ------------------------------------------------------------ queries
 
-  /// Is `pos` (world frame) inside the sensor's field of view from `state`?
-  bool isInsideFOV(const StateVec& state, const Eigen::Vector3d& pos) const;
-
   /// Ray endpoints in the world frame for a robot at `state`. Empty until
   /// update() has been called.
   void getFrustumEndpoints(const StateVec& state,

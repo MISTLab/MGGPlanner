@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include "mgg_ros/planner_node.h"
 
 #include <geometry_msgs/msg/point_stamped.hpp>
@@ -8,8 +9,7 @@
 namespace mgg_ros {
 
 bool PlannerNode::objectiveRouteIsGuidance() const {
-  return exploration_architecture_ == "v2" &&
-         robot_params_.type == mgg::RobotType::kGroundRobot;
+  return robot_params_.type == mgg::RobotType::kGroundRobot;
 }
 
 void PlannerNode::setupGuidance() {
@@ -37,7 +37,7 @@ void PlannerNode::setupGuidance() {
             (request->mode != request->EXPLORE || request->session_id != previous.session_id))
           emitCoverageProgress(previous.session_id, false);
         guidance_target_.reset();
-        // Maintenance previously starts only after a legacy plan request.
+        // Graph maintenance waits for the first exploration or objective mode.
         if (request->mode != request->IDLE) ++planner_trigger_count_;
         guidanceTick();
       }, rclcpp::ServicesQoS(), callback_group_);
@@ -48,45 +48,38 @@ void PlannerNode::setupGuidance() {
 void PlannerNode::onLocalPlannerStatus(
     mgg_msgs::msg::LocalPlannerStatus::ConstSharedPtr msg) {
   const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
+  if (msg->status != msg->BLOCKED) coverage_refused_since_.reset();
+  const std::string no_gain = ": no_gain";
+  if (msg->reason.size() >= no_gain.size() && msg->reason.compare(
+          msg->reason.size() - no_gain.size(), no_gain.size(), no_gain) == 0)
+    coverage_local_exhausted_ = true;
   if (!objectiveRouteIsGuidance() || !guidance_target_ ||
       !guidance_.setsTargetAside(*msg)) return;
-  // A local search failure is not physical unreachability. Reuse the tour's
-  // expiring retry entry; never demote the graph's frontier or mark it covered.
-  if (coverage_ && coverage_target_cell_ && robot_params_.coverage_type >= 0 &&
-      robot_params_.coverage_type <= 3) {
-    const auto* cell = coverage_->find(*coverage_target_cell_);
-    bool recorded = false;
-    const auto stamp = rclcpp::Time(msg->stamp).nanoseconds();
-    const auto current = now().nanoseconds();
-    if (msg->guidance_sequence_id && stamp >= 0 && stamp <= current &&
-        current - stamp <= 2000000000LL) {
-      const auto remembered = std::find_if(coverage_route_authorities_.begin(), coverage_route_authorities_.end(),
-          [&](const auto& item) { return item.session == msg->session_id && item.request == msg->request_id &&
-              item.guidance_sequence == msg->guidance_sequence_id && item.stamp_ns <= stamp; });
-      if (remembered != coverage_route_authorities_.end() && remembered->cell && remembered->evidence &&
-          *remembered->cell == *coverage_target_cell_)
-        recorded = recordCoverageAttempt(*remembered->cell, remembered->authority, *remembered->evidence,
-            msg->checks_complete && msg->terminal_failure,
-            msg->terminal_failure ? "local_grid_no_progress" : "local_attempt_incomplete",
-            msg->planner_epoch, msg->attempt_sequence, remembered->offer_id);
-    }
-    if (!recorded && cell && cell->evidence && !msg->terminal_failure)
-      coverage_->reportFailure(*coverage_target_cell_, *cell->evidence,
-          robot_params_.coverage_type, false, now().seconds(), tour_params_.route_retry_s,
-          mgg::CoverageAttempt{static_cast<int>(planning_params_.robot_id), "temporary_local_failure",
-              msg->planner_epoch, msg->attempt_sequence, "", *cell->evidence});
-    tour_planner_->releaseTarget();
-    // Repeated refusals of a cell that does not change set it aside for longer.
-    const auto dwell = coverage_dwell_.find(*coverage_target_cell_);
-    if (coverage_target_cell_->layer == mgg::CoverageLayer::kGround &&
-        dwell != coverage_dwell_.end() && ++dwell->second.refusals >= kSettleRefusals) {
-      coverage_settled_[*coverage_target_cell_] =
-          {dwell->second.observed_voxels, now().seconds() + kSettleRefusedS};
-      coverage_dwell_.erase(dwell);
-    }
-  } else {
-    setTourClusterAside(*guidance_target_, tour_params_.route_retry_s);
+  // A held ground target outlives single refusals; selection drops it once
+  // they have lasted kTargetRefusedS. A stopped robot told there is nothing
+  // nearer to drive to has arrived as far as it can: that drops it now.
+  if (coverage_ && coverage_target_cell_) {
+    const std::string& why = msg->reason;
+    const auto ends = [&](const std::string& tail) {
+      return why.size() >= tail.size() &&
+          why.compare(why.size() - tail.size(), tail.size(), tail) == 0;
+    };
+    const bool stopped = applied_odometry_ && std::hypot(
+        applied_odometry_->twist.twist.linear.x, applied_odometry_->twist.twist.linear.y) < 0.05;
+    // Only after it has driven toward this target: a robot that cannot move
+    // at all would otherwise close every cell it is offered, one a second.
+    bool driven = false;
+    if (mola_map_)
+      if (const auto active = mola_map_->activeRequest())
+        driven = ((active->deployment_from_component * active->component_from_navigation *
+            current_state_.head<3>()) - coverage_target_from_).head<2>().norm() > kTargetArrivedM;
+    if (stopped && driven && (ends(": no_goal") || ends(": at_goal")))
+      coverage_refused_since_ = now().seconds() - kTargetRefusedS;
+    else if (!coverage_refused_since_)
+      coverage_refused_since_ = now().seconds();
+    return;
   }
+  setTourClusterAside(*guidance_target_, tour_params_.route_retry_s);
   coverage_target_cell_.reset();
   coverage_target_position_.reset();
   guidance_target_.reset();
@@ -118,7 +111,7 @@ void PlannerNode::guidanceTick() {
       } else {
         auto request = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
         // A finite RETURN_HOME goal uses the existing certified global route
-        // search, without invoking the legacy local exploration/departure loop.
+        // search.
         request->objective = request->RETURN_HOME;
         request->component_id = mapping_snapshot_.component_id;
         request->map_epoch = mapping_snapshot_.epoch;
@@ -132,8 +125,8 @@ void PlannerNode::guidanceTick() {
               completionWithheld().empty();
         } else if (mode.mode == mode.EXPLORE) {
           // Phase 1a retains the current frontier mechanism. buildLocalGraph
-          // owns lattice_time_budget_s and returns before path selection in v2;
-          // only its frontier vertices/routes enter the global graph.
+          // owns lattice_time_budget_s and selects no path; only its frontier
+          // vertices/routes enter the global graph.
           guidance_discovery_complete_ = false;
           reason = buildLocalGraph();
           std::string tour_reason;
@@ -221,7 +214,8 @@ void PlannerNode::guidanceTick() {
       reason = "guidance search interrupted";
     }
   }
-  const auto message = guidance_.message(route, complete, world_frame_, reason, now());
+  auto message = guidance_.message(route, complete, world_frame_, reason, now());
+  if (objectiveRouteIsGuidance() && mode.mode == mode.EXPLORE) message.visited = coverageVisited();
   rememberCoverageGuidance(message);
   guidance_pub_->publish(message);
   emitCoverageProgress(mode.session_id, mode.mode == mode.EXPLORE, complete);

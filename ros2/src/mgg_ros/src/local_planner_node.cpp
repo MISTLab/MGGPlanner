@@ -324,6 +324,8 @@ void LocalPlannerNode::runPlan() {
   status.planner_epoch = core_.epoch();
   status.attempt_sequence = ++attempt_sequence_;
   status.reason = result.reason;
+  // The global planner reads the cause to tell "nothing nearer" from a refusal.
+  if (!result.blocked_cause.empty()) status.reason += ": " + result.blocked_cause;
   status.map_revision = core_.map().revision();
   status.session_id = core_.sessionId();
   status.request_id = core_.requestId();

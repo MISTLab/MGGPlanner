@@ -125,7 +125,6 @@
       free_frustum_before_planning: false
       use_ray_model_for_volumetric_gain: true
       path_length_penalty: 0.07
-      path_direction_penalty: 0.3
       hanging_vertex_penalty: 5.0
       exp_gain_voxel_size: 0.25
       occupied_voxel_gain: 0.0
@@ -156,7 +155,6 @@
       global_frame_id: map
       global_path_inclination_check: true
       go_home_if_fully_explored: true
-      geofence_checking_enable: false
 
     AdaptiveObbParams:
       type: kPca

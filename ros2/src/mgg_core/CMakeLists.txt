@@ -32,11 +32,9 @@ find_package(mgg_kdtree REQUIRED)
 add_library(${PROJECT_NAME}
   src/graph.cpp
   src/sensor_params.cpp
-  src/graph_base.cpp
   src/graph_manager.cpp
   src/graph_merge.cpp
   src/params.cpp
-  src/geofence_manager.cpp
   src/ground_projection.cpp
   src/ground_layer.cpp
   src/plan_profile.cpp
@@ -111,8 +109,6 @@ if(BUILD_TESTING)
   target_link_libraries(test_graph_merge ${PROJECT_NAME})
   ament_add_gtest(test_params test/test_params.cpp)
   target_link_libraries(test_params ${PROJECT_NAME})
-  ament_add_gtest(test_geofence test/test_geofence.cpp)
-  target_link_libraries(test_geofence ${PROJECT_NAME})
   ament_add_gtest(test_ground_layer test/test_ground_layer.cpp)
   target_link_libraries(test_ground_layer ${PROJECT_NAME})
   ament_add_gtest(test_ground_projection test/test_ground_projection.cpp)

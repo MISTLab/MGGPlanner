@@ -21,7 +21,6 @@ bool sameSkeletonPlacement(const mgg::MolaSnapshotRequest& a,
 }  // namespace
 
 void PlannerNode::recordCoverageOdometry(nav_msgs::msg::Odometry::ConstSharedPtr msg) {
-  if (exploration_architecture_ != "v2") return;
   std::lock_guard<std::mutex> lock(coverage_odometry_mutex_);
   const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
   if (msg->header.frame_id != world_frame_ || stamp < 0 ||
@@ -52,7 +51,7 @@ bool PlannerNode::coverageSkeletonReady() const {
 
 void PlannerNode::refreshCoverageSkeleton() {
   const auto refresh = [&]() {
-  if (exploration_architecture_ != "v2" || !mola_map_ || !keyframe_source_) {
+  if (!mola_map_ || !keyframe_source_) {
     coverage_skeleton_ready_ = false;
     return;
   }
@@ -168,7 +167,6 @@ void PlannerNode::refreshCoverageSkeleton() {
 }
 
 void PlannerNode::publishCoverageHomeConnectivity() {
-  if (exploration_architecture_ != "v2") return;
   if (!coverage_home_status_pub_)
     coverage_home_status_pub_ = create_publisher<std_msgs::msg::String>(
         "home_connectivity", rclcpp::QoS(1).reliable().transient_local());

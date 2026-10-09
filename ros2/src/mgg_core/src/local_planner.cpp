@@ -492,7 +492,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // Otherwise even an out-of-window target directly guides the local grid.
   std::optional<Eigen::Vector3d> aim = in.target;
   if (!in.target || !interior(window, *in.target)) {
-    for (auto p = in.coarse_route.rbegin(); p != in.coarse_route.rend(); ++p) {
+    // Only the route ahead: the waypoints before the one nearest the robot,
+    // and that one too once the robot is past it, are behind; aiming at
+    // them walks the robot back along its own trail.
+    const auto& way = in.coarse_route;
+    size_t ahead = 0;
+    for (size_t i = 0; i < way.size(); ++i)
+      if ((way[i].head<2>() - root.head<2>()).norm() <=
+          (way[ahead].head<2>() - root.head<2>()).norm()) ahead = i;
+    if (ahead + 1 < way.size() &&
+        (root.head<2>() - way[ahead].head<2>()).dot(
+            (way[ahead + 1] - way[ahead]).head<2>()) > 0) ++ahead;
+    for (auto p = way.rbegin(); p != way.rend() - ahead; ++p) {
       if (p->allFinite() && interior(window, *p) &&
           (p->head<2>() - root.head<2>()).norm() > in.goal_tolerance_m) {
         aim = *p;
@@ -500,7 +511,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       }
     }
   }
-  if (!aim) {
+  // Exploring on its own: no aim, candidates are ranked by gain below.
+  const bool roam = !aim && in.explore;
+  if (!aim && !roam) {
     result.reason = "waiting for global target";
     // Completion describes this cycle's work, never exploration exhaustion.
     // Without an aim no route search is requested, but pending ground still
@@ -562,7 +575,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     return result;
   }
   std::optional<StateVec> goal;
-  if (interior(window, *aim)) {
+  if (aim && interior(window, *aim)) {
     if (const auto local = onLocalGround(*aim)) {
       StateVec state;
       state << *local, root[3];
@@ -682,12 +695,41 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     double gap, cost;
   };
   std::vector<Candidate> candidates;
-  const double root_gap = (root.head<2>() - aim->head<2>()).norm();
+  // Exploration gain of standing at `p`: of 16 rays over the ground grid, the
+  // ones that run off observed ground into unknown (or out of the window)
+  // before a refused column, ending kSeenM from everywhere this robot has
+  // been; near another robot's trail a ray counts kOthersGain.
+  // ponytail: a 2D count on the ground grid, not OmniPlanner's 3D voxel
+  // rays; upgrade if overhead structure hides or fakes gain.
+  constexpr double kGainRangeM = 8.0, kSeenM = 4.0, kOthersGain = 0.3;
+  const auto gain = [&](const Eigen::Vector3d& p) {
+    double rays = 0;
+    const double step = map_.getResolution();
+    for (int k = 0; k < 16; ++k) {
+      const Eigen::Vector2d direction(std::cos(k * M_PI / 8), std::sin(k * M_PI / 8));
+      for (double r = step; r <= kGainRangeM; r += step) {
+        const Eigen::Vector2d at = p.head<2>() + r * direction;
+        const GroundVerdict verdict = layer_.verdict(at);
+        if (verdict == GroundVerdict::kAdmitted) continue;
+        if (verdict == GroundVerdict::kUnknown || verdict == GroundVerdict::kPending) {
+          const auto near = [&](const Eigen::Vector3d& seen) {
+            return (seen.head<2>() - at).norm() < kSeenM;
+          };
+          if (std::none_of(in.visited.begin(), in.visited.end(), near))
+            rays += std::any_of(in.visited_by_others.begin(), in.visited_by_others.end(), near)
+                ? kOthersGain : 1.0;
+        }
+        break;
+      }
+    }
+    return rays;
+  };
+  const double root_gap = roam ? 0 : (root.head<2>() - aim->head<2>()).norm();
   // The blind standing root is a virtual graph attachment, not an observed
   // grid destination. Reach certified support even if that first departure
   // must move away from a target in that same blind disk. Observed or distant
   // targets, and supported roots, still require progress.
-  const bool blind_target_departure =
+  const bool blind_target_departure = !roam &&
       hanging_root && !groundObserved(ground, root.head<3>()) &&
       standing_->covers(aim->head<2>()) && !groundObserved(ground, *aim);
   for (int id = 1; id < static_cast<int>(lattice.nodes.size()); ++id) {
@@ -695,6 +737,19 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     const auto& node = lattice.nodes[id];
     if (!node.settled || node.parent < 0 || !std::isfinite(node.distance) ||
         !interior(window, node.state.head<3>())) continue;
+    if (roam) {
+      // Best first: gain, discounted by the drive there and by turning away
+      // from the way the robot faces (OmniPlanner's path length and
+      // direction penalties).
+      const double seen = gain(node.state.head<3>());
+      if (!(seen > 0)) continue;
+      const Eigen::Vector2d to = node.state.head<2>() - root.head<2>();
+      const double turn = to.norm() < 1e-6 ? 0 : 1 - to.normalized().dot(
+          Eigen::Vector2d(std::cos(root[3]), std::sin(root[3])));
+      candidates.push_back({id, -seen * std::exp(-0.05 * node.distance - 0.5 * turn),
+                            node.distance});
+      continue;
+    }
     const double gap = (node.state.head<2>() - aim->head<2>()).norm();
     // Once the nearest reachable point is reached, wait for new guidance.
     if (gap + 1e-6 >= root_gap && !blind_target_departure) continue;
@@ -783,6 +838,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   if (!result.checks_complete) {
   } else if (prefix_rejected_edge) {
     result.blocked_cause = "prefix";
+  } else if (roam) {
+    result.blocked_cause = "no_gain";
   } else if (!goal) {
     result.blocked_cause = "no_goal";
   } else if ((goal->head<2>() - root.head<2>()).norm() <= in.goal_tolerance_m) {

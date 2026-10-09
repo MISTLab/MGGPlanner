@@ -331,7 +331,6 @@ bool loadPlanningParams(const ParamLoader& p, const std::string& ns,
   p.get(ns + "/nearest_range_max", out.nearest_range_max);
   p.get(ns + "/build_grid_local_graph", out.build_grid_local_graph);
   p.get(ns + "/use_current_state", out.use_current_state);
-  p.get(ns + "/geofence_checking_enable", out.geofence_checking_enable);
   p.get(ns + "/max_ground_height", out.max_ground_height);
   p.get(ns + "/robot_height", out.robot_height);
   p.get(ns + "/max_inclination", out.max_inclination);
@@ -361,11 +360,8 @@ bool loadPlanningParams(const ParamLoader& p, const std::string& ns,
     return false;
   p.get(ns + "/unknown_voxel_gain", out.unknown_voxel_gain);
   p.get(ns + "/path_length_penalty", out.path_length_penalty);
-  p.get(ns + "/path_direction_penalty", out.path_direction_penalty);
   p.get(ns + "/path_direction_min_factor", out.path_direction_min_factor);
   p.get(ns + "/hanging_vertex_penalty", out.hanging_vertex_penalty);
-  p.get(ns + "/low_gain_voxels", out.low_gain_voxels);
-  p.get(ns + "/low_gain_handoff_min_voxels", out.low_gain_handoff_min_voxels);
   p.get(ns + "/global_search_time_budget_s", out.global_search_time_budget_s);
   p.get(ns + "/no_go_radius_m", out.no_go_radius_m);
   p.get(ns + "/leafs_only_for_volumetric_gain",
@@ -384,10 +380,6 @@ bool loadPlanningParams(const ParamLoader& p, const std::string& ns,
   p.get(ns + "/aerial_viewpoint_clearance_margin",
         out.aerial_viewpoint_clearance_margin);
   p.get(ns + "/departure_reverse_allowed", out.departure_reverse_allowed);
-  p.get(ns + "/reverse_exit_max_length", out.reverse_exit_max_length);
-  if (!std::isfinite(out.reverse_exit_max_length) || out.reverse_exit_max_length < 0.0) {
-    return false;
-  }
   p.get(ns + "/min_observed_ground_fraction",
         out.min_observed_ground_fraction);
   p.get(ns + "/relaxed_corridor_multiplier", out.relaxed_corridor_multiplier);

@@ -40,8 +40,7 @@ constexpr double kLinkRadius = 1.5;
 // and it gets its own vertex with checked edges.
 constexpr double kGoalLinkRadius = 0.1;
 /// A cluster set aside from the tour (setTourClusterAside) returns once the
-/// robot is this far from where it was set aside, unless it failed while
-/// already at the target: moving away must not invite an immediate return.
+/// robot is this far from where it was set aside.
 constexpr double kTourSetAsideMoveM = 2.0;
 /// It returns too once its gain has risen by more than this fraction of
 /// its scored gain when set aside, and by more than tour.min_cluster_gain:
@@ -75,18 +74,6 @@ bool sameRoadmapSnapshot(const mgg::GraphExchange& a, const mgg::GraphExchange& 
       return false;
   }
   return true;
-}
-
-bool nearPathXY(const std::vector<mgg::StateVec>& path,
-                const Eigen::Vector2d& point, double tolerance) {
-  for (std::size_t i = 1; i < path.size(); ++i) {
-    const Eigen::Vector2d a = path[i - 1].head<2>();
-    const Eigen::Vector2d step = path[i].head<2>() - a;
-    const double t = step.squaredNorm() > 1e-12
-        ? std::clamp((point - a).dot(step) / step.squaredNorm(), 0.0, 1.0) : 0.0;
-    if ((point - a - t * step).norm() <= tolerance) return true;
-  }
-  return false;
 }
 
 /// The in-service vertices of `graph` a route from home reaches: Dijkstra
@@ -280,11 +267,6 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
               static_cast<unsigned long long>(planner_config_state_.incarnation));
 
   loadParameters();
-  exploration_architecture_ = declareOrGet<std::string>(
-      this, "exploration_architecture", "legacy");
-  if (exploration_architecture_ != "legacy" && exploration_architecture_ != "v2") {
-    throw std::invalid_argument("exploration_architecture must be legacy or v2");
-  }
 
   // Persistent MOLA products are placed in the planning frame by snapshot heartbeats.
   const double map_resolution = declareOrGet<double>(this, "map.resolution", 0.2);
@@ -350,7 +332,6 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
         "map.backend must be mola_snapshot");
   }
   ground_ = std::make_unique<mgg::GroundProjection>(*map_, planning_params_);
-  geofence_ = std::make_unique<mgg::GeofenceManager>();
   local_graph_ = std::make_shared<mgg::GraphManager>();
   global_graph_ = std::make_shared<mgg::GraphManager>();
   global_graph_->setEdgeBlocked(
@@ -618,13 +599,6 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
       declareOrGet<double>(this, "global_vertex_spacing", 1.0);
   odometry_stale_s_ = std::max(
       0.1, declareOrGet<double>(this, "odometry_stale_s", odometry_stale_s_));
-  auto_global_planner_low_gain_rounds_ = std::max(
-      1, static_cast<int>(declareOrGet<std::int64_t>(
-             this, "auto_global_planner_low_gain_rounds",
-             auto_global_planner_low_gain_rounds_)));
-  global_frontier_reach_m_ = std::max(
-      0.5, declareOrGet<double>(this, "global_frontier_reach_m",
-                                global_frontier_reach_m_));
   reach_distance_ = std::max(
       0.0, declareOrGet<double>(this, "reach_distance", reach_distance_));
   // Upstream's lattice only admits a cell whose whole body volume is known
@@ -693,14 +667,6 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
   // edge joins it: its home is this far over the pad, at its take-off
   // height, when SwarmDeck reports it landed on flight_state as home is
   // seeded (seedGlobalGraph, rebuildGlobalGraphFromKeyframes).
-  aerial_frontier_height_m_ = declareOrGet<double>(this, "aerial_frontier_height_m", aerial_frontier_height_m_);
-  aerial_min_height_m_ = declareOrGet<double>(this, "aerial_min_height_m", aerial_min_height_m_);
-  aerial_max_height_m_ = declareOrGet<double>(this, "aerial_max_height_m", aerial_max_height_m_);
-  if (!std::isfinite(aerial_frontier_height_m_) || !std::isfinite(aerial_min_height_m_) ||
-      !std::isfinite(aerial_max_height_m_) || aerial_min_height_m_ <= 0 ||
-      aerial_max_height_m_ < aerial_min_height_m_) {
-    throw std::invalid_argument("invalid aerial frontier height band");
-  }
   aerial_home_height_m_ = std::max(
       0.0, declareOrGet<double>(this, "aerial_home_height_m",
                                 aerial_home_height_m_));
@@ -980,7 +946,6 @@ mgg::ExpandContext PlannerNode::makeContext(bool include_own_body) {
   ctx.planning = &planning_params_;
   ctx.robot = &robot_params_;
   ctx.ground = ground_.get();
-  ctx.geofence = geofence_.get();
   ctx.projected_graph = nullptr;  // visualisation only; not built here
   ctx.robot_id = static_cast<int>(planning_params_.robot_id);
   ctx.robot_box_size = robot_params_.getPlanningSize();
@@ -1118,17 +1083,9 @@ mgg::Vertex* PlannerNode::linkRobotToGlobalGraph() {
 }
 
 void PlannerNode::setTourClusterAside(const mgg::FrontierCluster& cluster,
-                                      double retry_s, bool at_target) {
-  if (at_target) {
-    auto& failure = tour_at_target_failures_[cluster.id];
-    failure.retry_multiplier =
-        std::min(4, std::max(1, 2 * failure.retry_multiplier));
-    failure.gain = cluster.gain;
-    retry_s *= failure.retry_multiplier;
-  }
+                                      double retry_s) {
   tour_set_aside_[cluster.id] = TourSetAside{
-      current_state_.head<3>(), cluster.gain, now().seconds(), retry_s,
-      at_target};
+      current_state_.head<3>(), cluster.gain, now().seconds(), retry_s};
   tour_planner_->releaseTarget();
 }
 
@@ -1176,155 +1133,6 @@ void PlannerNode::demoteFleetCoveredFrontiers() {
   }
 }
 
-std::vector<mgg::FrontierCluster> PlannerNode::liftedPeerFrontiers() {
-  if (droneExplorationV2()) return {};
-  auto map_read = mapReadLease();
-  if (lifted_target_graph_.lock() != global_graph_) {
-    lifted_target_vertices_.clear();
-    lifted_targets_.clear();
-    lifted_target_graph_ = global_graph_;
-  }
-  std::vector<mgg::FrontierCluster> candidates;
-  AerialCounters& counts = aerial_counters_;
-  counts.lifted_proposed = counts.lifted_rejected_gain = counts.lifted_rejected_cap =
-      counts.lifted_rejected_merged = counts.lifted_rejected_no_anchor =
-          counts.lifted_rejected_link = counts.lifted_rejected_scouting =
-              counts.lifted_admitted = counts.lifted_senders_unplaced = 0;
-  refreshScoutingExclusions();
-  const double height = std::clamp(aerial_frontier_height_m_, aerial_min_height_m_, aerial_max_height_m_);
-  for (const auto& [sender, snapshot] : neighbour_roadmaps_) {
-    const auto frame = neighbour_frames_.find(sender);
-    Eigen::Isometry3d transform;
-    if (frame == neighbour_frames_.end() ||
-        !refreshNeighbourTransform(sender, frame->second) ||
-        !poses_->getRobotTransform(sender, transform)) {
-      ++counts.lifted_senders_unplaced;
-      continue;
-    }
-    for (const auto& v : snapshot.vertices) {
-      if (!v.is_frontier || v.visited || !v.state.allFinite()) continue;
-      ++counts.lifted_proposed;
-      mgg::FrontierCluster c;
-      c.owner_robot_id = sender;
-      c.position = transform * v.state.head<3>();
-      c.position.z() += height;
-      c.gain = std::max(0, v.num_unknown_voxels) * planning_params_.unknown_voxel_gain +
-          std::max(0, v.num_free_voxels) * planning_params_.free_voxel_gain +
-          std::max(0, v.num_occupied_voxels) * planning_params_.occupied_voxel_gain;
-      if (c.gain < tour_params_.min_cluster_gain) {
-        ++counts.lifted_rejected_gain;
-        continue;
-      }
-      if (scoutingExcludes(c.position)) {
-        ++counts.lifted_rejected_scouting;
-        continue;
-      }
-      c.id = mgg::makeClusterId(sender, c.position, tour_params_.cluster_id_cell_m);
-      candidates.push_back(c);
-    }
-  }
-  std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-    return a.gain != b.gain ? a.gain > b.gain : a.id < b.id;
-  });
-  std::vector<LiftedTarget> targets;
-  const auto box = robot_params_.getPlanningSize();
-  for (auto c : candidates) {
-    if (targets.size() == 64) {
-      ++counts.lifted_rejected_cap;
-      continue;
-    }
-    if (std::any_of(targets.begin(), targets.end(), [&](const auto& other) {
-          return (c.position - other.cluster.position).norm() <= fleet_params_.cluster_merge_radius_m;
-        })) {
-      ++counts.lifted_rejected_merged;
-      continue;
-    }
-    mgg::StateVec state(c.position.x(), c.position.y(), c.position.z(), 0);
-    std::vector<mgg::Vertex*> anchors;
-    global_graph_->getNearestVertices(&state, 5.0, &anchors);
-    mgg::Vertex* anchor = nullptr;
-    double best = std::numeric_limits<double>::infinity();
-    bool own_anchor_near = false;
-    for (auto* v : anchors) {
-      if (!v || v->lifted_peer_target || !global_graph_->inService(*v) ||
-          v->robot_id != static_cast<int>(planning_params_.robot_id)) continue;
-      own_anchor_near = true;
-      const double distance = (v->state.head<3>() - c.position).norm();
-      if (distance >= best || map_->getStaticStrictPathStatus(
-          v->state.head<3>() + robot_params_.center_offset,
-          c.position + robot_params_.center_offset, box) != mgg::VoxelStatus::kFree) continue;
-      best = distance;
-      anchor = v;
-    }
-    if (anchor) {
-      targets.push_back({c, anchor->id, best});
-    } else if (own_anchor_near) {
-      ++counts.lifted_rejected_link;
-    } else {
-      ++counts.lifted_rejected_no_anchor;
-    }
-  }
-  counts.lifted_admitted = static_cast<int>(targets.size());
-  const bool changed = targets.size() != lifted_targets_.size() ||
-      !std::equal(targets.begin(), targets.end(), lifted_targets_.begin(),
-          [](const auto& a, const auto& b) {
-            return a.cluster.id == b.cluster.id &&
-                a.cluster.owner_robot_id == b.cluster.owner_robot_id &&
-                a.cluster.gain == b.cluster.gain &&
-                a.cluster.position == b.cluster.position &&
-                a.anchor == b.anchor && a.length == b.length;
-          });
-  if (changed) {
-    withdrawLiftedTargets();
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-      auto& target = targets[i];
-      auto& c = target.cluster;
-      const mgg::StateVec state(c.position.x(), c.position.y(), c.position.z(), 0);
-      mgg::Vertex* endpoint = nullptr;
-      if (i < lifted_target_vertices_.size()) {
-        endpoint = findGlobalVertex(lifted_target_vertices_[i]);
-        endpoint->state = state; // never in the nearest-neighbour index
-      } else {
-        endpoint = new mgg::Vertex(global_graph_->generateVertexID(), state);
-        endpoint->robot_id = static_cast<int>(planning_params_.robot_id);
-        endpoint->lifted_peer_target = true;
-        global_graph_->addVertex(endpoint);
-        lifted_target_vertices_.push_back(endpoint->id);
-      }
-      global_graph_->addEdge(findGlobalVertex(target.anchor), endpoint, target.length);
-      c.representative_vertex_id = endpoint->id;
-      c.member_vertex_ids = {endpoint->id};
-    }
-    lifted_targets_ = std::move(targets);
-    ++graph_revision_;
-  }
-  std::vector<mgg::FrontierCluster> clusters;
-  for (const auto& target : lifted_targets_) clusters.push_back(target.cluster);
-  return clusters;
-}
-
-void PlannerNode::withdrawLiftedTargets() {
-  // Remove both Boost edges and adjacency used by non-Dijkstra searches.
-  // The pool remains bounded across withdrawal and re-admission.
-  for (const int id : lifted_target_vertices_) {
-    auto* v = findGlobalVertex(id);
-    if (!v) continue;
-    if (current_global_vertex_id_ == id) global_exploration_ongoing_ = false;
-    const auto neighbours = global_graph_->edge_map_[id];
-    for (const auto& [other, cost] : neighbours) {
-      (void)cost;
-      if (auto* u = findGlobalVertex(other)) global_graph_->removeEdge(v, u);
-      auto& edges = global_graph_->edge_map_[other];
-      edges.erase(std::remove_if(edges.begin(), edges.end(),
-          [id](const auto& edge) { return edge.first == id; }), edges.end());
-    }
-    global_graph_->edge_map_[id].clear();
-    v->type = mgg::VertexType::kUnvisited;
-    v->vol_gain = mgg::VolumetricGain();
-  }
-  lifted_targets_.clear();
-}
-
 std::vector<mgg::FrontierCluster> PlannerNode::globalFrontierClusters() {
   demoteFleetCoveredFrontiers();
   // Counts and the frontier flag are the owner's latest map evidence.
@@ -1339,32 +1147,17 @@ std::vector<mgg::FrontierCluster> PlannerNode::globalFrontierClusters() {
       *global_graph_, fleet_params_.cluster_merge_radius_m,
       tour_params_.min_cluster_gain, tour_params_.cluster_id_cell_m,
       [this](const mgg::Vertex& v) {
-        return !v.lifted_peer_target &&
-               (v.robot_id == static_cast<int>(planning_params_.robot_id) ||
-                (v.vol_gain.is_frontier && v.vol_gain.gain > 0.0));
+        return v.robot_id == static_cast<int>(planning_params_.robot_id) ||
+               (v.vol_gain.is_frontier && v.vol_gain.gain > 0.0);
       });
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-    auto peers = liftedPeerFrontiers();
-    clusters.insert(clusters.end(), peers.begin(), peers.end());
-  }
   cluster_ids_.stabilize(clusters, fleet_params_.cluster_merge_radius_m);
   return clusters;
-}
-
-mgg::FrontierCluster PlannerNode::tourValueCluster(const mgg::FrontierCluster& cluster) const {
-  auto value_cluster = cluster;
-  const auto* vertex = findGlobalVertex(cluster.representative_vertex_id);
-  if (!fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot &&
-      vertex && vertex->lifted_peer_target) {
-    value_cluster.owner_robot_id = static_cast<int>(planning_params_.robot_id);
-  }
-  return value_cluster;
 }
 
 int PlannerNode::capTourValues(mgg::TourCostMatrix& costs,
                                const std::vector<mgg::FrontierCluster>& clusters) const {
   if (objectiveRouteIsGuidance()) {
-    // V2 has no legacy greedy fallback after the tour. Distance orders
+    // Ground guidance has no greedy fallback after the tour. Distance orders
     // known work; it must not erase every remaining positive-gain target.
     // Reachability and ownership/cooldown exclusions remain unchanged.
     int excluded = 0;
@@ -1376,110 +1169,12 @@ int PlannerNode::capTourValues(mgg::TourCostMatrix& costs,
     }
     return excluded;
   }
-  auto value_clusters = clusters;
-  for (auto& cluster : value_clusters) cluster = tourValueCluster(cluster);
-  return mgg::capTourCostsByValue(costs, value_clusters, tour_params_.min_cluster_gain,
+  return mgg::capTourCostsByValue(costs, clusters, tour_params_.min_cluster_gain,
       static_cast<int>(planning_params_.robot_id), mgg::kGlobalOtherRobotPenalty);
-}
-
-bool PlannerNode::aerialLocalFrontiers() const {
-  return std::any_of(local_graph_->vertices_map_.begin(), local_graph_->vertices_map_.end(),
-      [](const auto& entry) {
-        return entry.second && entry.second->type == mgg::VertexType::kFrontier;
-      });
-}
-
-double PlannerNode::aerialGraphProgress(const Eigen::Vector3d& position) {
-  auto map_read = mapReadLease();
-  const auto* report = tour_distances_.from(*global_graph_, graph_revision_,
-                                          kHomeVertexId);
-  if (!report || !position.allFinite() || !map_->getStatus()) return mgg::kUnreachableCost;
-  mgg::StateVec state(position.x(), position.y(), position.z(), 0);
-  std::vector<mgg::Vertex*> anchors;
-  global_graph_->getNearestVertices(&state, 5.0, &anchors);
-  double nearest = mgg::kUnreachableCost;
-  double progress = mgg::kUnreachableCost;
-  for (const auto* v : anchors) {
-    if (!v || v->lifted_peer_target || !global_graph_->inService(*v) ||
-        v->robot_id != static_cast<int>(planning_params_.robot_id)) continue;
-    const double home = mgg::reachedDistance(*report, v->id);
-    const double link = (v->state.head<3>() - position).norm();
-    if (!std::isfinite(home) || link > nearest + 1e-6) continue;
-    if (map_->getStaticStrictPathStatus(v->state.head<3>() + robot_params_.center_offset,
-          position + robot_params_.center_offset, robot_params_.getPlanningSize()) !=
-        mgg::VoxelStatus::kFree) continue;
-    // Nearest certified anchor, not a straight-line distance from home.
-    // Ties take the smaller progress, conservatively at branches/loops.
-    if (link < nearest - 1e-6) progress = mgg::kUnreachableCost;
-    nearest = link;
-    progress = std::min(progress, home + link);
-  }
-  return progress;
-}
-
-double PlannerNode::aerialPeerProgress(int sender) {
-  const auto received = aerial_peer_received_.find(sender);
-  const auto snapshot = neighbour_roadmaps_.find(sender);
-  const auto frame = neighbour_frames_.find(sender);
-  Eigen::Isometry3d transform;
-  if (received == aerial_peer_received_.end() ||
-      secondsSince(received->second) > neighbour_transform_ttl_s_ ||
-      snapshot == neighbour_roadmaps_.end() || frame == neighbour_frames_.end() ||
-      !refreshNeighbourTransform(sender, frame->second) ||
-      !poses_->getRobotTransform(sender, transform)) return mgg::kUnreachableCost;
-  // Frontier vertices can be appended after trajectory vertices. Only the
-  // latest visited vertex is evidence of peer progress, not vertices.back().
-  const mgg::GraphExchangeVertex* latest = nullptr;
-  for (const auto& v : snapshot->second.vertices) {
-    if (v.visited && v.state.allFinite() && (!latest || v.id > latest->id)) latest = &v;
-  }
-  if (!latest) return mgg::kUnreachableCost;
-  Eigen::Vector3d position = transform * latest->state.head<3>();
-  position.z() += std::clamp(aerial_frontier_height_m_, aerial_min_height_m_, aerial_max_height_m_);
-  return aerialGraphProgress(position);
-}
-
-double PlannerNode::aerialFleetFront() {
-  if (droneExplorationV2()) return 0.0;
-  double front = -1.0;
-  aerial_front_peer_ = -1;
-  aerial_front_is_lower_bound_ = false;
-  for (const auto& [sender, snapshot] : neighbour_roadmaps_) {
-    (void)snapshot;
-    const double progress = aerialPeerProgress(sender);
-    if (!std::isfinite(progress)) {
-      aerial_front_is_lower_bound_ = true;
-    } else if (progress > front ||
-               (progress == front && sender < aerial_front_peer_)) {
-      front = progress;
-      aerial_front_peer_ = sender;
-    }
-  }
-  return front < 0.0 ? mgg::kUnreachableCost : front;
-}
-
-void PlannerNode::biasAerialTourCosts(mgg::TourCostMatrix& costs,
-                                     const std::vector<mgg::FrontierCluster>& clusters) {
-  if (fleet_ || robot_params_.type != mgg::RobotType::kAerialRobot ||
-      !std::isfinite(aerial_front_m_)) return;
-  const auto* home = tour_distances_.from(*global_graph_, graph_revision_,
-                                        kHomeVertexId);
-  if (!home) return;
-  // At most five metres of first-leg preference, never a feasibility or
-  // gain change. A nearby own frontier may still beat a distant scout target.
-  constexpr double kFrontBiasM = 5.0;
-  for (std::size_t i = 0; i < clusters.size(); ++i) {
-    const double progress = mgg::reachedDistance(*home, clusters[i].representative_vertex_id);
-    if (std::isfinite(progress) && std::isfinite(costs.from_robot[i])) {
-      costs.from_robot[i] += std::clamp(aerial_front_m_ + kFrontBiasM - progress, 0.0, kFrontBiasM);
-    }
-  }
 }
 
 std::vector<mgg::FrontierCluster> PlannerNode::tourCandidates(
     std::vector<mgg::FrontierCluster> clusters) {
-  aerial_fallback_remains_ = false;
-  aerial_unknown_progress_clusters_.clear();
   refreshScoutingExclusions();
   if (!scouting_zones_.empty()) {
     const std::size_t before = clusters.size();
@@ -1513,24 +1208,15 @@ std::vector<mgg::FrontierCluster> PlannerNode::tourCandidates(
       relinkAerialHome(link->id);
       auto costs = mgg::computeTourCosts(*global_graph_, graph_revision_, tour_distances_,
           link->id, current_state_[3], clusters, tour_params_.heading_weight);
-      const auto before_cap = costs.from_robot;
-      const std::vector<double> back = homeDistances(clusters);
-      if (!droneExplorationV2()) mgg::capTourCostsByReach(costs, back, flight_reach_m_);
       const auto before_value_cap = costs.from_robot;
       capTourValues(costs, clusters);
       std::vector<mgg::FrontierCluster> reachable;
       for (std::size_t i = 0; i < clusters.size(); ++i) {
-        const bool reach_capped =
-            std::isfinite(before_cap[i]) && !std::isfinite(before_value_cap[i]);
-        const std::string reach_note =
-            reach_capped ? noteReachCapReject(costs.distance_from_robot[i], back[i])
-                         : std::string();
         if (std::isfinite(costs.from_robot[i])) reachable.push_back(clusters[i]);
         else if (clusters[i].owner_robot_id == own_id) {
           RCLCPP_INFO(get_logger(), "aerial tour: own cluster %016llx unreachable: %s",
               static_cast<unsigned long long>(clusters[i].id),
               std::isfinite(before_value_cap[i]) ? "below distance-discounted value floor" :
-              reach_capped ? reach_note.c_str() :
               findGlobalVertex(clusters[i].representative_vertex_id) ?
                   "disconnected or search-time blocked" : "representative off graph");
         }
@@ -1540,41 +1226,11 @@ std::vector<mgg::FrontierCluster> PlannerNode::tourCandidates(
     const auto others = [own_id](const mgg::FrontierCluster& cluster) {
       return cluster.owner_robot_id != own_id;
     };
-    const bool aerial = robot_params_.type == mgg::RobotType::kAerialRobot && !droneExplorationV2();
-    if (!std::all_of(clusters.begin(), clusters.end(), others) ||
-        (aerial && aerialLocalFrontiers())) {
-      if (aerial) aerial_counters_.gate_own_or_local +=
-          std::count_if(clusters.begin(), clusters.end(), others);
+    if (!std::all_of(clusters.begin(), clusters.end(), others)) {
       clusters.erase(std::remove_if(clusters.begin(), clusters.end(), others),
                      clusters.end());
-    } else if (aerial && !clusters.empty()) {
-      const double drone = aerialGraphProgress(current_state_.head<3>());
-      const auto* home = tour_distances_.from(*global_graph_, graph_revision_,
-                                            kHomeVertexId);
-      clusters.erase(std::remove_if(clusters.begin(), clusters.end(), [&](const auto& c) {
-        const double peer = aerialPeerProgress(c.owner_robot_id);
-        const double target = home ? mgg::reachedDistance(*home, c.representative_vertex_id)
-                                   : mgg::kUnreachableCost;
-        const bool behind_peer = std::isfinite(target) && std::isfinite(peer) &&
-                                 target + 1e-6 < peer;
-        const bool behind_drone = std::isfinite(target) && std::isfinite(drone) &&
-                                  target + 1e-6 < drone;
-        aerial_counters_.gate_behind_peer += behind_peer;
-        aerial_counters_.gate_behind_drone += behind_drone;
-        if (behind_peer || behind_drone) return true;
-        if (!std::isfinite(drone) || !std::isfinite(peer) || !std::isfinite(target)) {
-          aerial_unknown_progress_clusters_.insert(c.id);
-          ++aerial_counters_.gate_unknown_progress;
-        } else {
-          ++aerial_counters_.gate_known_forward;
-        }
-        return false;
-      }), clusters.end());
     }
-    clusters = insideExplorationRegion(std::move(clusters));
-    aerial_fallback_remains_ = aerial &&
-        std::any_of(clusters.begin(), clusters.end(), others);
-    return clusters;
+    return insideExplorationRegion(std::move(clusters));
   }
   // Tour-exploration design §3.5: never a cluster another robot holds or a
   // peer explored; in a group with an award, the awarded bundle and the
@@ -1617,11 +1273,8 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
     std::string& note, bool* discovery_target) {
   note.clear();
   if (discovery_target) *discovery_target = false;
-  aerial_fallback_remains_ = false;
-  aerial_unknown_progress_clusters_.clear();
   if (!tour_params_.enabled ||
       (global_graph_->getNumVertices() <= 1 && !discovery_target)) {
-    if (global_graph_->getNumVertices() <= 1) tour_at_target_failures_.clear();
     tour_clusters_.clear();
     return std::nullopt;
   }
@@ -1648,8 +1301,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
                   planning_params_.edge_length_min;
         });
   }
-  const auto observed_global_clusters = clusters;
-  const auto observed_local_clusters = local_clusters;
   clusters = tourCandidates(std::move(clusters));
   if (allow_discovery) local_clusters = tourCandidates(std::move(local_clusters));
   const double now_s = now().seconds();
@@ -1658,8 +1309,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   // gain rising markedly), or the retry deadline (a clock that went
   // backwards counts as passed). Not any new graph revision: the roadmap
   // grows every cycle, and a cluster released at 103.5 s was offered and
-  // released again at 106.2 s (run 10b, robot_1). At-target failures ignore
-  // movement: it is not evidence that the frontier can now be observed.
+  // released again at 106.2 s (run 10b, robot_1).
   for (auto it = tour_set_aside_.begin(); it != tour_set_aside_.end();) {
     const TourSetAside& aside = it->second;
     const mgg::ClusterId id = it->first;
@@ -1678,9 +1328,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
             std::max(kTourSetAsideGainRise * aside.gain,
                      tour_params_.min_cluster_gain);
     const bool lapsed =
-        (!aside.at_target &&
-         (current_state_.head<3>() - aside.position).norm() >
-             kTourSetAsideMoveM) ||
+        (current_state_.head<3>() - aside.position).norm() > kTourSetAsideMoveM ||
         gain_rose || now_s < aside.at_s || now_s - aside.at_s >= aside.retry_s;
     it = lapsed ? tour_set_aside_.erase(it) : std::next(it);
   }
@@ -1709,63 +1357,12 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
       clusters = std::move(local_clusters);
     }
   }
-  // Keep backoff only for existing clusters, including ones temporarily
-  // reserved by peers. New evidence resets even an already-lapsed aside.
-  const auto& observed_clusters = discovery ? observed_local_clusters : observed_global_clusters;
-  for (auto it = tour_at_target_failures_.begin();
-       it != tour_at_target_failures_.end();) {
-    const auto cluster = std::find_if(
-        observed_clusters.begin(), observed_clusters.end(),
-        [&](const mgg::FrontierCluster& c) { return c.id == it->first; });
-    const double gain = it->second.gain;
-    const bool gain_rose = cluster != observed_clusters.end() && gain > 0.0 &&
-        cluster->gain - gain >
-            std::max(kTourSetAsideGainRise * gain, tour_params_.min_cluster_gain);
-    it = cluster == observed_clusters.end() || gain_rose
-             ? tour_at_target_failures_.erase(it) : std::next(it);
-  }
-  // Known-forward targets have priority, but a temporary route set-aside
-  // must not hide the unknown-progress fallback. Feasibility was checked
-  // before this tier preference; it is not a new motion certificate.
-  if (!fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot &&
-      std::any_of(clusters.begin(), clusters.end(), [this](const auto& c) {
-        return aerial_unknown_progress_clusters_.count(c.id) == 0;
-      })) {
-    const auto before = clusters.size();
-    clusters.erase(std::remove_if(clusters.begin(), clusters.end(), [this](const auto& c) {
-      return aerial_unknown_progress_clusters_.count(c.id) != 0;
-    }), clusters.end());
-    aerial_counters_.gate_unknown_deferred += before - clusters.size();
-  }
-  // Reached: within global_frontier_reach_m of it, as a repositioning's
-  // frontier is (onPlanRequest). The next solve chooses freely. A target
-  // released as reached once is not released again (tour_reached_cluster_).
-  // V2 releases on frontier completion or failure; proximity alone does not
-  // complete a coverage target or bypass its minimum residence.
-  for (const mgg::FrontierCluster& cluster : clusters) {
-    if (exploration_architecture_ != "v2" &&
-        cluster.id == tour_planner_->target() &&
-        cluster.id != tour_reached_cluster_ &&
-        (cluster.position - current_state_.head<3>()).norm() <=
-            global_frontier_reach_m_) {
-      tour_reached_cluster_ = cluster.id;
-      tour_planner_->releaseTarget();
-      break;
-    }
-  }
   // Without fleet assignment a cluster's worth is judged on every refresh,
   // on its current gain at its distance at the last solve: one crossing
   // the value floor either way solves the tour again at once, so a target
   // no longer worth its distance is not kept, nor one now worth it left
   // out, while the graph stays as it is (review r0, I-2).
   const int own_id = static_cast<int>(planning_params_.robot_id);
-  if (!droneExplorationV2() && !fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot) {
-    const double front = aerialFleetFront();
-    if (front != aerial_front_m_) {
-      aerial_front_m_ = front;
-      ++tour_assignment_version_;
-    }
-  }
   const bool worth_changed =
       !objectiveRouteIsGuidance() && !fleet_ &&
       std::any_of(clusters.begin(), clusters.end(),
@@ -1774,7 +1371,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
                         tour_value_distances_.find(cluster.id);
                     if (distance == tour_value_distances_.end()) return false;
                     return mgg::tourClusterWorthItsDistance(
-                               tourValueCluster(cluster), distance->second,
+                               cluster, distance->second,
                                tour_params_.min_cluster_gain, own_id,
                                mgg::kGlobalOtherRobotPenalty) !=
                            (tour_value_worth_.count(cluster.id) > 0);
@@ -1797,20 +1394,14 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
         discovery ? *local_graph_ : *global_graph_, graph_revision_,
         discovery ? discovery_distances : tour_distances_, link->id,
         current_state_[3], clusters, tour_params_.heading_weight);
-    const auto before_reach_cap = costs.from_robot;
     const std::vector<double> back = discovery
         ? std::vector<double>(clusters.size(), 0.0) : homeDistances(clusters);
     if (!droneExplorationV2()) mgg::capTourCostsByReach(costs, back, flight_reach_m_);
     if (fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot) {
       for (std::size_t i = 0; i < clusters.size(); ++i) {
         if (clusters[i].owner_robot_id == own_id && !std::isfinite(costs.from_robot[i])) {
-          const bool reach_capped = std::isfinite(before_reach_cap[i]);
-          const std::string reach_note =
-              reach_capped ? noteReachCapReject(costs.distance_from_robot[i], back[i])
-                           : std::string();
           RCLCPP_INFO(get_logger(), "aerial tour: own cluster %016llx unreachable: %s",
               static_cast<unsigned long long>(clusters[i].id),
-              reach_capped ? reach_note.c_str() :
               findGlobalVertex(clusters[i].representative_vertex_id) ?
                   "disconnected or search-time blocked" : "representative off graph");
         }
@@ -1841,32 +1432,11 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
         }
       }
     }
-    if (!droneExplorationV2()) biasAerialTourCosts(costs, clusters);
     tour_planner_->solve(clusters, costs, graph_revision_,
                          tour_assignment_version_, now_s);
-    if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-      mgg::ClusterId lifted_target = mgg::kNoCluster;
-      for (const mgg::FrontierCluster& cluster : clusters) {
-        if (cluster.id != tour_planner_->target()) continue;
-        const mgg::Vertex* representative =
-            findGlobalVertex(cluster.representative_vertex_id);
-        if (representative != nullptr && representative->lifted_peer_target) {
-          lifted_target = cluster.id;
-        }
-        break;
-      }
-      if (lifted_target != mgg::kNoCluster &&
-          lifted_target != aerial_counters_.lifted_selected_target) {
-        ++aerial_counters_.lifted_selected;
-      }
-      aerial_counters_.lifted_selected_target = lifted_target;
-    }
     tour_solve_ms_ = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - started)
                          .count();
-    if (tour_planner_->target() != tour_reached_cluster_) {
-      tour_reached_cluster_ = mgg::kNoCluster;
-    }
     publishTour();
   }
   tour_clusters_ = clusters;
@@ -1883,12 +1453,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
                   cluster.position.x(), cluster.position.y(),
                   cluster.position.z(), tour_solve_ms_);
     note = buf;
-    const mgg::Vertex* representative =
-        findGlobalVertex(cluster.representative_vertex_id);
-    if (representative != nullptr && representative->lifted_peer_target) {
-      note += ", lifted from robot " + std::to_string(cluster.owner_robot_id) +
-              "'s frontier";
-    }
     return cluster;
   }
   if (!tour_clusters_.empty() && tour_value_left_out_ > 0) {
@@ -1900,47 +1464,11 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   }
   note = tour_clusters_.empty() ? "; tour: no cluster"
                                 : "; tour: no reachable cluster";
-  if (!fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot && aerialLocalFrontiers()) {
-    note += "; own local frontiers take priority over lifted fallback";
-  }
   if (robot_params_.type == mgg::RobotType::kAerialRobot &&
       home_link_status_.rfind("unreachable", 0) == 0) {
     note += " (home " + home_link_status_ + ")";
   }
   return std::nullopt;
-}
-
-bool PlannerNode::tourKeepsRoute(int vertex_id) {
-  if (!tour_params_.enabled) return true;
-  const mgg::ClusterId target = tour_planner_->target();
-  if (target == mgg::kNoCluster) return true;
-  const auto clusters = tourCandidates(globalFrontierClusters());
-  if (!fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot &&
-      aerial_unknown_progress_clusters_.count(target) &&
-      std::any_of(clusters.begin(), clusters.end(), [this](const auto& c) {
-        return !aerial_unknown_progress_clusters_.count(c.id) && !tour_set_aside_.count(c.id);
-      })) return false;
-  for (const mgg::FrontierCluster& cluster : clusters) {
-    if (cluster.id != target) continue;
-    return std::find(cluster.member_vertex_ids.begin(),
-                     cluster.member_vertex_ids.end(),
-                     vertex_id) != cluster.member_vertex_ids.end();
-  }
-  return false;  // explored, reserved by a peer, or no longer this robot's
-}
-
-bool PlannerNode::localPathServesTour(const Eigen::Vector3d& viewpoint,
-                                      const Eigen::Vector3d& target) const {
-  const Eigen::Vector3d robot = current_state_.head<3>();
-  // PCI checks the endpoint against its planar reach_distance, not how
-  // far the path travels or how much closer it gets to the tour target.
-  if ((viewpoint - robot).head<2>().norm() <= reach_distance_) return false;
-  const Eigen::AngleAxisd to_lattice(-current_state_[3],
-                                     Eigen::Vector3d::UnitZ());
-  return mgg::localPathServesTarget(
-      Eigen::Vector3d::Zero(), to_lattice * (viewpoint - robot),
-      to_lattice * (target - robot), grid_params_.min_val,
-      grid_params_.max_val, global_frontier_reach_m_);
 }
 
 void PlannerNode::publishTour() {
@@ -2123,7 +1651,6 @@ void PlannerNode::relinkAerialHome(int robot_vertex_id) {
     home_link_status_ = "unreachable: home body not observed free";
     return;
   }
-  ++home_relink_attempts_;
   mgg::ExpandGraphReport rep;
   mgg::expandGraphEdges(*global_graph_, home, rep, ctx);
   if (rep.num_edges_added == 0) {
@@ -2131,7 +1658,6 @@ void PlannerNode::relinkAerialHome(int robot_vertex_id) {
     return;
   }
   ++graph_revision_;
-  ++home_relinks_;
   home_link_key_ = std::make_tuple(
       static_cast<const mgg::GraphManager*>(global_graph_.get()),
       graph_revision_, map_revision_);
@@ -2146,28 +1672,6 @@ void PlannerNode::relinkAerialHome(int robot_vertex_id) {
               home->state.x(), home->state.y(), home->state.z(),
               rep.num_edges_added,
               reached ? "reached from the robot" : "still not reached");
-}
-
-std::string PlannerNode::noteReachCapReject(double out_m, double back_m) {
-  AerialCounters& counts = aerial_counters_;
-  ++counts.reach_cap_rejects;
-  if (!std::isfinite(back_m)) ++counts.reach_cap_home_unreachable;
-  counts.last_reach_out_m = out_m;
-  counts.last_reach_back_m = back_m;
-  counts.last_reach_budget_m = flight_reach_m_;
-  char note[192];
-  if (std::isfinite(back_m)) {
-    std::snprintf(note, sizeof(note),
-                  "battery return reach cap (out %.1f m + back %.1f m > "
-                  "reach %.1f m)",
-                  out_m, back_m, flight_reach_m_);
-  } else {
-    std::snprintf(note, sizeof(note),
-                  "battery return reach cap (out %.1f m, no way back to home: "
-                  "%s; reach %.1f m)",
-                  out_m, home_link_status_.c_str(), flight_reach_m_);
-  }
-  return note;
 }
 
 namespace {
@@ -2188,80 +1692,6 @@ std::string jsonString(const std::string& text) {
   return out + "\"";
 }
 }  // namespace
-
-std::string PlannerNode::aerialStatusJson() const {
-  const AerialCounters& c = aerial_counters_;
-  const auto home_it = global_graph_->vertices_map_.find(kHomeVertexId);
-  const mgg::Vertex* home =
-      home_it == global_graph_->vertices_map_.end() ? nullptr : home_it->second;
-  const auto home_edges = global_graph_->edge_map_.find(kHomeVertexId);
-  std::string j = "{\"robot_id\":" + std::to_string(planning_params_.robot_id);
-  const auto recovery = mola_map_ != nullptr
-      ? mola_map_->aerialRootRecoveryStats()
-      : mgg::MolaMap::AerialRootRecoveryStats{};
-  j += ",\"root_recovery\":{\"uses\":" + std::to_string(recovery.uses) +
-       ",\"last_exempted_cells\":" + std::to_string(recovery.exempted_cells) +
-       ",\"last_direction\":[" + jsonNumber(recovery.direction.x()) + "," +
-       jsonNumber(recovery.direction.y()) + "," +
-       jsonNumber(recovery.direction.z()) + "]}";
-  j += ",\"home\":{\"status\":" + jsonString(home_link_status_) +
-       ",\"x\":" + jsonNumber(home ? home->state.x() : NAN) +
-       ",\"y\":" + jsonNumber(home ? home->state.y() : NAN) +
-       ",\"z\":" + jsonNumber(home ? home->state.z() : NAN) +
-       ",\"lifted\":" + (home_seeded_landed_ ? "true" : "false") +
-       ",\"edges\":" +
-       std::to_string(home_edges == global_graph_->edge_map_.end()
-                          ? 0 : home_edges->second.size()) +
-       ",\"reroots\":" + std::to_string(home_reroots_) +
-       ",\"relink_attempts\":" + std::to_string(home_relink_attempts_) +
-       ",\"relinks\":" + std::to_string(home_relinks_) + "}";
-  j += ",\"flown\":{\"breadcrumbs\":" +
-       std::to_string(flown_trail_counters_.added) +
-       ",\"merged\":" + std::to_string(flown_trail_counters_.merged) +
-       ",\"joined\":" + std::to_string(flown_trail_counters_.joined) +
-       ",\"given_up\":" + std::to_string(flown_trail_counters_.expired) +
-       ",\"capped\":" + std::to_string(flown_trail_counters_.capped) +
-       ",\"pending\":" + std::to_string(flown_trail_.pending.size()) +
-       ",\"chained\":" + (flown_trail_.head_vertex_id >= 0 ? "true" : "false") +
-       ",\"map_corrections\":" + std::to_string(map_corrections_.load()) + "}";
-  j += ",\"lifted\":{\"proposed\":" + std::to_string(c.lifted_proposed) +
-       ",\"admitted\":" + std::to_string(c.lifted_admitted) +
-       ",\"rejected\":{\"gain\":" + std::to_string(c.lifted_rejected_gain) +
-       ",\"cap\":" + std::to_string(c.lifted_rejected_cap) +
-       ",\"merged\":" + std::to_string(c.lifted_rejected_merged) +
-       ",\"no_anchor\":" + std::to_string(c.lifted_rejected_no_anchor) +
-       ",\"link\":" + std::to_string(c.lifted_rejected_link) +
-       ",\"scouting\":" + std::to_string(c.lifted_rejected_scouting) +
-       "},\"senders_unplaced\":" + std::to_string(c.lifted_senders_unplaced) +
-       ",\"selected\":" + std::to_string(c.lifted_selected) + "}";
-  j += ",\"progress_gate\":{\"own_or_local\":" + std::to_string(c.gate_own_or_local) +
-       ",\"behind_peer\":" + std::to_string(c.gate_behind_peer) +
-       ",\"behind_drone\":" + std::to_string(c.gate_behind_drone) +
-       ",\"known_forward\":" + std::to_string(c.gate_known_forward) +
-       ",\"unknown_progress\":" + std::to_string(c.gate_unknown_progress) +
-       ",\"unknown_deferred\":" + std::to_string(c.gate_unknown_deferred) + "}";
-  j += ",\"front_peer\":" + std::to_string(aerial_front_peer_) +
-       ",\"front_is_lower_bound\":" + (aerial_front_is_lower_bound_ ? "true" : "false");
-  j += ",\"reach_cap\":{\"rejects\":" + std::to_string(c.reach_cap_rejects) +
-       ",\"home_unreachable\":" + std::to_string(c.reach_cap_home_unreachable) +
-       ",\"last_out_m\":" + jsonNumber(c.last_reach_out_m) +
-       ",\"last_back_m\":" + jsonNumber(c.last_reach_back_m) +
-       ",\"last_budget_m\":" + jsonNumber(c.last_reach_budget_m) +
-       ",\"reach_m\":" + jsonNumber(flight_reach_m_) + "}";
-  j += ",\"tour\":{\"in_reach_set_aside\":" +
-       std::to_string(tour_in_reach_set_aside_) + "}";
-  const ScoutingExclusionCounters& x = scouting_counters_;
-  j += ",\"scouting_exclusions\":{\"in_force\":" +
-       std::to_string(scouting_exclusion_centres_.size()) +
-       ",\"accepted\":" + std::to_string(x.messages_accepted) +
-       ",\"rejected_frame\":" + std::to_string(x.messages_wrong_frame) +
-       ",\"rejected_invalid\":" + std::to_string(x.messages_invalid) +
-       ",\"lapsed\":" + std::to_string(x.lapsed) +
-       ",\"targets_refused\":" + std::to_string(x.targets_refused) +
-       ",\"viewpoints_refused\":" + std::to_string(x.viewpoints_refused) +
-       ",\"paths_refused\":" + std::to_string(x.paths_refused) + "}";
-  return j + "}";
-}
 
 std::vector<double> PlannerNode::homeDistances(
     const std::vector<mgg::FrontierCluster>& clusters) {
@@ -2374,47 +1804,6 @@ std::vector<Eigen::Vector3d> PlannerNode::fleetExclusions() {
   return points;
 }
 
-bool PlannerNode::settleIdleRobot(std::string& summary, bool& complete) {
-  if (fleet_ && fleet_->leaving()) return false;
-  const double now_s = now().seconds();
-  if (fleet_->inGroup(now_s)) {
-    if (fleet_->requestAnswered()) {
-      // As a failed global search is (review r0, I-2): not exploration
-      // complete while the lattice still sees gain it cannot send a path
-      // to, nor the first time after a graph rebuild dropped frontiers.
-      if (local_gain_remains_now_) {
-        summary +=
-            "; the fleet's award leaves it nothing, but local gain remains: "
-            "no path";
-      } else if (frontiers_dropped_in_rebuild_ > 0) {
-        summary += "; the fleet's award leaves it nothing, but a graph "
-                   "rebuild dropped " +
-                   std::to_string(frontiers_dropped_in_rebuild_) +
-                   " frontier(s): no path";
-        frontiers_dropped_in_rebuild_ = 0;
-      } else if (const std::string withheld = completionWithheld();
-                 !withheld.empty()) {
-        summary += "; the fleet's award leaves it nothing, but " + withheld +
-                   ": no path";
-      } else {
-        complete = true;
-        summary +=
-            "; exploration complete for this robot: the fleet's award "
-            "leaves it nothing";
-      }
-    } else {
-      if (!fleet_->awaitingAuction()) fleet_->requestAuction();
-      summary += "; its bundle is done: waiting for the auction it asked for";
-    }
-    return true;
-  }
-  const int taken = fleet_->takeOverOldestClaim(now_s);
-  if (taken < 0) return false;
-  summary += "; took over silent robot " + std::to_string(taken) +
-             "'s claims";
-  return true;
-}
-
 mgg::MolaMap::ReadLease PlannerNode::mapReadLease() const {
   return mola_map_ != nullptr ? mola_map_->acquireReadLease()
                               : mgg::MolaMap::ReadLease{};
@@ -2490,14 +1879,10 @@ void PlannerNode::refreshMapRevision() {
       global_graph_->reset();
       flown_trail_ = mgg::FlownTrail{};
       local_graph_->reset();
-      // Lifted slots are graph vertex IDs, not reusable across an epoch.
-      lifted_target_vertices_.clear();
-      lifted_targets_.clear();
       global_graph_->setRobotId(static_cast<int>(planning_params_.robot_id));
       local_graph_->setRobotId(static_cast<int>(planning_params_.robot_id));
       ++graph_revision_;
       best_path_.clear();
-      global_exploration_ongoing_ = false;
       standing_start_xy_.reset();
       left_standing_start_ = false;
       bootstrap_started_ns_ = 0;
@@ -2533,15 +1918,11 @@ void PlannerNode::refreshMapRevision() {
 
 void PlannerNode::followMapCorrection(const Eigen::Isometry3d& delta) {
   const int own = static_cast<int>(planning_params_.robot_id);
-  // Lifted targets are peers' frontiers placed by their transforms, and
-  // anchored on vertices that move: placed again by the next query.
-  withdrawLiftedTargets();
   global_graph_->setEdgeRecertifier(
       [this](const mgg::Vertex& a, const mgg::Vertex& b, bool terrain_changed) {
         mgg::ExpandGraphReport report;
         // Own aerial roadmap edges have no height band: keep flown heights.
-        // EGO enforces the execution band; only lifted peer targets use MGG's
-        // aerial_min/max_height_m.
+        // EGO enforces the execution band.
         return mgg::correctedRoadmapEdgeTraversable(
             makeGlobalContext(), a, b, terrain_changed, report);
       });
@@ -2568,7 +1949,6 @@ void PlannerNode::followMapCorrection(const Eigen::Isometry3d& delta) {
   local_graph_->reset();
   local_graph_->setRobotId(own);
   best_path_.clear();
-  global_exploration_ongoing_ = false;
   ++graph_revision_;
   ++map_corrections_;
   const Eigen::Vector3d shift = delta.translation();
@@ -2648,7 +2028,6 @@ PlannerNode::StandingStartScope::~StandingStartScope() {
   if (--node.standing_start_scope_depth_ == 0) {
     node.plan_standing_start_.reset();
     node.plan_own_body_known_free_.reset();
-    node.plan_reverse_edges_.clear();
   }
 }
 
@@ -2727,7 +2106,6 @@ std::vector<Eigen::Vector3d> PlannerNode::selectionExclusions() {
 
 mgg::RecomputeGainFn PlannerNode::globalFrontierGain() {
   return [this](mgg::Vertex& vertex) {
-    if (vertex.lifted_peer_target) return;
     if (vertex.robot_id != static_cast<int>(planning_params_.robot_id)) {
       auto& gain = vertex.vol_gain;
       const bool aerial_owner = robot_params_.type == mgg::RobotType::kGroundRobot &&
@@ -2837,8 +2215,6 @@ void PlannerNode::applyLatestOdometryImpl() {
 
   auto map_read = mapReadLease();
   refreshMapRevision();
-  forgetReverseExitIfOffRoute();
-  expireReverseExitExclusions();
   seedGlobalGraph();
   if (home_state_wait_started_) return;
   // On start, or after the graph was lost, it holds only its seed.
@@ -3179,7 +2555,6 @@ void PlannerNode::onNeighbourTransforms(
     neighbour_transforms_[t.child_frame_id] = {t_ours_theirs, now};
   }
   readmitQuarantinedNeighbours();
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) liftedPeerFrontiers();
 }
 
 void PlannerNode::readmitQuarantinedNeighbours() {
@@ -3218,10 +2593,6 @@ void PlannerNode::readmitQuarantinedNeighbours() {
 }
 
 std::string PlannerNode::completionWithheld() const {
-  if (!fleet_ && robot_params_.type == mgg::RobotType::kAerialRobot &&
-      aerial_fallback_remains_) {
-    return "eligible forward or unknown-progress peer frontiers remain";
-  }
   const std::size_t outstanding =
       std::max<std::size_t>(roadmaps_to_readmit_.size(),
                             static_cast<std::size_t>(
@@ -3235,18 +2606,6 @@ std::string PlannerNode::completionWithheld() const {
   }
   if (global_frontier_not_routed_) {
     return "the global search found a frontier it could not route to";
-  }
-  // Retention's veto on a global route counts only while that target's
-  // exclusion lives: a given-up target is unreachable from here, and a
-  // lapsed one is back in the search (run14 review r3).
-  if (global_target_refused_by_retention_ &&
-      std::any_of(reverse_exit_exclusions_.begin(), reverse_exit_exclusions_.end(),
-                  [this](const ReverseExitExclusion& exclusion) {
-                    return !exclusion.given_up && reverseExitExclusionActive(exclusion) &&
-                           (exclusion.position - *global_target_refused_by_retention_).norm() <=
-                               reach_distance_ + mgg::kViewpointArrivalSlack;
-                  })) {
-    return "the route to its global frontier was refused a reverse exit";
   }
   return "";
 }
@@ -3267,7 +2626,6 @@ bool PlannerNode::refreshNeighbourTransform(int sender,
 }
 
 void PlannerNode::withdrawUnplacedNeighbours() {
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) liftedPeerFrontiers();
   for (const auto& [robot, frame] : neighbour_frames_) {
     if (refreshNeighbourTransform(robot, frame)) continue;
     if (global_graph_->isQuarantined(robot) ||
@@ -3387,15 +2745,9 @@ void PlannerNode::onNeighbourGraph(mgg_msgs::msg::Graph::ConstSharedPtr msg) {
 
   const mgg::GraphExchange incoming = fromGraphMsg(*msg);
   neighbour_roadmaps_[sender] = incoming;
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-    aerial_peer_received_[sender] = std::chrono::steady_clock::now();
-  }
-  // Ground coordinates cannot be aerial rendezvous. Keep their evidence as
-  // targets only; never import a sender's edges into the aerial roadmap.
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-    liftedPeerFrontiers();
-    return;
-  }
+  // Ground coordinates cannot be aerial rendezvous: never import a sender's
+  // edges into the aerial roadmap.
+  if (robot_params_.type == mgg::RobotType::kAerialRobot) return;
   const mgg::MergeResult r = mergeNeighbourRoadmap(incoming);
   if (r.merged && !global_graph_->isQuarantined(sender)) {
     roadmaps_to_readmit_.erase(sender);
@@ -3701,19 +3053,6 @@ bool PlannerNode::rebuildGlobalGraphFromKeyframes(
                 report.home_component_vertices, roadmap_rebuilds_refused_);
     return false;
   }
-  // The old graph's own frontiers go with it (none is carried over); the
-  // next failed global search is then not exploration complete.
-  int dropped = 0;
-  const int own = static_cast<int>(planning_params_.robot_id);
-  for (const auto& entry : global_graph_->vertices_map_) {
-    const mgg::Vertex* vertex = entry.second;
-    if (vertex != nullptr && vertex->robot_id == own &&
-        vertex->type == mgg::VertexType::kFrontier &&
-        global_graph_->inService(*vertex)) {
-      ++dropped;
-    }
-  }
-  if (dropped > 0) frontiers_dropped_in_rebuild_ = dropped;
   // Neighbours whose roadmap the old graph held, joined or quarantined.
   for (const auto& entry : neighbour_roadmaps_) {
     const auto merged = global_graph_->merged_graphs_.find(entry.first);
@@ -3728,8 +3067,6 @@ bool PlannerNode::rebuildGlobalGraphFromKeyframes(
   flown_trail_.head_vertex_id = -1;
   flown_trail_.vertices_added = 0;
   global_root_supported_ = true;
-  global_exploration_ongoing_ = false;
-  current_global_vertex_id_ = -1;
   last_state_marker_ = current_state_;
   ++graph_revision_;
   ++roadmap_rebuilds_;
@@ -3750,7 +3087,6 @@ bool PlannerNode::rebuildGlobalGraphFromKeyframes(
   for (int s = 1; s < 8; ++s) {
     add_refusals(report.chain_refusals_by_status[s], kRefusals[s]);
   }
-  add_refusals(report.chain_refusals_geofence, "geofence");
   add_refusals(report.chain_refusals_tilted, "tipped");
   const mgg::Vertex* home = global_graph_->getVertex(0);
   RCLCPP_INFO(get_logger(),
@@ -3788,7 +3124,6 @@ void PlannerNode::advanceFlownTrail(bool sample_pose) {
       sample_pose &&
       mgg::sampleFlownPose(flown_trail_, current_state_, now_s, params);
   const int discarded = mgg::trimFlownTrail(flown_trail_, params, now_s);
-  flown_trail_counters_.expired += discarded;
   if (discarded > 0) {
     RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 5000,
@@ -3811,11 +3146,6 @@ void PlannerNode::advanceFlownTrail(bool sample_pose) {
       global_graph_->getNumEdges() != edges) {
     ++graph_revision_;
   }
-  flown_trail_counters_.added += report.added;
-  flown_trail_counters_.merged += report.merged;
-  flown_trail_counters_.joined += report.joined;
-  flown_trail_counters_.expired += report.expired;
-  flown_trail_counters_.capped += report.capped;
   if (report.expired > 0 || report.capped > 0) {
     RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 5000,
@@ -3927,120 +3257,6 @@ void PlannerNode::expandGlobalGraphTimerCallbackImpl() {
   }
 }
 
-void PlannerNode::addRefPathToGraph(const std::vector<mgg::StateVec>& path) {
-  if (path.size() < 2 || global_graph_->getNumVertices() == 0) return;
-  // Upstream added the lattice vertices themselves when it could
-  // (rrg.cpp:4549), which carries the leaf's frontier mark and gain across.
-  // The poses of a lattice path are lattice states, so look each one up; a
-  // shortcut path is not, and enters as poses.
-  std::vector<mgg::Vertex*> lattice;
-  lattice.reserve(path.size());
-  for (const mgg::StateVec& pose : path) {
-    mgg::Vertex* vertex = nullptr;
-    if (!local_graph_->getNearestVertexInRange(&pose, 1e-6, &vertex) ||
-        vertex == nullptr) {
-      lattice.clear();
-      break;
-    }
-    lattice.push_back(vertex);
-  }
-  const mgg::ExpandContext ctx = makeGlobalContext();
-  // The lattice's gain outside an exploration region counts nothing there
-  // (buildLocalGraph): carried across, it would demote the roadmap's own
-  // frontiers outside the region for good. Those vertices enter as poses.
-  mgg::UsableVertexFn carries_gain;
-  // Those inside it counted only what they see inside it, which may leave a
-  // frontier at the boundary without gain (review r0, P1): they carry the
-  // gain of all they see instead, scored as a frontier re-check scores it,
-  // so an update that finds them explored still demotes them.
-  std::vector<std::unique_ptr<mgg::Vertex>> unrestricted;
-  if (exploration_region_) {
-    carries_gain = [region = *exploration_region_](const mgg::Vertex& vertex) {
-      return region.isInsideSpace(vertex.state.head<3>());
-    };
-    const mgg::RecomputeGainFn whole_view = globalFrontierGain();
-    for (mgg::Vertex*& vertex : lattice) {
-      if (!carries_gain(*vertex)) continue;
-      auto rescored = std::make_unique<mgg::Vertex>(*vertex);
-      // Scored on this robot's map: globalFrontierGain scores another
-      // robot's vertex from its owner's reported counts instead.
-      rescored->robot_id = static_cast<int>(planning_params_.robot_id);
-      whole_view(*rescored);
-      if (rescored->vol_gain.is_frontier) {
-        rescored->type = mgg::VertexType::kFrontier;
-      } else if (rescored->type == mgg::VertexType::kFrontier) {
-        rescored->type = mgg::VertexType::kUnvisited;
-      }
-      vertex = rescored.get();
-      unrestricted.push_back(std::move(rescored));
-    }
-    global_space_.setCenter(current_state_, /*use_extension=*/true);
-  }
-  std::vector<mgg::Vertex*> added_vertices;
-  const auto add = [&]() {
-    return lattice.empty()
-               ? mgg::addRefPathToGraph(*global_graph_, path, ctx,
-                                        global_vertex_spacing_,
-                                        &added_vertices)
-               : mgg::addRefPathToGraph(*global_graph_, lattice, ctx,
-                                        global_vertex_spacing_,
-                                        &added_vertices, carries_gain);
-  };
-  int before = global_graph_->getNumVertices();
-  bool added = add();
-  // Only when the graph reaches none of the path's poses: a path it
-  // reaches but refused to link (a wedged start) is no reason to replace
-  // it. The rebuilt graph replaces it only if the path joins it.
-  if (!added &&
-      std::none_of(path.begin(), path.end(),
-                   [this](const mgg::StateVec& pose) {
-                     return globalGraphReaches(pose);
-                   })) {
-    int rebuilt_before = 0;
-    std::vector<mgg::Vertex*> rebuilt_added;
-    const bool rebuilt = rebuildGlobalGraphFromKeyframes(
-        RoadmapRebuildTrigger::kPathUnlinkable,
-        "an exploration path could not be linked",
-        [&](mgg::GraphManager& graph) -> mgg::Vertex* {
-          rebuilt_before = graph.getNumVertices();
-          const bool joined =
-              lattice.empty()
-                  ? mgg::addRefPathToGraph(graph, path, ctx,
-                                           global_vertex_spacing_,
-                                           &rebuilt_added)
-                  : mgg::addRefPathToGraph(graph, lattice, ctx,
-                                           global_vertex_spacing_,
-                                           &rebuilt_added, carries_gain);
-          return joined && !rebuilt_added.empty() ? rebuilt_added.front()
-                                                  : nullptr;
-        });
-    if (rebuilt) {
-      before = rebuilt_before;
-      added_vertices = rebuilt_added;
-      added = true;
-    }
-  }
-  if (!added) {
-    RCLCPP_WARN(get_logger(),
-                "exploration path not added to the global graph: none of its "
-                "%zu poses from (%.2f, %.2f, %.2f) could be linked",
-                path.size(), path.front().x(), path.front().y(),
-                path.front().z());
-    return;
-  }
-  if (global_graph_->getNumVertices() != before) ++graph_revision_;
-  // Where the path joined: at its start, or farther along when the start
-  // could not be linked.
-  const double joined_from_start_m =
-      (added_vertices.front()->state.head<2>() - path.front().head<2>())
-          .norm();
-  RCLCPP_INFO(get_logger(),
-              "global graph: +%d vertices from the exploration path, joined "
-              "%.2f m from its start (%d vertices, %d edges)",
-              global_graph_->getNumVertices() - before, joined_from_start_m,
-              global_graph_->getNumVertices(), global_graph_->getNumEdges());
-}
-
 void PlannerNode::addFrontiers() {
   if (local_graph_->getNumVertices() < 2 ||
       global_graph_->getNumVertices() == 0) {
@@ -4123,7 +3339,6 @@ bool PlannerNode::groundPosePairsAdmissible(
 
 void PlannerNode::shortcutAndResample(std::vector<mgg::StateVec>& path,
                                       const mgg::PathOkFn& turns_ok,
-                                      const mgg::PathOkFn& corridor_ok,
                                       bool lattice_route) {
   path_shortcut_from_ = static_cast<int>(path.size());
   path_shortcut_corners_ = path_shortcut_from_;
@@ -4188,13 +3403,8 @@ void PlannerNode::shortcutAndResample(std::vector<mgg::StateVec>& path,
   for (const mgg::StateVec& s : path) points.push_back(s.head(3));
   const mgg::PathType unshortcut = points;
   const bool unshortcut_ok = turns_ok && turns_ok(unshortcut);
-  if (corridor_ok && !corridor_ok(unshortcut)) {
-    path.clear();
-    return;
-  }
   const mgg::PathOkFn admissible = [&](const mgg::PathType& trial) {
-    return (!unshortcut_ok || turns_ok(trial)) &&
-           (!corridor_ok || corridor_ok(trial));
+    return !unshortcut_ok || turns_ok(trial);
   };
   // The same bounded clearance measure as lattice selection; per-call
   // caching cannot outlive the map's read lease or retain transient
@@ -4259,8 +3469,7 @@ void PlannerNode::shortcutAndResample(std::vector<mgg::StateVec>& path,
     path_shortcut_corners_ = static_cast<int>(points.size());
     ++shortcut_turn_reverts_;
     RCLCPP_WARN(get_logger(),
-                "shortcut route fails turn or reverse-corridor checks; sent "
-                "unshortcut (%d so far)",
+                "shortcut route fails turn checks; sent unshortcut (%d so far)",
                 shortcut_turn_reverts_);
   }
   // The route as sent keeps MGG's native step contract over the ground
@@ -4312,10 +3521,6 @@ std::string PlannerNode::buildLocalGraph() {
   refreshScoutingExclusions();
   const FlagScope exploring(exploration_route_);
   best_path_.clear();
-  best_path_from_global_graph_ = false;
-  boxed_in_without_departure_now_ = false;
-  local_gain_remains_now_ = false;
-  low_gain_path_now_ = false;
   if (!have_odometry_) return "no odometry received yet";
   if (home_state_wait_started_) return "waiting for flight_state";
   if (!map_->getStatus()) {
@@ -4327,12 +3532,6 @@ std::string PlannerNode::buildLocalGraph() {
     return "map is empty; no point cloud received yet";
   }
 
-  // Per-phase timing. A cycle that never returns says nothing about which of
-  // the phases is responsible, and they scale with completely different
-  // things: the sweep with the lattice volume, the gain with the number of
-  // viewpoints times the sensor's ray count, the selection with the graph.
-  using Clock = std::chrono::steady_clock;
-  const auto t_start = Clock::now();
   seedGlobalGraph();
 
   // The last local graph's frontier paths go into the global graph before
@@ -4354,16 +3553,6 @@ std::string PlannerNode::buildLocalGraph() {
   local_graph_->addVertex(root);
   ++planner_trigger_count_;
   const std::optional<mgg::StandingStart> standing = standingStart();
-  const mgg::StandingStart* standing_on = standing ? &*standing : nullptr;
-  // A robot that may stand blind at its start, and cannot tell, is told
-  // of in every plan (runs 9 and 10).
-  const std::string standing_note =
-      standing_start_unread_keyframes_.empty()
-          ? (standing ? "; standing start: active"
-                      : left_standing_start_ ? "; standing start: expired"
-                                             : "; standing start: inactive")
-          : "; standing start: inactive (no keyframes at " +
-                standing_start_unread_keyframes_ + ")";
 
   // The lattice checks each vertex's footprint from every edge that meets
   // it. Its ground lookups are shared for this plan only: the map is held
@@ -4377,7 +3566,6 @@ std::string PlannerNode::buildLocalGraph() {
     const auto slice = innerDeadline(lattice_deadline_, ground_exploration_lattice_budget_s_);
     if (!ctx.deadline || slice < *ctx.deadline) ctx.deadline = slice;
   }
-  const auto t_global = Clock::now();
   // The lattice is laid out around the root at driving height, where the
   // root vertex is; a ground robot's odometry origin sits lower than that.
   const mgg::GridGraphResult r = buildGridGraph(
@@ -4386,7 +3574,6 @@ std::string PlannerNode::buildLocalGraph() {
     return "grid bounds invalid: min_val must be <= 0, max_val >= 0 and "
            "resolution non-zero";
   }
-  const auto t_grid = Clock::now();
   // Global space is defined in world frame and must remain static at world origin.
   mgg::GainContext gain_ctx = makeGainContext();
   // An operator region limits new exploration, not persistent frontier
@@ -4410,9 +3597,6 @@ std::string PlannerNode::buildLocalGraph() {
     gain_rays += entry.second->vol_gain.gain_rays_cast;
     gain_visits += entry.second->vol_gain.gain_voxel_visits;
   }
-  // Frontiers given up as unreachable from here (retention refused three
-  // times) are no local gain remaining: they must not hold completion back
-  // (run14 review r2), here or in the fleet's settling.
   int outstanding_frontiers = 0;
   for (const auto& entry : local_graph_->vertices_map_) {
     if (entry.second != nullptr &&
@@ -4422,8 +3606,7 @@ std::string PlannerNode::buildLocalGraph() {
       // Do not confuse the robot's own spot with a large endpoint tolerance.
       const bool at_ground_root = robot_params_.type == mgg::RobotType::kGroundRobot &&
           (entry.second->state.head<2>() - root_state.head<2>()).norm() <= planning_params_.edge_length_min;
-      if (!at_ground_root && !reverseExitEndpointGivenUp(entry.second->state))
-        ++outstanding_frontiers;
+      if (!at_ground_root) ++outstanding_frontiers;
     }
   }
   RCLCPP_INFO(get_logger(),
@@ -4443,497 +3626,20 @@ std::string PlannerNode::buildLocalGraph() {
   // The graph's frontiers are worth keeping whether or not a path is chosen.
   add_frontiers_to_global_graph_ = local_graph_->getNumVertices() > 1;
 
-  // Temporary v2 discovery only: never select an executable lattice path
-  // or enter the legacy spin/departure logic below.
-  if (objectiveRouteIsGuidance()) {
-    addFrontiers();
-    add_frontiers_to_global_graph_ = false;
-    // Frontier leaves the clustering drops (principal paths shorter than
-    // principle_path_min_length) are still unexplored: never COMPLETE.
-    guidance_discovery_complete_ = !r.hit_limit &&
-        local_graph_->getNumVertices() > 1 && outstanding_frontiers == 0;
-    return "guidance frontier discovery";
-  }
-
-  // The aerial tour must see this lattice's frontiers now, not a plan later
-  // after it has already committed to a lifted target behind the fleet.
-  if (robot_params_.type == mgg::RobotType::kAerialRobot && add_frontiers_to_global_graph_) {
-    addFrontiers();
-    add_frontiers_to_global_graph_ = false;
-  }
-
-  const auto t_gain = Clock::now();
-  // Paths are penalised for leaving the way the robot faces
-  // (path_direction_penalty): exploration goes on in the direction the
-  // robot is already driving, rather than turning back for a similar gain
-  // (run 6). Toward a target the robot has no route to yet, the direction is
-  // the one to the target. It stays a preference: a path round an obstacle
-  // that first heads away is discounted, not refused.
-  const double selection_direction =
-      exploration_target_.has_value()
-          ? std::atan2(exploration_target_->y() - current_state_.y(),
-                       exploration_target_->x() - current_state_.x())
-          : current_state_[3];
-  // A ground robot turns sharply only on level ground with room to turn in
-  // place; a path that turns elsewhere is taken only when no other path
-  // would be.
-  int room_occupied = 0, room_unobserved = 0;
-  const auto room_to_turn = [&](const mgg::StateVec& pose, bool allow_prior = true) {
-    if (!mgg::turnClear(*map_, robot_params_, pose)) {
-      ++room_occupied;
-      return false;
-    }
-    if (!mgg::turnSpaceObserved(*map_, robot_params_, planning_params_, pose,
-                               allow_prior ? standing_on : nullptr)) {
-      ++room_unobserved;
-      return false;
-    }
-    return true;
-  };
-  mgg::PathTurnCheck turn_check(*local_graph_, robot_params_, room_to_turn,
-      nullptr, false, [this](const auto& a, const auto& b) {
-        return mgg::turnTransitionClear(*map_, robot_params_, a, b);
-      });
-  turn_check.setRobotTilt(root_state.head<3>(), current_tilt_);
-  // Where the lattice is too sparse to fit the ground, the map measures it.
-  turn_check.setUnmeasuredSlope([this](const Eigen::Vector3d& position) {
-    return mgg::groundSlope(
-        *ground_, position,
-        std::max(robot_params_.size.x(), robot_params_.size.y()));
-  });
-  mgg::PathTurnsFn turns_admissible;
-  mgg::SharpTurnAllowedFn sharp_turn_allowed;
-  // A path end on a slope, which needs no observed turn space, needs room
-  // to turn within kDepartureMaxM back along its path (review r0, P1).
-  mgg::SlopeEndRetreat slope_end_retreat;
-  // Unlike outward root edges, an escape has no blind-start allowance.
-  mgg::GroundProjection reverse_ground(*map_, planning_params_, true);
-  const auto reverse_edge = [&](const mgg::StateVec& from, const mgg::StateVec& to) {
-    return reverseExitEdge(reverse_ground, from, to);
-  };
-  std::map<std::pair<int, int>, bool> reverse_edges;
-
-  if (robot_params_.type == mgg::RobotType::kGroundRobot) {
-    turns_admissible = std::ref(turn_check);
-    sharp_turn_allowed = [&turn_check](const mgg::Vertex& v) {
-      return turn_check.sharpTurnAllowedAt(v.state.head<3>());
-    };
-    slope_end_retreat.admitted_on_slope = [this](const mgg::Vertex& v) {
-      auto arrival = v.state;
-      arrival[3] = mgg::kUnknownTurnHeading;
-      return mgg::slopeExemptsTurnSpace(mgg::groundSlope(
-                 *ground_, v.state.head<3>(),
-                 std::max(robot_params_.size.x(), robot_params_.size.y()),
-                 local_graph_.get())) &&
-             !mgg::turnSpaceObserved(*map_, robot_params_, planning_params_,
-                                     arrival);
-    };
-    slope_end_retreat.refuge_admissible = [this](const auto& path, std::size_t end,
-                                                std::size_t refuge) {
-      std::vector<mgg::StateVec> reverse;
-      for (std::size_t i = end + 1; i-- > refuge;) reverse.push_back(path[i]->state);
-      return refugeArrivalBandAdmissible(reverse);
-    };
-    slope_end_retreat.reverse_edge_admissible = [&](const mgg::Vertex& a,
-                                                   const mgg::Vertex& b) {
-      const auto key = std::make_pair(a.id, b.id);
-      const auto found = reverse_edges.find(key);
-      if (found != reverse_edges.end()) return found->second;
-      return reverse_edges[key] = reverse_edge(a.state, b.state);
-    };
-  }
-  // Right after a plan that turned back, the direction penalty is not
-  // bounded: the robot does not turn straight back again for a similar
-  // gain (mgg::pathTurnsBack).
-  const mgg::PlanningParams selection_params =
-      turn_back_hysteresis_.selectionParams(planning_params_);
-  int retention_excluded = 0;
-  const mgg::PathSelectionResult sel = mgg::selectBestPath(
-      *local_graph_, selection_params, robot_params_, edge_inclinations_,
-      map_->getResolution(), selection_direction, selectionExclusions(),
-      reservation_exclusion_radius_m_,
-      [this](const mgg::Vertex& v) {
-        // On a slope, where the path-turn rule forbids turning, an end
-        // needs no observed turn space.
-        return mgg::viewpointClear(*map_, robot_params_, planning_params_,
-                                   v.state, mgg::groundSlope(
-                                       *ground_, v.state.head<3>(),
-                                       std::max(robot_params_.size.x(),
-                                                robot_params_.size.y()),
-                                       local_graph_.get()));
-      },
-      turns_admissible, sharp_turn_allowed, reach_distance_,
-      slope_end_retreat,
-      [this, &standing, &retention_excluded](const mgg::Vertex& v) {
-        if (no_go_.inside(v.state.head<3>())) return true;
-        if (scoutingExcludes(v.state.head<3>())) {
-          ++scouting_counters_.viewpoints_refused;
-          return true;
-        }
-        if (reverseExitEndpointExcluded(v.state)) {
-          ++retention_excluded;
-          return true;
-        }
-        return standing && !standingStartGoalAdmissible(v.state);
-      },
-      // A path the final check would refuse is left out, so another is
-      // chosen rather than none (review r1, R1-1).
-      no_go_.empty() && scouting_zones_.empty()
-          ? mgg::PathTurnsFn()
-          : mgg::PathTurnsFn([this](const std::vector<mgg::Vertex*>& path) {
-              std::vector<Eigen::Vector3d> points;
-              points.reserve(path.size());
-              for (const mgg::Vertex* v : path) points.push_back(v->state.head<3>());
-              if (!no_go_.pathAdmissible(points)) return false;
-              if (scouting_zones_.empty() || scouting_zones_.pathAdmissible(points)) {
-                return true;
-              }
-              ++scouting_counters_.paths_refused;
-              return false;
-            }));
-  for (const mgg::Vertex* v : sel.best_path) {
-    if (v != nullptr) best_path_.push_back(v->state);
-  }
-  lattice_selection_direction_ = selection_direction;
-  if (sel.sharp_turn_detour) {
-    RCLCPP_INFO(get_logger(),
-                "exploration path to (%.2f, %.2f, %.2f) goes the long way "
-                "round: every shortest path turns on a slope or without room "
-                "(%d search states%s)",
-                best_path_.back().x(), best_path_.back().y(),
-                best_path_.back().z(), sel.detour_states_expanded,
-                sel.detour_search_capped ? ", capped" : "");
-  }
-  if (sel.sharp_turn_fallback) {
-    ++sharp_turn_fallbacks_;
-    // Whether a route turning only where it may was ruled out, or only not
-    // found in time.
-    char search[192];
-    if (!sel.detour_searched) {
-      std::snprintf(search, sizeof(search), "no route search");
-    } else if (sel.detour_search_capped) {
-      std::snprintf(search, sizeof(search),
-                    "route search stopped at its cap of %d states with %d "
-                    "route(s) found, none chosen; a compliant route may "
-                    "exist",
-                    mgg::kMaxDetourSearchStates, sel.detour_routes_found);
-    } else {
-      std::snprintf(search, sizeof(search),
-                    "route search completed in %d states: %d route(s) "
-                    "found, none chosen",
-                    sel.detour_states_expanded, sel.detour_routes_found);
-    }
-    RCLCPP_WARN(get_logger(),
-                "exploration path to (%.2f, %.2f, %.2f) turns sharply on a "
-                "slope or without room to turn: no path turns only where it "
-                "may; %s (%d such paths so far)",
-                best_path_.back().x(), best_path_.back().y(),
-                best_path_.back().z(), search, sharp_turn_fallbacks_);
-  }
-  if (sel.unclear_viewpoint) {
-    ++unclear_viewpoints_selected_;
-    RCLCPP_WARN(get_logger(),
-                "exploration path ends without viewpoint clearance at (%.2f, "
-                "%.2f, %.2f): no path ends clear (%d unclear viewpoints so "
-                "far)",
-                best_path_.back().x(), best_path_.back().y(),
-                best_path_.back().z(), unclear_viewpoints_selected_);
-  }
-
-  // A best path that ends within the controller's goal tolerance, or leads
-  // to no gain, takes the robot nowhere: run 5's Spot was sent a 2-pose
-  // path with no gain 28 times, and its controller refused each one. It is
-  // no path, so that the departure, the low-gain count and global
-  // repositioning below run as they do when there is none.
-  char nowhere[128] = "";
-  const bool goes_nowhere =
-      mgg::pathGoesNowhere(sel, current_state_.head<3>(), reach_distance_) ||
-      (sel.best_path.empty() && sel.rejected_goes_nowhere);
-  if (goes_nowhere) {
-    ++paths_going_nowhere_;
-    last_nowhere_poses_ = static_cast<int>(best_path_.size());
-    if (best_path_.empty()) {
-      std::snprintf(nowhere, sizeof(nowhere),
-                    "; candidate paths go nowhere: already in reach");
-    } else {
-      std::snprintf(nowhere, sizeof(nowhere),
-                    "; best path goes nowhere (ends %.2f m away, gain %.1f of "
-                    "%.1f): no path",
-                    (best_path_.back().head<2>() - current_state_.head<2>()).norm(),
-                    sel.best_gain, sel.best_full_gain);
-    }
-    best_path_.clear();
-    path_shortcut_from_ = path_shortcut_corners_ = path_shortcut_to_ = 0;
-  }
-
-  // Boxed in: no path turns only where it may, goes anywhere, or has a
-  // bounded way back from a narrow/slope end, and
-  // the robot has no room to turn where it stands, so the fallback path
-  // starts with a turn it cannot make. In run 4 a Bunker sent one in a
-  // pocket got no valid trajectory from DWB three times and exploration was
-  // blocked. It drives straight out instead, ahead or back, until it has
-  // room; the next cycle plans from there. With no way out it gets no path,
-  // and its adapter's own recovery runs.
-  std::string boxed_in;
-  const bool zone_escape = best_path_.empty() &&
-                           no_go_.inside(root_state.head<3>());
-  std::vector<Eigen::Vector3d> selected_points;
-  for (const auto& pose : best_path_) selected_points.push_back(pose.head<3>());
-  const bool is_boxed_in = !boxed_in_without_departure_now_ &&
-                          (zone_escape || routeStartsWithTurnWithoutRoom(selected_points) || (
-                           (sel.sharp_turn_fallback || goes_nowhere ||
-                            (sel.best_path.empty() &&
-                             sel.slope_ends_without_way_back > 0 &&
-                             std::any_of(local_graph_->vertices_map_.begin(),
-                                         local_graph_->vertices_map_.end(),
-                                         [](const auto& entry) {
-                                           return entry.second &&
-                                               entry.second->vol_gain.gain > 0;
-                                         })) ||
-                            // Run 14: the candidates ran out where the
-                            // robot has stood since they were refused.
-                            (sel.best_path.empty() && retention_excluded > 0)) &&
-                           turns_admissible &&
-                           !mgg::roomToTurn(*map_, robot_params_, planning_params_,
-                                            root_state, standing_on)));
-  const bool stored_exit_tried =
-      (is_boxed_in || sel.sharp_turn_fallback || best_path_.empty()) &&
-      tryStoredReverseExit(root_state, boxed_in);
-  if (!stored_exit_tried) boxed_in.clear();
-  if (stored_exit_tried) {
-    if (best_path_.empty()) boxed_in += departBoxedIn(root_state, "stored exit refused", false);
-    path_shortcut_from_ = path_shortcut_corners_ = path_shortcut_to_ =
-        static_cast<int>(best_path_.size());
-  } else if (is_boxed_in) {
-    const char* reason = zone_escape ? "no admissible end outside no-go zones"
-        : goes_nowhere ? "its best path goes nowhere"
-        : sel.best_path.empty() && sel.slope_ends_without_way_back > 0
-            ? "no narrow or slope end has a way back"
-        : sel.best_path.empty() && retention_excluded > 0
-            ? "every other end was refused a reverse exit here"
-            : "no path turns only where it may";
-    boxed_in = departBoxedIn(root_state, reason);
-    // Sent as it is: not a lattice path, and the roadmap keeps no edge the
-    // robot drives backwards.
-    path_shortcut_from_ = static_cast<int>(best_path_.size());
-    path_shortcut_corners_ = path_shortcut_from_;
-    path_shortcut_to_ = path_shortcut_from_;
-  } else if (!goes_nowhere) {
-    // rrg.cpp:4538: the accepted lattice path joins the global graph as its
-    // vertices, before the shortcut turns it into poses.
-    if (best_path_.size() >= 2) addRefPathToGraph(best_path_);
-    // The shortcut must not make a turn the chosen path did not have.
-    const double start_heading = current_state_[3];
-    shortcutAndResample(best_path_, turns_admissible
-        ? mgg::PathOkFn([&](const mgg::PathType& points) {
-            return turn_check.admissible(points, start_heading);
-          }) : mgg::PathOkFn(),
-        turns_admissible ? mgg::PathOkFn([&](const mgg::PathType& points) {
-            return reverseExitShortcutAdmissible(points);
-          }) : mgg::PathOkFn(),
-        /*lattice_route=*/true);
-  }
-  // Free cells with no vertices is the characteristic bring-up failure: the
-  // lattice is finding space but every candidate is being turned away. The
-  // reason breakdown is the only thing that separates a geometry mistake from
-  // a genuinely blocked robot, so report it whenever it happens.
-  char why[224] = "";
-  if (r.vertices_added <= 16 && r.free_cells > 0) {
-    std::snprintf(why, sizeof(why),
-                  " (rejected: %d collision, %d no ground; edges: %d ok, "
-                  "%d steep, %d occupied, %d unmapped, %d hanging, %d "
-                  "cross-slope, %d footprint-plane, %d ground unobserved)",
-                  r.rejected[static_cast<int>(mgg::ExpandGraphStatus::
-                                                  kErrorCollisionEdge)],
-                  r.no_ground, r.edge_status[0], r.edge_status[1],
-                  r.edge_status[2], r.edge_status[3], r.edge_status[4],
-                  r.edge_status[5], r.edge_status[6], r.edge_status[7]);
-  }
-  const auto t_end = Clock::now();
-  const auto ms = [](Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-  };
-  char timing[128];
-  std::snprintf(timing, sizeof(timing),
-                "; %.0f ms (global %.0f, grid %.0f, gain %.0f, select %.0f)",
-                ms(t_start, t_end), ms(t_start, t_global), ms(t_global, t_grid),
-                ms(t_grid, t_gain), ms(t_gain, t_end));
-  char buf[896];
-  std::snprintf(
-      buf, sizeof(buf),
-      "grid graph: %d free cells, %d vertices, %d edges%s%s; %d viewpoints, "
-      "%d frontiers; best path %zu poses (%d lattice -> %d corners -> %d "
-      "resampled), gain %.1f%s; viewpoint clearance: %d paths pulled back, "
-      "%d without%s, %d narrow/slope ends without a way back; sharp turns: %d "
-      "paths refused (%d on a slope, %d "
-      "without room)%s%s%s%s; "
-      "heading %.2f rad%s",
-      r.free_cells, r.vertices_added, r.edges_added,
-      r.hit_deadline ? " (stopped at its time budget)"
-      : r.hit_limit  ? " (hit a size limit)"
-                     : "",
-      why, evaluated, frontiers,
-      best_path_.size(), path_shortcut_from_, path_shortcut_corners_,
-      path_shortcut_to_, sel.best_gain,
-      sel.paths_rejected_steep > 0 ? " (some paths too steep)" : "",
-      sel.paths_pulled_back, sel.paths_without_clear_viewpoint,
-      sel.unclear_viewpoint ? ", none ends clear" : "",
-      sel.slope_ends_without_way_back,
-      sel.paths_with_sharp_turns, turn_check.refused_on_slope,
-      turn_check.refused_without_room,
-      sel.sharp_turn_detour ? ", detour" : "",
-      sel.sharp_turn_fallback ? ", none complies" : "", nowhere,
-      boxed_in.c_str(), selection_direction, timing);
-
-  // rrg.cpp:2098 to 2120: rounds without a frontier among the leaves count
-  // towards the global planner; a round with one counts back. A round with
-  // frontiers but no path to send counts as one without: the lattice sees
-  // gain it cannot reach, which is local gain left, not a finished
-  // exploration, and not a reason never to reposition either. So does a
-  // path scoring under low_gain_voxels (run 8: with every vertex a
-  // frontier, robot_3 lapped an explored hangar on 2 to 150 voxels' gain).
-  const double low_gain_score =
-      planning_params_.low_gain_voxels * planning_params_.unknown_voxel_gain;
-  if (local_graph_->getNumVertices() <= 1) {
-    // Nothing was scored; this round says nothing about the frontier.
-  } else if (frontiers == 0 || goes_nowhere || best_path_.empty()) {
-    ++low_gain_rounds_;
-    local_gain_remains_now_ = outstanding_frontiers > 0 ||
-        (robot_params_.type != mgg::RobotType::kGroundRobot &&
-         goes_nowhere && sel.best_full_gain > 0.0);
-  } else if (!is_boxed_in && sel.best_gain < low_gain_score) {
-    ++low_gain_rounds_;
-    low_gain_path_now_ = true;
-    local_gain_remains_now_ = true;
-  } else if (low_gain_rounds_ > 0) {
-    --low_gain_rounds_;
-  }
-  // The lattice path as it will be sent, unless something replaces it
-  // (recordSentPath).
-  lattice_path_ = stored_exit_tried || is_boxed_in || goes_nowhere ? std::vector<mgg::StateVec>{}
-                                               : best_path_;
-  char room_note[128];
-  std::snprintf(room_note, sizeof(room_note),
-                "; room refusals: %d occupancy, %d missing observation",
-                room_occupied, room_unobserved);
-  std::string corner_note;
-  if (turn_check.first_refused_corner) {
-    const auto& corner = *turn_check.first_refused_corner;
-    char first[192];
-    std::snprintf(first, sizeof(first),
-                  "; first refused corner (%.2f, %.2f, %.2f): %.1f deg turn, "
-                  "%.1f deg slope, %s",
-                  corner.position.x(), corner.position.y(), corner.position.z(),
-                  corner.turn * 180.0 / M_PI, corner.slope * 180.0 / M_PI,
-                  corner.on_slope ? "slope" : "no room");
-    corner_note = first;
-  }
-  std::string arrival_note;
-  if (standing && best_path_.empty()) {
-    local_gain_remains_now_ = true;
-    arrival_note = "; standing start: no admissible observed-arrival goal; "
-                   "waiting for observed support/clearance";
-  }
-  mgg::planningCheckpoint();
-  return std::string(buf) + standing_note + room_note + corner_note + arrival_note;
+  // Discovery only: never select an executable lattice path here. The
+  // local planner owns a ground robot's motion, the selector a drone's.
+  addFrontiers();
+  add_frontiers_to_global_graph_ = false;
+  // Frontier leaves the clustering drops (principal paths shorter than
+  // principle_path_min_length) are still unexplored: never COMPLETE.
+  guidance_discovery_complete_ = !r.hit_limit &&
+      local_graph_->getNumVertices() > 1 && outstanding_frontiers == 0;
+  return "guidance frontier discovery";
   } catch (const mgg::PlanningInterrupted&) {
     if (budget.previous_) throw;  // the outer request owns its refusal
     best_path_.clear();
-    lattice_path_.clear();
     return budget.reason();
   }
-}
-
-std::string PlannerNode::departBoxedIn(const mgg::StateVec& root_state,
-                                       const char* why, bool consult_stored) {
-  std::string stored_note;
-  if (consult_stored && tryStoredReverseExit(root_state, stored_note) &&
-      !best_path_.empty()) return stored_note;
-  char note[160];
-  mgg::Departure departure;
-  best_path_.clear();
-  if (straightDeparture(root_state, departure)) {
-    departure_sent_now_ = true;
-    best_path_ = departure.path;
-    ++boxed_in_departures_;
-    const double length =
-        (best_path_.back().head<2>() - best_path_.front().head<2>()).norm();
-    char turn[48] = "";
-    if (departure.turn != 0.0) {
-      // The path's poses face the new heading; the controller turns while
-      // it drives off rather than first (mgg::findDeparture, review r0 M-6).
-      std::snprintf(turn, sizeof(turn), " at %+.0f deg to its heading",
-                    departure.turn * 180.0 / M_PI);
-    }
-    std::snprintf(note, sizeof(note),
-                  "; boxed in: straight departure %.2f m %s%s", length,
-                  departure.reverse ? "in reverse" : "ahead", turn);
-    RCLCPP_INFO(get_logger(),
-                "boxed in at (%.2f, %.2f, %.2f): no room to turn and %s; "
-                "departing %.2f m straight %s%s (%d departures so far)",
-                root_state.x(), root_state.y(), root_state.z(), why, length,
-                departure.reverse ? "back" : "ahead", turn,
-                boxed_in_departures_);
-  } else {
-    ++boxed_in_without_departure_;
-    boxed_in_without_departure_now_ = true;
-    std::snprintf(note, sizeof(note),
-                  "; boxed in: no straight departure, no path");
-    RCLCPP_WARN(get_logger(),
-                "boxed in at (%.2f, %.2f, %.2f): no room to turn, %s, and "
-                "no room to turn within %.1f m straight ahead%s, turned by "
-                "up to %.0f deg; no path (%d times so far)",
-                root_state.x(), root_state.y(), root_state.z(), why,
-                mgg::kDepartureMaxM,
-                planning_params_.departure_reverse_allowed ? " or back" : "",
-                mgg::kDepartureMaxTurnRad * 180.0 / M_PI,
-                boxed_in_without_departure_);
-  }
-  return stored_note + note;
-}
-
-bool PlannerNode::straightDeparture(const mgg::StateVec& start,
-                                    mgg::Departure& departure, bool arrival_band) {
-  StandingStartScope standing_scope(*this);
-  mgg::GroundProjection ground(*map_, planning_params_);
-  ground.setStandingStart(standingStart());
-  if (no_go_.inside(start.head<3>())) {
-    // A bounded straight recovery, not a turn on the slope. Only a fully
-    // outward path ending outside every zone can replace the empty choice.
-    int endpoints_without_room = 0;
-    const bool found = mgg::findDeparture(*map_, ground, robot_params_, planning_params_,
-        start, departure, [this, &ground, &endpoints_without_room, arrival_band](const auto& path) {
-          std::vector<Eigen::Vector3d> points;
-          for (const auto& pose : path) points.push_back(pose.template head<3>());
-          if (!no_go_.pathAdmissible(points)) return false;
-          const auto& end = path.back();
-          if (!standingStartGoalAdmissible(end)) return false;
-          if (arrival_band) return refugeArrivalBandAdmissible(path, false);
-          const double slope = mgg::groundSlope(ground, end.template head<3>(),
-              std::max(robot_params_.size.x(), robot_params_.size.y()),
-              local_graph_.get());
-          if ((slope > mgg::kLevelGroundSlopeRad &&
-               slope < mgg::kUnknownSlopeRad) ||
-              mgg::roomToTurn(*map_, robot_params_, planning_params_, end,
-                              ground.standingStart())) return true;
-          ++endpoints_without_room;
-          return false;
-        }, 3.0, /*straight_only=*/true);
-    if (endpoints_without_room > 0) {
-      RCLCPP_INFO(get_logger(),
-                  "zone escape: %d outside-zone endpoints refused for lack of "
-                  "turning room", endpoints_without_room);
-    }
-    return found;
-  }
-  return mgg::findDeparture(*map_, ground, robot_params_, planning_params_,
-                            start, departure, [this, &ground, arrival_band](const auto& path) {
-                              if (arrival_band) return standingStartGoalAdmissible(path.back()) &&
-                                  refugeArrivalBandAdmissible(path, false);
-                              return standingStartGoalAdmissible(path.back()) &&
-                                  mgg::roomToTurn(*map_, robot_params_, planning_params_,
-                                                  path.back(), ground.standingStart());
-                            });
 }
 
 bool PlannerNode::routeOverGlobalGraph(const mgg::StateVec goal,
@@ -4944,7 +3650,6 @@ bool PlannerNode::routeOverGlobalGraph(const mgg::StateVec goal,
                                        bool aerial_home_guidance) {
   path.clear();
   turns_ok = nullptr;
-  last_route_starts_with_turn_without_room_ = false;
   if (global_graph_->getNumVertices() == 0) {
     reason = "the global graph is empty";
     return false;
@@ -5026,18 +3731,6 @@ bool PlannerNode::routeOverGlobalGraph(const mgg::StateVec goal,
   mgg::Vertex* goal_vertex = nullptr;
   mgg::StateVec goal_state = goal;
   bool exact_goal = false;
-  // Query endpoints are deliberately absent from the rendezvous index.
-  if (robot_params_.type == mgg::RobotType::kAerialRobot && goal_tolerance > 0) {
-    for (const int id : lifted_target_vertices_) {
-      auto* candidate = findGlobalVertex(id);
-      if (candidate && candidate->lifted_peer_target &&
-          !global_graph_->edge_map_[id].empty() &&
-          (candidate->state.head<3>() - goal.head<3>()).norm() <= goal_tolerance) {
-        goal_vertex = candidate;
-        break;
-      }
-    }
-  }
   if (!goal_vertex && (goal_tolerance <= 0.0 ||
       !global_graph_->getNearestVertexInRange(&goal, goal_tolerance,
                                               &goal_vertex) ||
@@ -5216,16 +3909,6 @@ bool PlannerNode::routeOverGlobalGraph(const mgg::StateVec goal,
     RCLCPP_INFO(get_logger(), "%s (vertex %d -> %.2f, %.2f); not stored",
                 reason.c_str(), goal_vertex->id, goal_state.x(), goal_state.y());
   }
-  // Whether the route kept starts with a turn the robot has no room for,
-  // judged on that route, whichever branch kept it (review r2, R2-2): the
-  // boxed-in guard (depart_instead_of_turning_route) reads it.
-  {
-    std::vector<Eigen::Vector3d> kept;
-    kept.reserve(path.size());
-    for (const mgg::StateVec& state : path) kept.push_back(state.head<3>());
-    last_route_starts_with_turn_without_room_ =
-        routeStartsWithTurnWithoutRoom(kept);
-  }
   if (path.size() < 2) {
     reason = "no route over the global graph reaches the goal";
     return false;
@@ -5321,7 +4004,6 @@ bool PlannerNode::routeOverLocalLattice(const mgg::StateVec& goal,
                                         std::string& reason) {
   path.clear();
   turns_ok = nullptr;
-  last_route_starts_with_turn_without_room_ = false;
   // The goal has to lie in the box the lattice is laid out in (heading
   // aside: the box is square in the shipped configurations).
   const Eigen::Vector3d offset = goal.head<3>() - current_state_.head<3>();
@@ -5362,101 +4044,6 @@ bool PlannerNode::routeOverLocalLattice(const mgg::StateVec& goal,
     return false;
   }
   return true;
-}
-
-bool PlannerNode::startPathAfterChassisSpin(std::vector<mgg::StateVec>& path,
-                                             bool lattice_route) {
-  if (objectiveRouteIsGuidance()) return true;
-  if (robot_params_.type != mgg::RobotType::kGroundRobot || path.size() < 2 ||
-      robot_params_.physicalOffsetForHeading(0).head<2>().norm() < 1e-9) return true;
-  const auto refused = [&](const char* check, const mgg::StateVec& from,
-                           const mgg::StateVec& to) {
-    RCLCPP_WARN(get_logger(), "post-spin join refused: %s; root=(%.6f,%.6f,%.6f,%.6f) "
-        "from=(%.6f,%.6f,%.6f,%.6f) to=(%.6f,%.6f,%.6f,%.6f)", check,
-        current_state_[0],current_state_[1],current_state_[2],current_state_[3],
-        from[0],from[1],from[2],from[3],to[0],to[1],to[2],to[3]);
-    return false;
-  };
-  const double first_yaw = std::atan2(path[1].y()-path[0].y(),path[1].x()-path[0].x());
-  if (std::abs(std::remainder(first_yaw-current_state_[3],2*M_PI)) <=
-      mgg::kSharpTurnRad + 1e-9) return true;
-  mgg::StateVec incoming = current_state_;
-  if (!projectToDrivingHeight(incoming)) incoming = physicalAnchorAtDrivingHeight(current_state_);
-  const auto standing = standingStart();
-  const double slope = mgg::groundSlope(*ground_, incoming.head<3>(),
-      std::max(robot_params_.size.x(),robot_params_.size.y()),local_graph_.get());
-  if (slope > mgg::kLevelGroundSlopeRad && current_tilt_ >= 4*M_PI/180) return refused("start slope",incoming,path[1]);
-  if (!mgg::roomToTurn(*map_,robot_params_,planning_params_,incoming,
-                       standing ? &*standing : nullptr)) return refused("incoming turn room",incoming,path[1]);
-  const Eigen::Vector2d centre = incoming.head<2>() +
-      robot_params_.physicalOffsetForHeading(incoming[3]).head<2>();
-  const Eigen::Vector2d offset = robot_params_.physicalOffsetForHeading(0).head<2>();
-  auto ctx = lattice_route ? makeContext() : makeGlobalContext();
-  // The first point is the reference AFTER the stationary spin. Join only
-  // the first forward point on the initial route leg (no unchecked leap
-  // over a corner). The outgoing yaw solves the offset-reference geometry.
-  for (std::size_t i = 1; i < path.size(); ++i) {
-    if (i > 1) {
-      const auto leg = (path[i]-path[0]).head<2>().eval();
-      if (std::abs(std::remainder(std::atan2(leg.y(),leg.x())-first_yaw,2*M_PI)) > 1e-3)
-        return refused("initial leg corner",incoming,path[i]);
-    }
-    const Eigen::Vector2d delta = path[i].head<2>()-centre;
-    const double length = delta.norm();
-    if (length <= offset.norm()+.01) continue;
-    const double yaw = std::atan2(delta.y(),delta.x()) + std::asin(offset.y()/length);
-    mgg::StateVec post = incoming;
-    post.head<2>() = centre-robot_params_.physicalOffsetForHeading(yaw).head<2>();
-    post[3] = yaw;
-    if (!mgg::groundShortcutSegmentAdmissible(ctx,post.head<3>(),path[i].head<3>(),
-          !lattice_route || ctx.stop_at_unknown || !ctx.allow_unknown_lattice_body))
-      return refused("projected body/terrain sweep",post,path[i]);
-    std::vector<mgg::StateVec> adjusted{post};
-    adjusted.insert(adjusted.end(),path.begin()+i,path.end());
-    if (!noGoAdmissible(adjusted)) return refused("no-go",post,path[i]);
-    mgg::PathTurnCheck turns(*local_graph_, robot_params_,
-        [this, standing](const auto& pose) {
-          return mgg::roomToTurn(*map_,robot_params_,planning_params_,pose,
-                                 standing ? &*standing : nullptr);
-        }, [this](const Eigen::Vector3d& at) {
-          return mgg::groundSlope(*ground_,at,
-              std::max(robot_params_.size.x(),robot_params_.size.y()),local_graph_.get());
-        }, false, [this](const auto& a,const auto& b) {
-          return mgg::turnTransitionClear(*map_,robot_params_,a,b);
-        });
-    turns.setRobotTilt(post.head<3>(), current_tilt_);
-    mgg::PathType points;
-    for (const auto& pose : adjusted) points.push_back(pose.head<3>());
-    // The stationary start spin was checked above. Check every remaining
-    // corner, including a changed arrival heading at the route join.
-    if (!turns.admissible(points,yaw)) return refused("remaining corner",post,path[i]);
-    // recordSentPath must still recognise the selected lattice route after
-    // its reference is moved by the stationary chassis spin.
-    if (lattice_route && path == lattice_path_) lattice_path_ = adjusted;
-    path = std::move(adjusted);
-    return true;
-  }
-  return refused("no forward join",incoming,path.back());
-}
-
-bool PlannerNode::routeStartsWithTurnWithoutRoom(
-    const std::vector<Eigen::Vector3d>& points) {
-  if (objectiveRouteIsGuidance()) return false;
-  if (robot_params_.type != mgg::RobotType::kGroundRobot || points.size() < 2) {
-    return false;
-  }
-  const double start_heading = current_state_[3];
-  // Over the robot's length, as PathTurnCheck measures turns.
-  const std::vector<double> turns = mgg::pathTurns(
-      points, start_heading,
-      std::max(robot_params_.size.x(), robot_params_.size.y()));
-  mgg::StateVec start = current_state_;
-  if (!projectToDrivingHeight(start)) start = physicalAnchorAtDrivingHeight(current_state_);
-  const std::optional<mgg::StandingStart> standing = standingStart();
-  if (turns.empty() || turns.front() <= mgg::kSharpTurnRad + 1e-9) return false;
-  const auto* prior = !storedReverseExitApplies(start) && standing ? &*standing : nullptr;
-  if (!mgg::roomToTurn(*map_, robot_params_, planning_params_, start, prior)) return true;
-  return false;  // start spin keeps the incoming chassis centre fixed
 }
 
 mgg::PathOkFn PlannerNode::applyRouteTurnRule(
@@ -5505,10 +4092,6 @@ mgg::PathOkFn PlannerNode::applyRouteTurnRule(
                 choice.states_expanded);
   } else if (choice.fallback) {
     ++route_sharp_turn_fallbacks_;
-    std::vector<Eigen::Vector3d> points = lead_in_points;
-    for (const mgg::Vertex* v : route) points.push_back(v->state.head<3>());
-    last_route_starts_with_turn_without_room_ =
-        routeStartsWithTurnWithoutRoom(points);
     RCLCPP_WARN(get_logger(),
                 "%s to (%.2f, %.2f, %.2f) turns sharply on a slope or "
                 "without room to turn: no route turns only where it may; "
@@ -5528,11 +4111,8 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
                                    double min_gain) {
   StandingStartScope standing_scope(*this);
   best_path_.clear();
-  best_path_from_global_graph_ = false;
   global_search_cut_short_ = false;
   global_frontier_not_routed_ = false;
-  global_target_refused_by_retention_.reset();
-  global_route_at_target_ = false;
   refreshScoutingExclusions();
   const FlagScope exploring(exploration_route_);
   if (global_graph_->getNumVertices() <= 1) {
@@ -5540,32 +4120,21 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
     reason = "the global graph holds no frontier to reposition to";
     return false;
   }
-  // A frontier the fleet has covered is neither resumed nor chosen.
+  // A frontier the fleet has covered is not chosen.
   demoteFleetCoveredFrontiers();
   const auto inside_region = [this](const mgg::Vertex& vertex) {
     if (scoutingExcludes(vertex.state.head<3>())) {
       ++scouting_counters_.targets_refused;
       return false;
     }
-    return (!droneExplorationV2() || explorationEndpointProgress(vertex.state.head<3>())) &&
-           !reverseExitEndpointExcluded(vertex.state) &&
+    return explorationEndpointProgress(vertex.state.head<3>()) &&
            (!exploration_region_ || exploration_region_->isInsideSpace(vertex.state.head<3>()));
   };
-  if (target_id >= 0) {
-    const auto* target = findGlobalVertex(target_id);
-    if (target && reverseExitEndpointExcluded(target->state)) {
-      global_target_refused_by_retention_ = target->state.head<3>();
-      reason = "target excluded after reverse-exit retention refusal";
-      return false;
-    }
-  }
   mgg::Vertex* target = nullptr;
   if (target_id >= 0) {
-    // Resuming the repositioning that was under way (rrg.cpp:5556).
+    // The tour's target, while it is still a frontier (rrg.cpp:5556).
     target = findGlobalVertex(target_id);
-    if (target == nullptr ||
-        (target->type != mgg::VertexType::kFrontier &&
-         !(target->lifted_peer_target && !global_graph_->edge_map_[target_id].empty())) ||
+    if (target == nullptr || target->type != mgg::VertexType::kFrontier ||
         !inside_region(*target)) {
       target = nullptr;  // reached, demoted or excluded: choose anew
     }
@@ -5596,14 +4165,13 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
         fleet_ ? std::max(reservation_exclusion_radius_m_,
                           fleet_params_.cluster_merge_radius_m)
                : reservation_exclusion_radius_m_;
-    const Eigen::Vector3d robot_position = current_state_.head<3>();
     const mgg::GlobalFrontierReport report = mgg::searchGlobalFrontier(
         *global_graph_, link_vertex->id,
         static_cast<int>(planning_params_.robot_id), globalFrontierGain(),
         excluded, exclusion_radius,
         exploration_target_.has_value() ? &*exploration_target_ : nullptr,
         planning_params_.global_search_time_budget_s,
-        droneExplorationV2() ? nullptr : &robot_position,
+        nullptr,
         reach_distance_, inside_region,
         lattice_deadline_ ? std::optional(innerDeadline(lattice_deadline_,
             planning_params_.global_search_time_budget_s)) : std::nullopt);
@@ -5628,8 +4196,6 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
         // Still holding gain, but PCI would consider their goals reached:
         // these frontiers were skipped, not explored. Retry, not complete.
         global_frontier_not_routed_ = true;
-        global_exploration_ongoing_ = false;
-        current_global_vertex_id_ = -1;
         reason += "; " + std::to_string(report.within_reach) +
                   " frontier(s) within the controller goal tolerance";
       }
@@ -5659,7 +4225,6 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
   // its state and id are copied first, and a repositioning whose graph was
   // replaced under it is given up rather than kept on an id of the old one.
   const mgg::StateVec target_state = target->state;
-  const int target_vertex_id = target->id;
   target = nullptr;
   const int rebuilds_before = roadmap_rebuilds_;
   mgg::PathOkFn turns_ok;
@@ -5672,8 +4237,6 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
   }
   if (roadmap_rebuilds_ != rebuilds_before) {
     best_path_.clear();
-    global_exploration_ongoing_ = false;
-    current_global_vertex_id_ = -1;
     reason = "the global graph was rebuilt from the keyframes while routing "
              "to the frontier" +
              std::string(routed ? "" : " (" + reason + ")") +
@@ -5684,72 +4247,11 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
   if (!best_path_.empty() && !standingStartGoalAdmissible(best_path_.back())) {
     best_path_.clear();
     global_frontier_not_routed_ = true;
-    global_exploration_ongoing_ = false;
-    current_global_vertex_id_ = -1;
     reason = "the goal intersects the standing-start arrival band";
     return false;
   }
   shortcutAndResample(best_path_, turns_ok);
-  // A repositioning's end on a slope, where the robot may not turn, needs
-  // a way back as a lattice path's does (review r1, R1-3): the route is cut
-  // back to its last end with one, or not taken.
-  if (robot_params_.type == mgg::RobotType::kGroundRobot &&
-      !last_route_starts_with_turn_without_room_ && best_path_.size() >= 2) {
-    const double radius =
-        std::max(robot_params_.size.x(), robot_params_.size.y());
-    // The map's slope at each pose, from nine ground points round it, is
-    // noisy where the ground is patchy: a pose is taken as on the slope
-    // when the map puts any pose within a robot's length along the route
-    // on one.
-    std::vector<double> along(best_path_.size(), 0.0);
-    std::vector<bool> sloped(best_path_.size(), false);
-    for (std::size_t i = 0; i < best_path_.size(); ++i) {
-      if (i > 0) {
-        along[i] = along[i - 1] + (best_path_[i].head<3>() -
-                                   best_path_[i - 1].head<3>()).norm();
-      }
-      sloped[i] = mgg::slopeExemptsTurnSpace(
-          mgg::groundSlope(*ground_, best_path_[i].head<3>(), radius,
-                           local_graph_.get()));
-    }
-    const auto on_slope = [&](std::size_t i) {
-      auto arrival = best_path_[i];
-      arrival[3] = mgg::kUnknownTurnHeading;
-      bool near_slope = false;
-      for (std::size_t j = 0; j < best_path_.size() && !near_slope; ++j) {
-        near_slope = sloped[j] && std::abs(along[j] - along[i]) <= radius;
-      }
-      return !mgg::viewpointClear(*map_, robot_params_, planning_params_,
-                                  best_path_[i]) ||
-             (near_slope && !mgg::turnSpaceObserved(*map_, robot_params_,
-                                                   planning_params_,
-                                                   arrival));
-    };
-    mgg::GroundProjection reverse_ground(*map_, planning_params_, true);
-    std::map<std::pair<std::size_t, std::size_t>, bool> reverse_edges;
-    if (!mgg::cutBackToWayBack(
-            best_path_, on_slope,
-            [this](std::size_t i) {
-              return refugeArrivalBandAdmissible({best_path_.rbegin(), best_path_.rend() - i});
-            }, planning_params_.departure_reverse_allowed,
-            [&](std::size_t a, std::size_t b) {
-              const auto key = std::make_pair(a, b);
-              const auto found = reverse_edges.find(key);
-              if (found != reverse_edges.end()) return found->second;
-              return reverse_edges[key] = reverseExitEdge(
-                  reverse_ground, best_path_[a], best_path_[b]);
-            }, planning_params_.reverse_exit_max_length)) {
-      best_path_.clear();
-      global_frontier_not_routed_ = true;
-      reason = "the route ends on a slope or in a narrow passage with no way back";
-      return false;
-    }
-  }
-  // Ground ends have already passed the single slope/narrow way-back
-  // predicate; pulling them back for clearance again would discard valid
-  // targets inside passages. Aerial routes retain the clearance cutback.
-  if (robot_params_.type != mgg::RobotType::kGroundRobot &&
-      best_path_.size() >= 2) {
+  if (best_path_.size() >= 2) {
     mgg::pullBackToClearViewpoint(best_path_, [this](const mgg::StateVec& pose) {
       return mgg::viewpointClear(*map_, robot_params_, planning_params_, pose);
     });
@@ -5757,31 +4259,19 @@ bool PlannerNode::runGlobalPlanner(int target_id, std::string& reason,
   if (!best_path_.empty() && !standingStartGoalAdmissible(best_path_.back())) {
     best_path_.clear();
     global_frontier_not_routed_ = true;
-    global_exploration_ongoing_ = false;
-    current_global_vertex_id_ = -1;
     reason = "the goal intersects the standing-start arrival band";
     return false;
   }
-  // Check the final end, after shortcutting and all viewpoint cutbacks.
-  // Run 11: a nearby high-gain tour target repeatedly replaced a useful
-  // local path with a route PCI rejected as already reached. Legacy uses
-  // planar progress; the identified v2 drone uses 3D endpoint progress.
+  // Check the final end, after shortcutting and all viewpoint cutbacks:
+  // the drone needs 3D endpoint progress beyond its goal tolerance.
   if (best_path_.empty() ||
       !explorationEndpointProgress(best_path_.back().head<3>())) {
     best_path_.clear();
     global_frontier_not_routed_ = true;
-    global_route_at_target_ =
-        !explorationEndpointProgress(target_state.head<3>());
-    global_exploration_ongoing_ = false;
-    current_global_vertex_id_ = -1;
     reason = "the global route makes no progress beyond the controller goal "
              "tolerance";
     return false;
   }
-  best_path_from_global_graph_ = true;
-  // rrg.cpp:5838 to 5843: this frontier is the target until it is reached.
-  current_global_vertex_id_ = target_vertex_id;
-  global_exploration_ongoing_ = true;
   return true;
 }
 
@@ -5834,7 +4324,6 @@ void PlannerNode::applyPendingCancel() {
   if (!pending_cancel_clear_.exchange(false)) return;
   const bool had_path = !best_path_.empty();
   best_path_.clear();
-  global_exploration_ongoing_ = false;
   if (exploration_target_) {
     exploration_target_.reset();
     publishPlannerConfigState();
@@ -5916,7 +4405,6 @@ void PlannerNode::onPlanRequest(
       if (response->status == kStatusComplete) coverage_drone_active_ = false;
     }
     if (computed) {
-      recordSentPath();
       if (!best_path_.empty()) setAcquiringObservations(false);
       publishPathUnderCancellationFence();
       if (planner_config_state_.last_plan_generation != planner_config_state_.generation) {
@@ -5993,7 +4481,6 @@ void PlannerNode::onObjectiveRequest(
     ++graph_revision_;
     local_graph_->reset();
     best_path_.clear();
-    global_exploration_ongoing_ = false;
     response->path.clear();
     const bool superseded = request_generation_.load() != generation ||
                             outer_cancelled;
@@ -6015,36 +4502,35 @@ bool PlannerNode::onPlanRequestImpl(
     const std::shared_ptr<mgg_msgs::srv::PlannerSrv::Request> request,
     std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> response) {
   const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
-  applyLatestOdometry();
-  refreshMapRevision();
-  StandingStartScope standing_scope(*this);
-  const DeadlineScope budget(lattice_deadline_,
-      robot_params_.type == mgg::RobotType::kGroundRobot ? lattice_time_budget_s_ : 0.0);
-  const auto request_bound_mode = robot_params_.bound_mode;
-  // Escape memory changes only with a path actually sent (review r1, P2).
-  const ReverseExitMemory request_exit_memory = saveReverseExitMemory();
-  const RestoreScope restore_terrain_root(planning_terrain_root_);
-  try {
-  capturePlanningTerrainRoot();
-  departure_sent_now_ = false;
-  stored_reverse_sent_now_ = false;
-  lattice_path_.clear();
-  refreshScoutingExclusions();
-  withdrawUnplacedNeighbours();
   response->planning_bound_mode = request->bound_mode;
   response->session_id = request->session_id;
   response->request_id = request->request_id;
+  if (!droneExplorationV2()) {
+    // Ground exploration is guided (guidanceTick) and its paths come from
+    // the local planner node: this service plans a drone's requests only.
+    response->status = kStatusNoPath;
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                         "plan request refused: ground exploration is guided");
+    return false;
+  }
+  applyLatestOdometry();
+  refreshMapRevision();
+  StandingStartScope standing_scope(*this);
+  const DeadlineScope budget(lattice_deadline_, 0.0);
+  const auto request_bound_mode = robot_params_.bound_mode;
+  try {
+  refreshScoutingExclusions();
+  withdrawUnplacedNeighbours();
   if (home_state_wait_started_) {
     response->status = kStatusNotReady;
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                          "plan request refused: waiting for flight_state");
     return false;
   }
-  if (!have_odometry_ || (!droneExplorationV2() && !map_->getStatus())) {
+  if (!have_odometry_) {
     response->status = kStatusNotReady;
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-                         "plan request refused: %s",
-                         have_odometry_ ? "acquiring observations" : "no odometry");
+                         "plan request refused: no odometry");
     setAcquiringObservations(true);
     return false;
   }
@@ -6056,926 +4542,17 @@ bool PlannerNode::onPlanRequestImpl(
                 secondsSince(last_odometry_received_));
     return false;
   }
-  if (droneExplorationV2()) return answerDronePlanRequest(request, response);
-  const auto scouting_before = scouting_counters_;
-  ++plan_requests_;
-  expireReverseExitExclusions();
-  for (const ReverseExitExclusion& exclusion : reverse_exit_exclusions_) {
-    if (!exclusion.given_up && exclusion.excluded_through_request + 1 == plan_requests_) {
-      RCLCPP_INFO(get_logger(),
-                  "retention exclusion lifted after %llu plans: (%.2f, %.2f, %.2f) judged "
-                  "again (%d of %d refusals)",
-                  static_cast<unsigned long long>(kReverseExitExclusionPlans),
-                  exclusion.position.x(), exclusion.position.y(), exclusion.position.z(),
-                  exclusion.refusals, kReverseExitExclusionGiveUpRefusals);
-    }
-  }
-  // A caller may pin the bound mode for this cycle, e.g. to squeeze through a
-  // gap it would normally refuse.
-  const RestoreScope restore_bound_mode(robot_params_.bound_mode);
-  const mgg::BoundModeType previous = robot_params_.bound_mode;
-  robot_params_.bound_mode =
-      static_cast<mgg::BoundModeType>(request->bound_mode);
-  // The zones' reach is half the planning box out, the box this request
-  // plans with, for the lattice, the routes and the final check alike
-  // (review r1, R1-2).
-  refreshNoGoZones();
-  // Every cycle plans afresh; the previous path was the previous answer.
-  best_path_.clear();
-  best_path_from_global_graph_ = false;
-
-  std::string summary;
-  std::string reason;
-  std::optional<mgg::FrontierCluster> aerial_chosen_target;
-  bool complete = false;
-  // rrg.cpp:1229 to 1240: a global repositioning under way is resumed until
-  // the robot is within reach of its frontier; then local exploration
-  // takes over again.
-  bool resume_global = false;
-  if (global_exploration_ongoing_) {
-    const mgg::Vertex* target = findGlobalVertex(current_global_vertex_id_);
-    if (target != nullptr &&
-        (current_state_.head<3>() - target->state.head<3>()).norm() >
-            global_frontier_reach_m_ &&
-        tourKeepsRoute(current_global_vertex_id_)) {
-      resume_global = true;
-    } else {
-      global_exploration_ongoing_ = false;
-    }
-  }
-  // A route over the global graph is kept when no route turns only where it
-  // may. One whose first turn the robot has no room to make is the path a
-  // boxed-in robot is not sent (buildLocalGraph): the repositioning is given
-  // up and, as a boxed-in robot does, it departs straight ahead or back
-  // instead, or gets no path when it has no departure.
-  const auto depart_instead_of_turning_route = [this](std::string& note) {
-    if (!last_route_starts_with_turn_without_room_) return false;
-    best_path_from_global_graph_ = false;
-    global_exploration_ongoing_ = false;
-    mgg::StateVec root_state = current_state_;
-    if (!projectToDrivingHeight(root_state)) {
-      root_state = physicalAnchorAtDrivingHeight(current_state_);
-    }
-    note = departBoxedIn(root_state,
-                         "the global route starts with a sharp turn");
-    return true;
-  };
-  std::string resumed;
-  // A resumed route withheld with no departure: the robot is boxed in with
-  // no way out, as buildLocalGraph's boxed_in_without_departure_now_ says,
-  // which buildLocalGraph resets.
-  bool withheld_without_departure = false;
-  if (resume_global) {
-    auto map_read = mapReadLease();
-    refreshMapRevision();
-    std::string departure;
-    if (!runGlobalPlanner(current_global_vertex_id_, reason)) {
-      global_exploration_ongoing_ = false;
-      // Kept in the summary of the local plan made instead: a route a peer
-      // blocks is retried, not missing.
-      resumed = "; global repositioning abandoned: " + reason;
-      summary = resumed.substr(2);
-    } else if (depart_instead_of_turning_route(departure)) {
-      withheld_without_departure = best_path_.empty();
-      resumed =
-          "; global repositioning given up: its route starts with a turn "
-          "the robot has no room for" +
-          departure;
-      summary = resumed.substr(2);
-    } else {
-      summary = "resuming global repositioning";
-    }
-  }
-  if (best_path_.empty()) {
-    const int departures_before = boxed_in_departures_;
-    summary = buildLocalGraph() + resumed;
-    // A boxed-in robot sent a straight departure (buildLocalGraph) keeps it.
-    const bool departed = boxed_in_departures_ != departures_before;
-    // Tour-exploration design §2.4: the tour's target, not low_gain_rounds,
-    // decides when the robot leaves local exploration for the global graph:
-    // as soon as the lattice has no path toward the target.
-    std::optional<mgg::FrontierCluster> tour_target;
-    if (tour_params_.enabled && local_graph_->getNumVertices() > 1) {
-      auto map_read = mapReadLease();
-      std::string tour_note;
-      tour_target = refreshTour(tour_note);
-      summary += tour_note;
-    }
-    if (tour_target && low_gain_path_now_ &&
-        (tour_target->position - current_state_.head<3>()).norm() <=
-            global_frontier_reach_m_) {
-      setTourClusterAside(*tour_target, tour_params_.route_retry_s);
-      tour_target.reset();
-      summary += "; nearby tour target reached with low local gain";
-    }
-    bool tour_decided = false;
-    if (tour_target.has_value() && !departed &&
-        !boxed_in_without_departure_now_ && !withheld_without_departure) {
-      if (!best_path_.empty() &&
-          localPathServesTour(best_path_.back().head<3>(),
-                              tour_target->position)) {
-        tour_decided = true;
-        summary += "; exploring locally toward the tour's target";
-      } else if (robot_params_.type == mgg::RobotType::kAerialRobot &&
-                 (tour_target->id == tour_reached_cluster_ ||
-                  tour_at_target_failures_.count(tour_target->id) > 0) &&
-                 (tour_target->position - current_state_.head<3>()).norm() <=
-                     global_frontier_reach_m_) {
-        // A reached cluster reselected now, or retried after an at-target
-        // aside: the failure history survives the reached marker clearing.
-        // drone-r4: keep local exploration instead of routing back inside
-        // reach, even on the first request after a retry deadline lapses.
-        // Fresh targets still route at once, even with no local path;
-        // ground tours retain their closer approach to the representative.
-        setTourClusterAside(*tour_target, tour_params_.route_retry_s, true);
-        ++tour_in_reach_set_aside_;
-        RCLCPP_INFO_THROTTLE(
-            get_logger(), *get_clock(), 10000,
-            "tour: in-reach target set aside (at-target backoff), total %llu",
-            static_cast<unsigned long long>(tour_in_reach_set_aside_));
-        summary += "; in-reach tour target set aside";
-        if (!best_path_.empty()) summary += "; exploring locally";
-      } else {
-        auto map_read = mapReadLease();
-        const std::vector<mgg::StateVec> local_path = best_path_;
-        std::string departure;
-        const mgg::Vertex* source = linkRobotToGlobalGraph();
-        if (source != nullptr &&
-            source->id == tour_target->representative_vertex_id) {
-          // The robot stands on the target's representative: reached, and
-          // local exploration has nothing here. The tour costs it zero and
-          // a route cannot leave from it, so it is set aside, not routed to.
-          setTourClusterAside(*tour_target, tour_params_.route_retry_s);
-          summary += "; the robot stands on the tour's target: reached";
-        } else if (runGlobalPlanner(tour_target->representative_vertex_id,
-                                    reason)) {
-          // The low-gain rounds restart only once the tour sends something
-          // the robot can drive (review r0, I1).
-          if (!depart_instead_of_turning_route(departure)) {
-            tour_decided = true;
-            low_gain_rounds_ = 0;
-            summary += "; routing to the tour's target over the global graph";
-          } else if (!best_path_.empty() &&
-                     (best_path_.back().head<2>() - current_state_.head<2>())
-                             .norm() > reach_distance_) {
-            tour_decided = true;
-            low_gain_rounds_ = 0;
-            summary +=
-                "; the route to the tour's target starts with a turn the "
-                "robot has no room for" +
-                departure;
-          } else {
-            // Run 10b, robot_0: a route that starts with a turn the robot
-            // has no room for, and no departure out, is no route at all.
-            // Nor is a departure ending within PCI's tolerance (run 11).
-            // The tour fails as it does when no route exists: the target is
-            // set aside and the local path already checked is kept. Without
-            // one, the choices without the tour follow; they judge their
-            // own routes' first turns, not this one's.
-            best_path_.clear();
-            ++tour_routes_failed_;
-            setTourClusterAside(*tour_target, tour_params_.route_retry_s);
-            boxed_in_without_departure_now_ = false;
-            summary +=
-                "; the route to the tour's target starts with a turn the "
-                "robot has no room for and it has no straight departure "
-                "beyond the controller goal tolerance: the target is set aside";
-            if (!local_path.empty()) {
-              best_path_ = local_path;
-              best_path_from_global_graph_ = false;
-              summary += ", the local path kept";
-            }
-          }
-        } else {
-          // No route after all: the next solve chooses again, and this
-          // cycle keeps what local exploration found.
-          best_path_ = local_path;
-          best_path_from_global_graph_ = false;
-          ++tour_routes_failed_;
-          setTourClusterAside(
-              *tour_target,
-              tour_params_.route_retry_s,
-              global_route_at_target_);
-          summary += "; no route to the tour's target, set aside: " + reason;
-        }
-      }
-    }
-    // A tour that decided nothing has no target this cycle: its target was
-    // set aside, and the fleet and the greedy planner choose without it
-    // (review r0, I1).
-    if (tour_decided) {
-      tour_at_target_failures_.erase(tour_target->id);
-      aerial_chosen_target = tour_target;
-    }
-    if (!tour_decided) tour_target.reset();
-    // A low-gain lattice path, once the low-gain rounds are due and the
-    // tour has not decided, is set aside for the fleet and the global
-    // planner below, as no path would be; it is sent only when neither
-    // gives the robot anywhere to go.
-    std::vector<mgg::StateVec> low_gain_path;
-    if (!tour_decided && low_gain_path_now_ && !best_path_.empty() &&
-        local_graph_->getNumVertices() > 1 &&
-        low_gain_rounds_ >= auto_global_planner_low_gain_rounds_) {
-      low_gain_path.swap(best_path_);
-    }
-    // An empty lattice is a map that does not yet show the robot's
-    // surroundings, not an explored one: PCI retries as the map grows. The
-    // global planner is consulted once the lattice existed and saw nothing
-    // new for long enough.
-    const bool low_gain =
-        best_path_.empty() && local_graph_->getNumVertices() > 1 &&
-        low_gain_rounds_ >= auto_global_planner_low_gain_rounds_;
-    // Design §3.5: with fleet assignment, a robot with nothing on its tour
-    // and no local path asks for an auction, or takes a silent robot's
-    // claims over, before the greedy fallback is consulted.
-    const bool fleet_decided =
-        !tour_decided && fleet_ && tour_params_.enabled &&
-        !tour_target.has_value() && best_path_.empty() &&
-        local_graph_->getNumVertices() > 1 && !departed &&
-        !boxed_in_without_departure_now_ && !withheld_without_departure &&
-        settleIdleRobot(summary, complete);
-    if (tour_decided || fleet_decided) {
-      // The tour or the fleet decided this cycle.
-    } else if (low_gain &&
-               (boxed_in_without_departure_now_ ||
-                withheld_without_departure)) {
-      // Boxed in with no way out: the global planner's route would start
-      // with the turn the robot cannot make, and failing to find one would
-      // not make exploration complete. No path, and the robot's own
-      // recovery runs.
-      summary += "; boxed in: no global repositioning";
-    } else if (low_gain) {
-      // No leaf with gain for long enough: the global planner routes to the
-      // best global frontier (rrg.cpp:2119, mggplanner.cpp:217).
-      auto map_read = mapReadLease();
-      RCLCPP_INFO(get_logger(),
-                  "global repositioning triggered: %d low-gain rounds "
-                  "(threshold %d), %s; local frontier interest=%s",
-                  low_gain_rounds_, auto_global_planner_low_gain_rounds_,
-                  low_gain_path.empty() ? "no local path" : "low-gain local path",
-                  local_gain_remains_now_ ? "yes" : "no");
-      low_gain_rounds_ = 0;
-      std::string departure;
-      // A low-gain path set aside is handed over only for a frontier worth
-      // low_gain_handoff_min_voxels.
-      const double min_gain =
-          low_gain_path.empty()
-              ? 0.0
-              : planning_params_.low_gain_handoff_min_voxels *
-                    planning_params_.unknown_voxel_gain;
-      if (!runGlobalPlanner(-1, reason, min_gain)) {
-        if (local_gain_remains_now_) {
-          // The lattice still sees gain it cannot send a path to; that is
-          // not a finished exploration. No path, and PCI retries.
-          summary += "; no global route (" + reason +
-                     "), but local gain remains: no path";
-        } else if (frontiers_dropped_in_rebuild_ > 0) {
-          // A graph rebuild dropped this robot's frontiers since: the
-          // first failed search after it is not exploration complete
-          // (review r0, I-2). No path, and the next one may be.
-          summary += "; no global route (" + reason + "), but a graph " +
-                     "rebuild dropped " +
-                     std::to_string(frontiers_dropped_in_rebuild_) +
-                     " frontier(s): no path";
-          frontiers_dropped_in_rebuild_ = 0;
-        } else if (const std::string withheld = completionWithheld();
-                   !withheld.empty()) {
-          // Frontiers this robot cannot see now are not explored (run 8,
-          // robot_1): no path, retried.
-          summary += "; no global route (" + reason + "), but " + withheld +
-                     ": no path";
-        } else {
-          complete = true;
-          summary += "; exploration complete: " + reason;
-        }
-      } else if (depart_instead_of_turning_route(departure)) {
-        summary +=
-            "; no local gain, and the global route starts with a turn the "
-            "robot has no room for" +
-            departure;
-      } else {
-        summary += "; no local gain, repositioning over the global graph";
-      }
-    }
-    if (!low_gain_path.empty()) {
-      if (best_path_.empty()) {
-        best_path_.swap(low_gain_path);
-        best_path_from_global_graph_ = false;
-        summary += "; keeps its low-gain local path";
-      } else {
-        ++low_gain_handoffs_;
-        summary += "; low-gain local path handed over";
-      }
-    }
-  }
-  if (!departure_sent_now_ &&
-      !startPathAfterChassisSpin(best_path_, !best_path_from_global_graph_)) {
-    best_path_.clear();
-    summary += "; post-spin reference cannot join the route safely";
-  }
-  summary += clearInadmissibleBestPath();
-  // Capture/recheck the escape for the actual route and bound mode sent.
-  {
-    auto map_read = mapReadLease();
-    summary += rememberReverseExit();
-  }
-  robot_params_.bound_mode = previous;
-  refreshNoGoZones();
-  enforceSafeCompletion(complete);
-  if (mola_map_ && robot_params_.type == mgg::RobotType::kGroundRobot &&
-      acquiring_observations_.load() && best_path_.empty() &&
-      local_graph_->getNumVertices() <= 1) {
-    setAcquiringObservations(true);
-    complete = false;
-    summary += "; acquiring observations";
-  }
-  const bool scouting_refused = robot_params_.type == mgg::RobotType::kAerialRobot &&
-      !scouting_zones_.empty() && best_path_.empty() &&
-      (scouting_counters_.paths_refused > scouting_before.paths_refused ||
-       scouting_counters_.viewpoints_refused > scouting_before.viewpoints_refused);
-  // Only actual path/viewpoint refusals trigger the short retry, not lifted
-  // target prefilters (which may be ineligible for other reasons). Mixed
-  // physical refusals still retry: proving exclusion-only would require a
-  // second search with exclusions disabled. Never weaken the real search.
-  if (scouting_refused) complete = false;
-  response->status = !best_path_.empty()
-                         ? mgg_msgs::srv::PlannerSrv::Response::FORWARD
-                     : complete ? kStatusComplete
-                     : scouting_refused ? mgg_msgs::srv::PlannerSrv::Response::SCOUTING_EXCLUDED
-                     : mola_map_ && robot_params_.type == mgg::RobotType::kGroundRobot &&
-                         acquiring_observations_.load() ? kStatusNotReady
-                                : kStatusNoPath;
-  for (const mgg::StateVec& s : best_path_) {
-    response->path.push_back(toPoseMsg(s));
-  }
-  // Includes short paths and departures that bypass shortcut/resampling.
-  // This final projection must remain inside the request's DeadlineScope.
-  if (!groundPosePairsAdmissible(response->path)) {
-    response->path.clear();
-    best_path_.clear();
-    restoreReverseExitMemory(request_exit_memory);
-    response->status = kStatusNoPath;
-    summary += "; refused sent ground path: step/inclination contract";
-  }
-  publishMarkers();
-  RCLCPP_INFO(get_logger(), "plan request: %s", summary.c_str());
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-    const auto* representative = aerial_chosen_target
-        ? findGlobalVertex(aerial_chosen_target->representative_vertex_id)
-        : best_path_from_global_graph_ ? findGlobalVertex(current_global_vertex_id_) : nullptr;
-    const bool lifted = representative && representative->lifted_peer_target;
-    const Eigen::Vector3d target = aerial_chosen_target ? aerial_chosen_target->position
-        : representative ? representative->state.head<3>().eval()
-        : best_path_.empty() ? current_state_.head<3>().eval() : best_path_.back().head<3>().eval();
-    const double progress = best_path_.empty() ? mgg::kUnreachableCost : aerialGraphProgress(target);
-    const std::string distance = std::isfinite(progress) ? std::to_string(progress) : "unknown";
-    const double fleet_front = aerialFleetFront();
-    const std::string fleet_distance = std::isfinite(fleet_front) ? std::to_string(fleet_front) : "unknown";
-    RCLCPP_INFO(get_logger(), "aerial choice: target=%s target_progress_m=%s fleet_front_m=%s "
-        "front_peer=%d front_quality=%s reason=%s",
-        best_path_.empty() ? "none" : lifted ? "lifted" : "own",
-        distance.c_str(), fleet_distance.c_str(), aerial_front_peer_,
-        !std::isfinite(fleet_front) ? "unknown" : aerial_front_is_lower_bound_ ? "lower_bound" : "placed_peers",
-        complete ? "exploration complete" : best_path_.empty() ? "no admissible path"
-        : aerial_chosen_target ? (fleet_ ? "fleet-assigned tour target"
-            : lifted ? (aerial_unknown_progress_clusters_.count(aerial_chosen_target->id)
-                ? "unknown-progress fallback; no available known-forward target"
-                : "not behind peer or drone; bounded graph-front bias")
-            : std::isfinite(fleet_front) ? "own tour target; bounded graph-front bias"
-                                         : "own tour target; no placed fresh peer front")
-        : best_path_from_global_graph_ ? "global fallback or resumed route"
-        : "local exploration before peer fallback");
-    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000, "aerial_status %s",
-                         aerialStatusJson().c_str());
-  }
-  return true;
+  return answerDronePlanRequest(request, response);
   } catch (const mgg::PlanningInterrupted&) {
     robot_params_.bound_mode = request_bound_mode;
     refreshNoGoZones();
     if (budget.cancelled_) throw;
     best_path_.clear();
-    lattice_path_.clear();
-    restoreReverseExitMemory(request_exit_memory);
     response->path.clear();
     response->status = kStatusNotReady;
     RCLCPP_WARN(get_logger(), "plan request refused: %s", budget.reason().c_str());
     return false;
   }
-}
-
-std::string PlannerNode::clearInadmissibleBestPath() {
-  if (!best_path_.empty() && !standingStartGoalAdmissible(best_path_.back())) {
-    best_path_.clear();
-    return "; the goal intersects the standing-start arrival band: no path";
-  }
-  if (!noGoAdmissible(best_path_)) {
-    // The last net: whatever produced it, nothing is sent into a zone. It
-    // runs with the request's bound mode still applied.
-    best_path_.clear();
-    return "; the path enters a no-go zone: no path";
-  }
-  if (!scoutingPathAdmissible(best_path_)) {
-    // Exploration only: a plan never takes the robot into a scouting
-    // exclusion, though it may lead it out of one.
-    best_path_.clear();
-    return "; the path enters a scouting exclusion: no path";
-  }
-  return {};
-}
-
-void PlannerNode::enforceSafeCompletion(bool& complete) {
-  if (best_path_.empty() &&
-      (standingStart() || std::any_of(reverse_exit_exclusions_.begin(),
-                                      reverse_exit_exclusions_.end(),
-                                      [this](const ReverseExitExclusion& exclusion) {
-                                        // A given-up end withholds nothing:
-                                        // it is unreachable from here.
-                                        return !exclusion.given_up &&
-                                               reverseExitExclusionActive(exclusion);
-                                      }))) {
-    complete = false;
-  }
-}
-
-bool PlannerNode::endpointNeedsReverseExit(const mgg::StateVec& pose) const {
-  auto arrival = pose;
-  arrival[3] = mgg::kUnknownTurnHeading;
-  const double slope = mgg::groundSlope(*ground_, pose.head<3>(),
-      std::max(robot_params_.size.x(), robot_params_.size.y()), local_graph_.get());
-  return !mgg::viewpointClear(*map_, robot_params_, planning_params_, pose, slope) ||
-         (mgg::slopeExemptsTurnSpace(slope) &&
-          !mgg::turnSpaceObserved(*map_, robot_params_, planning_params_, arrival));
-}
-
-bool PlannerNode::reverseExitShortcutAdmissible(const mgg::PathType& points) {
-  std::vector<mgg::StateVec> route;
-  for (const auto& point : points) route.emplace_back(point.x(), point.y(), point.z(), 0.0);
-  mgg::GroundProjection ground(*map_, planning_params_, true);
-  const bool found = mgg::cutBackToWayBack(route,
-      [&](std::size_t i) { return endpointNeedsReverseExit(route[i]); },
-      [&](std::size_t i) {
-        return refugeArrivalBandAdmissible({route.rbegin(), route.rend() - i});
-      },
-      planning_params_.departure_reverse_allowed,
-      [&](std::size_t a, std::size_t b) { return reverseExitEdge(ground, route[a], route[b]); },
-      planning_params_.reverse_exit_max_length);
-  return found && route.size() == points.size();
-}
-
-bool PlannerNode::refugeArrivalBandAdmissible(const std::vector<mgg::StateVec>& path,
-                                               bool require_level) const {
-  if (path.size() < 2) return false;
-  // Accepted discretisation: overlapping turn circles at <= 0.1 m arc
-  // steps, including both band ends. This is not a continuous-space proof.
-  constexpr double kArrivalBandStepM = 0.1;
-  const auto room = [&](const mgg::StateVec& pose) {
-    return (!require_level || mgg::groundSlope(*ground_, pose.head<3>(),
-        std::max(robot_params_.size.x(), robot_params_.size.y())) <= mgg::kLevelGroundSlopeRad) &&
-        mgg::roomToTurn(*map_, robot_params_, planning_params_, pose, nullptr);
-  };
-
-  double remaining = reach_distance_ + mgg::kViewpointArrivalSlack;
-  for (std::size_t i = path.size() - 1; i > 0 && remaining > 1e-9; --i) {
-    const auto delta = (path[i - 1] - path[i]).eval();
-    const double length = delta.head<3>().norm();
-    if (length < 1e-9) continue;
-    const double checked = std::min(length, remaining);
-    const int steps = std::max(1, static_cast<int>(std::ceil(checked / kArrivalBandStepM)));
-    for (int sample = 0; sample <= steps; ++sample) {
-      mgg::StateVec pose = path[i] + delta * (checked * sample / steps / length);
-      // Retreat paths carry lattice/build-time yaws; infer chassis yaw
-      // opposite reverse travel. Straight departures already carry their
-      // actual chassis yaw (and can be forward), so retain it there.
-      if (require_level) pose[3] = std::atan2(delta.y(), delta.x());
-      if (!room(pose)) return false;
-    }
-    remaining -= checked;
-  }
-  return remaining <= 1e-9;  // no extrapolating beyond the known corridor
-}
-
-bool PlannerNode::reverseExitEdge(const mgg::GroundProjection& ground,
-                                  const mgg::StateVec& from,
-                                  const mgg::StateVec& to) const {
-  const std::uint64_t generation = mola_map_ ? mola_map_->activeGeneration() : map_revision_;
-  if (generation != plan_reverse_generation_) {
-    plan_reverse_edges_.clear();
-    plan_reverse_generation_ = generation;
-  }
-  const std::array<double, 6> key{from.x(), from.y(), from.z(), to.x(), to.y(), to.z()};
-  if (standing_start_scope_depth_ > 0) {
-    const auto found = plan_reverse_edges_.find(key);
-    if (found != plan_reverse_edges_.end()) return found->second;
-  }
-  const bool allowed = mgg::reverseExitEdgeAdmissible(*map_, ground, robot_params_, planning_params_,
-      from, to, [this](const auto& a, const auto& b) {
-        return no_go_.pathAdmissible({a, b});
-      });
-  if (standing_start_scope_depth_ > 0) plan_reverse_edges_[key] = allowed;
-  return allowed;
-}
-
-bool PlannerNode::reverseExitEndpointGivenUp(const mgg::StateVec& pose) const {
-  return std::any_of(reverse_exit_exclusions_.begin(), reverse_exit_exclusions_.end(),
-      [&](const ReverseExitExclusion& exclusion) {
-        return exclusion.given_up &&
-               (pose.head<3>() - exclusion.position).norm() <=
-                   reach_distance_ + mgg::kViewpointArrivalSlack;
-      });
-}
-
-bool PlannerNode::reverseExitEndpointExcluded(const mgg::StateVec& pose) const {
-  return std::any_of(reverse_exit_exclusions_.begin(), reverse_exit_exclusions_.end(),
-      [&](const ReverseExitExclusion& exclusion) {
-        return reverseExitExclusionActive(exclusion) &&
-               (pose.head<3>() - exclusion.position).norm() <=
-                   reach_distance_ + mgg::kViewpointArrivalSlack;
-      });
-}
-
-std::string PlannerNode::excludeReverseExitEndpoints(const std::vector<Eigen::Vector3d>& ends) {
-  expireReverseExitExclusions();
-  if (reverse_exit_exclusions_.empty()) {
-    reverse_exit_exclusions_anchor_ = current_state_.head<2>();
-    reverse_exit_exclusions_map_ = have_mapping_snapshot_
-        ? std::make_pair(mapping_snapshot_.component_id, mapping_snapshot_.epoch)
-        : std::make_pair(std::string(), std::uint64_t{0});
-  }
-  const double tolerance = reach_distance_ + mgg::kViewpointArrivalSlack;
-  std::vector<std::size_t> refused_now;  // one count per refusal, per exclusion
-  std::string note;
-  for (const Eigen::Vector3d& end : ends) {
-    const auto found = std::find_if(reverse_exit_exclusions_.begin(), reverse_exit_exclusions_.end(),
-        [&](const ReverseExitExclusion& exclusion) {
-          return (exclusion.position - end).norm() <= tolerance;
-        });
-    if (found == reverse_exit_exclusions_.end()) {
-      reverse_exit_exclusions_.push_back(
-          {end, plan_requests_ + kReverseExitExclusionPlans, 1, false});
-      refused_now.push_back(reverse_exit_exclusions_.size() - 1);
-      continue;
-    }
-    const std::size_t index = static_cast<std::size_t>(found - reverse_exit_exclusions_.begin());
-    if (std::find(refused_now.begin(), refused_now.end(), index) != refused_now.end() ||
-        found->given_up) {
-      continue;
-    }
-    refused_now.push_back(index);
-    found->excluded_through_request = plan_requests_ + kReverseExitExclusionPlans;
-    if (++found->refusals >= kReverseExitExclusionGiveUpRefusals) {
-      found->given_up = true;
-      char given_up[192];
-      std::snprintf(given_up, sizeof(given_up),
-                    "; retention exclusion given up: unreachable from here "
-                    "((%.2f, %.2f, %.2f), %d refusals)",
-                    found->position.x(), found->position.y(), found->position.z(),
-                    found->refusals);
-      RCLCPP_WARN(get_logger(), "%s", given_up + 2);
-      note += given_up;
-    }
-  }
-  return note;
-}
-
-void PlannerNode::expireReverseExitExclusions() {
-  if (reverse_exit_exclusions_.empty()) return;
-  // Not on every map revision: those arrive with each scan, and forgetting
-  // at that rate brought back run 14's alternation between two refused
-  // candidates. A new component or epoch re-anchors the coordinates.
-  const auto map = have_mapping_snapshot_
-      ? std::make_pair(mapping_snapshot_.component_id, mapping_snapshot_.epoch)
-      : std::make_pair(std::string(), std::uint64_t{0});
-  if ((current_state_.head<2>() - reverse_exit_exclusions_anchor_).norm() >
-          kReverseExitExclusionMoveM ||
-      map != reverse_exit_exclusions_map_) {
-    reverse_exit_exclusions_.clear();
-  }
-}
-
-std::string PlannerNode::rememberReverseExit() {
-  if (best_path_.empty() || stored_reverse_sent_now_) return {};
-  const std::string refusal = retainReverseExit(best_path_, departure_sent_now_);
-  if (refusal.empty()) return {};
-  std::vector<Eigen::Vector3d> refused_ends{best_path_.back().head<3>()};
-  if (best_path_from_global_graph_) {
-    if (const auto* target = findGlobalVertex(current_global_vertex_id_)) {
-      refused_ends.push_back(target->state.head<3>());
-      // A refused global route vetoes completion while its exclusion lives;
-      // a refused local path is no global routing failure.
-      global_target_refused_by_retention_ = target->state.head<3>();
-    }
-  }
-  const std::string given_up = excludeReverseExitEndpoints(refused_ends);
-  if (tour_planner_) {
-    for (const auto& cluster : tour_clusters_) {
-      const bool serves_target = best_path_from_global_graph_
-          ? cluster.representative_vertex_id == current_global_vertex_id_
-          : localPathServesTour(best_path_.back().head<3>(), cluster.position);
-      if (cluster.id == tour_planner_->target() && serves_target) {
-        setTourClusterAside(cluster, tour_params_.route_retry_s);
-        break;
-      }
-    }
-  }
-  best_path_.clear();
-  best_path_from_global_graph_ = false;
-  global_exploration_ongoing_ = false;
-  std::string note = "; reverse exit retention refused: " + refusal +
-                     "; endpoint excluded for " + std::to_string(kReverseExitExclusionPlans) +
-                     " plans (" + std::to_string(reverse_exit_exclusions_.size()) +
-                     " excluded)";
-  RCLCPP_WARN(get_logger(), "%s", note.c_str() + 2);
-  note += given_up;
-  // Run 14: returning no path here left a robot that cannot turn choosing
-  // the same refused candidates forever. Fall back in this request, as the
-  // boxed-in branch does (M-2): the stored exit, then a validated departure.
-  mgg::StateVec root_state = current_state_;
-  if (!projectToDrivingHeight(root_state)) {
-    root_state = physicalAnchorAtDrivingHeight(current_state_);
-  }
-  std::string fallback;
-  if (tryStoredReverseExit(root_state, fallback)) {
-    if (best_path_.empty()) fallback += departBoxedIn(root_state, "stored exit refused", false);
-  } else {
-    // A robot with room to turn is not boxed in: the exclusion moves it on.
-    const std::optional<mgg::StandingStart> standing = standingStart();
-    fallback = mgg::roomToTurn(*map_, robot_params_, planning_params_, root_state,
-                               standing ? &*standing : nullptr)
-        ? std::string()
-        : departBoxedIn(root_state, "its path's reverse exit retention was refused", false);
-  }
-  note += fallback;
-  if (!best_path_.empty()) note += clearInadmissibleBestPath();
-  if (best_path_.empty() && note.find("no path") == std::string::npos) note += "; no path";
-  return note;
-}
-
-std::string PlannerNode::retainReverseExit(const std::vector<mgg::StateVec>& path,
-                                            bool departure) {
-  if (path.empty()) return {};
-  const bool extending = currentPoseNeedsStoredExit();
-  if (!extending) {
-    stored_reverse_retreating_ = false;
-    stored_reverse_exit_.clear();
-  }
-  // Short departures independently validate an opening within kDepartureMaxM.
-  // Keep any old corridor until odometry leaves it; a lost old refuge must not
-  // veto that independently validated escape (M-2).
-  if (departure || path.size() < 2 ||
-      robot_params_.type != mgg::RobotType::kGroundRobot ||
-      !planning_params_.departure_reverse_allowed) return {};
-  const auto& end = path.back();
-  if (!extending && !endpointNeedsReverseExit(end)) return {};
-  std::vector<mgg::StateVec> backtrack(path.rbegin(), path.rend());
-  if (extending) {
-    std::size_t nearest = 0;
-    for (std::size_t i = 1; i < stored_reverse_exit_.size(); ++i) {
-      if ((backtrack.back().head<3>() - stored_reverse_exit_[i].head<3>()).squaredNorm() <
-          (backtrack.back().head<3>() - stored_reverse_exit_[nearest].head<3>()).squaredNorm()) nearest = i;
-    }
-    backtrack.insert(backtrack.end(), stored_reverse_exit_.begin() + nearest + 1,
-                     stored_reverse_exit_.end());
-    auto entry_refuge = std::min_element(reverse_exit_entry_path_.begin(), reverse_exit_entry_path_.end(),
-        [&](const auto& a, const auto& b) {
-          return (a.template head<3>() - backtrack.back().head<3>()).squaredNorm() <
-                 (b.template head<3>() - backtrack.back().head<3>()).squaredNorm();
-        });
-    while (entry_refuge != reverse_exit_entry_path_.begin()) backtrack.push_back(*--entry_refuge);
-  }
-  mgg::GroundProjection ground(*map_, planning_params_, true);
-  std::vector<mgg::StateVec> reverse{end};
-  double length = 0.0;
-  const double limit = planning_params_.reverse_exit_max_length > 0.0
-      ? planning_params_.reverse_exit_max_length : mgg::kDepartureMaxM;
-  for (std::size_t i = 1; i < backtrack.size(); ++i) {
-    const auto& to = backtrack[i];
-    const auto& from = backtrack[i - 1];
-    length += (from.head<3>() - to.head<3>()).norm();
-    if (length > limit + 1e-9 || !reverseExitEdge(ground, from, to)) break;
-    reverse.back()[3] = std::atan2(from.y() - to.y(), from.x() - to.x());
-    reverse.push_back(to);
-    reverse.back()[3] = reverse[reverse.size() - 2][3];
-    // While extending, turn room ahead of the current root cannot rescue a
-    // cancellation before that opening. Preserve the refuge behind the root.
-    if ((!extending || i >= path.size() - 1) && refugeArrivalBandAdmissible(reverse)) {
-      if (extending) retainEntryPastRefuge(reverse);
-      else reverse_exit_entry_path_ = path;
-      stored_reverse_exit_ = std::move(reverse);
-      stored_reverse_retreating_ = false;
-      return {};
-    }
-  }
-  return "no validated refuge within the length bound on current map";
-}
-
-void PlannerNode::forgetReverseExitIfOffRoute() {
-  if (stored_reverse_exit_.size() < 2) return;
-  const double tolerance = reach_distance_ + mgg::kViewpointArrivalSlack;
-  bool at_refuge = false;
-  if (stored_reverse_retreating_ &&
-      (current_state_.head<2>() - stored_reverse_exit_.back().head<2>()).norm() <= tolerance) {
-    mgg::StateVec start = current_state_;
-    // Controller goal tolerance may stop the robot on the corridor side of
-    // the refuge. Proximity alone does not make a turn safe at that pose.
-    at_refuge = projectToDrivingHeight(start) &&
-        mgg::roomToTurn(*map_, robot_params_, planning_params_, start, nullptr);
-  }
-  if (at_refuge || !nearPathXY(reverse_exit_entry_path_, current_state_.head<2>(), tolerance)) {
-    stored_reverse_exit_.clear();
-    reverse_exit_entry_path_.clear();
-    stored_reverse_retreating_ = false;
-  }
-}
-
-bool PlannerNode::storedReverseExitApplies(const mgg::StateVec& pose) const {
-  return nearPathXY(stored_reverse_exit_, pose.head<2>(),
-                     reach_distance_ + mgg::kViewpointArrivalSlack);
-}
-
-bool PlannerNode::currentPoseNeedsStoredExit() const {
-  mgg::StateVec start = current_state_;
-  if (!projectToDrivingHeight(start)) start = physicalAnchorAtDrivingHeight(current_state_);
-  return storedReverseExitApplies(start) &&
-      !mgg::roomToTurn(*map_, robot_params_, planning_params_, start, nullptr);
-}
-
-void PlannerNode::retainEntryPastRefuge(const std::vector<mgg::StateVec>& path) {
-  // Keep the entry prefix beyond the refuge for a later band extension, but
-  // discard the outward portion already passed on this retreat.
-  const auto refuge = std::min_element(reverse_exit_entry_path_.begin(), reverse_exit_entry_path_.end(),
-      [&](const auto& a, const auto& b) {
-        return (a.template head<3>() - path.back().head<3>()).squaredNorm() <
-               (b.template head<3>() - path.back().head<3>()).squaredNorm();
-      });
-  reverse_exit_entry_path_.erase(refuge, reverse_exit_entry_path_.end());
-  reverse_exit_entry_path_.insert(reverse_exit_entry_path_.end(), path.rbegin(), path.rend());
-}
-
-void PlannerNode::keepReverseDeparture(const std::vector<mgg::StateVec>& path) {
-  stored_reverse_exit_ = path;
-  retainEntryPastRefuge(path);
-  stored_reverse_retreating_ = true;
-}
-
-bool PlannerNode::tryStoredReverseExit(const mgg::StateVec& start, std::string& note) {
-  std::vector<mgg::StateVec> path;
-  std::string unusable_here;
-  if (!validateStoredReverseExit(start, path, note, &unusable_here)) return false;
-  if (!unusable_here.empty()) {
-    // Run 14: a corridor that cannot be driven from here is no escape, and
-    // keeping it only vetoes every new path (extension mode). New paths
-    // from this pose are judged as fresh ones, under the same 6 m bound.
-    stored_reverse_exit_.clear();
-    reverse_exit_entry_path_.clear();
-    stored_reverse_retreating_ = false;
-    // Every current exclusion was judged in extension mode, against this
-    // corridor. The next retention judges fresh; refusals re-accumulate.
-    std::string dropped = "; stored reverse exit dropped: " + unusable_here;
-    if (!reverse_exit_exclusions_.empty()) {
-      dropped += "; " + std::to_string(reverse_exit_exclusions_.size()) +
-                 " retention exclusion(s) judged against it cleared";
-      reverse_exit_exclusions_.clear();
-    }
-    RCLCPP_WARN(get_logger(), "%s", dropped.c_str() + 2);
-    note += dropped;
-  }
-  best_path_ = std::move(path);
-  best_path_from_global_graph_ = false;
-  global_exploration_ongoing_ = false;
-  if (!best_path_.empty()) {
-    keepReverseDeparture(best_path_);
-    stored_reverse_sent_now_ = true;
-    departure_sent_now_ = true;
-    ++boxed_in_departures_;
-  }
-  return true;
-}
-
-bool PlannerNode::validateStoredReverseExit(const mgg::StateVec& start,
-    std::vector<mgg::StateVec>& path, std::string& note, std::string* unusable_here) {
-  path.clear();
-  if (!storedReverseExitApplies(start)) return false;
-  if (mgg::roomToTurn(*map_, robot_params_, planning_params_, start, nullptr)) {
-    note = "; stored reverse exit not needed: projected current pose has observed turn room";
-    return false;
-  }
-  // A static refusal: nothing but the map, the zones or the pose changing
-  // makes the corridor drivable from here.
-  const auto refused = [&](const char* reason, bool static_here = false) {
-    note = std::string("; stored reverse exit refused: ") + reason;
-    RCLCPP_WARN(get_logger(), "%s", note.c_str() + 2);
-    if (static_here && unusable_here != nullptr) *unusable_here = reason;
-    return true;  // tried; exploration may still try a validated departure
-  };
-  if (!planning_params_.departure_reverse_allowed) return refused("reverse disabled");
-  // Connect the actual (possibly early) arrival to the entry corridor. Drop
-  // passed poses, and give a lateral arrival at least the existing minimum
-  // departure length to blend back onto it rather than turn in place.
-  std::size_t nearest = 0;
-  for (std::size_t i = 1; i < stored_reverse_exit_.size(); ++i) {
-    if ((start.head<3>() - stored_reverse_exit_[i].head<3>()).squaredNorm() <
-        (start.head<3>() - stored_reverse_exit_[nearest].head<3>()).squaredNorm()) nearest = i;
-  }
-  std::size_t join = std::min(nearest + 1, stored_reverse_exit_.size() - 1);
-  while (join + 1 < stored_reverse_exit_.size() &&
-         (start.head<2>() - stored_reverse_exit_[join].head<2>()).norm() < mgg::kDepartureMinM) ++join;
-  std::vector<mgg::StateVec> reverse{start};
-  reverse.insert(reverse.end(), stored_reverse_exit_.begin() + join, stored_reverse_exit_.end());
-  if (!refugeArrivalBandAdmissible(reverse)) {
-    auto refuge = std::min_element(reverse_exit_entry_path_.begin(), reverse_exit_entry_path_.end(),
-        [&](const auto& a, const auto& b) {
-          return (a.template head<3>() - reverse.back().head<3>()).squaredNorm() <
-                 (b.template head<3>() - reverse.back().head<3>()).squaredNorm();
-        });
-    while (refuge != reverse_exit_entry_path_.begin() && !refugeArrivalBandAdmissible(reverse)) {
-      reverse.push_back(*--refuge);
-    }
-  }
-  const Eigen::Vector2d centre = start.head<2>() +
-      robot_params_.physicalOffsetForHeading(start[3]).head<2>();
-  const Eigen::Vector2d delta = reverse[1].head<2>() - centre;
-  const auto physical_offset = robot_params_.physicalOffsetForHeading(0).head<2>().eval();
-  if (delta.norm() <= physical_offset.norm() + .01)
-    return refused("entry connector is too short for chassis spin", true);
-  const double heading = std::atan2(delta.y(), delta.x()) + M_PI -
-      std::asin(physical_offset.y()/delta.norm());
-  const double turn = std::remainder(heading - start[3], 2.0 * M_PI);
-  if (std::abs(turn) > mgg::kDepartureMaxTurnRad + 1e-9) {
-    return refused("entry heading mismatch", true);
-  }
-  // The same angular envelope/steps as findDeparture, without excusing the
-  // standing body. No separate rotate-in-place pose is emitted.
-  mgg::OrientedBox body;
-  body.size = robot_params_.getPlanningSize();
-  const int turns = std::max(1, static_cast<int>(std::ceil(std::abs(turn) / mgg::kDepartureTurnStepRad)));
-  for (int i = 0; i <= turns; ++i) {
-    body.heading = start[3] + turn * i / turns;
-    const auto reference = mgg::referenceAfterChassisSpin(robot_params_, start, body.heading);
-    const Eigen::Vector3d box_center = reference.head<3>() +
-        robot_params_.offsetForHeading(body.heading);
-    if (mgg::orientedBoxPathStatus(*map_, box_center,
-        box_center, body, false, nullptr) != mgg::VoxelStatus::kFree) {
-      return refused("entry heading has no swept body clearance", true);
-    }
-  }
-  reverse.front() = mgg::referenceAfterChassisSpin(robot_params_, start, heading);
-  mgg::GroundProjection ground(*map_, planning_params_, true);
-  double length = 0.0;
-  const double limit = planning_params_.reverse_exit_max_length > 0.0
-      ? planning_params_.reverse_exit_max_length : mgg::kDepartureMaxM;
-  for (std::size_t i = 1; i < reverse.size(); ++i) {
-    length += (reverse[i].head<3>() - reverse[i - 1].head<3>()).norm();
-    if (length > limit + 1e-9) return refused("length bound exceeded");
-    if (!reverseExitEdge(ground, reverse[i - 1], reverse[i])) {
-      return refused("current reverse edge fails terrain, clearance or no-go validation", true);
-    }
-  }
-  if (!refugeArrivalBandAdmissible(reverse)) return refused("refuge arrival band lacks observed level turn room");
-  // Edge sweeps alone do not certify the chassis transition at a corner,
-  // especially the new actual-arrival connector. Keep the same sharp-turn
-  // veto, with travel heading opposite the entry body heading.
-  mgg::PathTurnCheck reverse_turns(*local_graph_, robot_params_,
-      [this](const auto& pose) {
-        return mgg::roomToTurn(*map_, robot_params_, planning_params_, pose);
-      }, [this, &ground](const Eigen::Vector3d& at) {
-        return mgg::groundSlope(ground, at,
-            std::max(robot_params_.size.x(), robot_params_.size.y()));
-      }, true, [this](const auto& a, const auto& b) {
-        return mgg::turnTransitionClear(*map_, robot_params_, a, b);
-      });
-  mgg::PathType points;
-  for (const auto& pose : reverse) points.push_back(pose.head<3>());
-  if (!reverse_turns.admissible(points, heading + M_PI)) {
-    return refused("reverse corner fails current slope or turn-room checks");
-  }
-  path = std::move(reverse);
-  note = "; stored reverse exit revalidated: reversing to the refuge";
-  RCLCPP_INFO(get_logger(), "%s (%.2f m)", note.c_str() + 2, length);
-  return true;
-}
-
-void PlannerNode::recordSentPath() {
-  // The hysteresis follows the path actually sent: the lattice path when
-  // it is what goes out, else nothing (review r0, M-1).
-  const bool lattice_sent =
-      !best_path_.empty() && !best_path_from_global_graph_ &&
-      best_path_.size() == lattice_path_.size() &&
-      std::equal(best_path_.begin(), best_path_.end(), lattice_path_.begin(),
-                 [](const mgg::StateVec& a, const mgg::StateVec& b) {
-                   return a == b;
-                 });
-  if (!lattice_sent) {
-    turn_back_hysteresis_.reset();
-  } else {
-    std::vector<Eigen::Vector3d> points;
-    for (const mgg::StateVec& state : best_path_) {
-      points.push_back(state.head<3>());
-    }
-    turn_back_hysteresis_.record(points, lattice_selection_direction_,
-                                 planning_params_);
-    if (turn_back_hysteresis_.lastTurnedBack()) ++paths_turning_back_;
-  }
-  lattice_path_.clear();
 }
 
 void PlannerNode::publishPlannerConfigState() {
@@ -7019,8 +4596,6 @@ void PlannerNode::onExplorationTargetRequest(
         response) {
   const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
   applyPendingCancel();
-  // The direction paths are scored against changes with the target.
-  turn_back_hysteresis_.reset();
   if (!request->active) {
     if (exploration_target_.has_value()) {
       RCLCPP_INFO(get_logger(), "exploration target cleared");
@@ -7235,7 +4810,6 @@ void PlannerNode::onObjectiveRequestImpl(
                                                               : "UNKNOWN";
     const auto& g = request->goal.position;
     if (response->status == Service::Response::SUCCEEDED ||
-        response->status == Service::Response::DEPARTURE_FIRST ||
         response->status == Service::Response::CONTINUE_ROUTE) {
       RCLCPP_INFO(get_logger(),
                   "objective %s route (robot at %.2f, %.2f; goal %.2f, %.2f, "
@@ -7255,14 +4829,10 @@ void PlannerNode::onObjectiveRequestImpl(
                 objective, current_state_.x(), current_state_.y(), g.x, g.y,
                 g.z, status, response->reason.c_str());
   }};
-  // Escape memory changes only with a route actually sent (review r1, P2).
-  const ReverseExitMemory objective_exit_memory = saveReverseExitMemory();
   const RestoreScope restore_terrain_root(planning_terrain_root_);
   try {
   capturePlanningTerrainRoot();
   local_route_profile_.clear();
-  // An objective supersedes exploration's last path.
-  turn_back_hysteresis_.reset();
   refreshNoGoZones();
   withdrawUnplacedNeighbours();
   auto map_read = mapReadLease();
@@ -7440,27 +5010,14 @@ void PlannerNode::onObjectiveRequestImpl(
     return;
   }
   const bool anytime = bounded_ground && !local;
-  // The final checks of the route as it will be sent, even without retained
-  // escape memory. A failure fills *response, except a start turn without
-  // room, which sets needs_departure for answer_with_departure.
-  const auto certify_route = [&](bool& needs_departure) {
-    needs_departure = false;
+  // The final checks of the route as it will be sent. A failure fills
+  // *response.
+  const auto certify_route = [&] {
     // shortcutAndResample empties a ground route only for the terrain
     // contract (groundPathAdmissible): never a SUCCEEDED empty route.
     if (route.empty()) {
       response->status = Service::Response::BLOCKED;
       response->reason = "sent ground path violates step/inclination contract";
-      return false;
-    }
-    mgg::PathType objective_points;
-    for (const auto& pose : route) objective_points.push_back(pose.head<3>());
-    if (routeStartsWithTurnWithoutRoom(objective_points)) {
-      needs_departure = true;
-      return false;
-    }
-    if (!startPathAfterChassisSpin(route, local)) {
-      response->status = Service::Response::UNREACHABLE;
-      response->reason = "post-spin reference cannot join the route safely";
       return false;
     }
     if (!route.empty() && !standingStartGoalAdmissible(route.back())) {
@@ -7484,83 +5041,17 @@ void PlannerNode::onObjectiveRequestImpl(
     }
     return true;
   };
-  // No SUCCEEDED objective may start with a turn at a room-less root. The
-  // departure depends on the robot's pose only, not on the route refused.
-  const auto answer_with_departure = [&] {
-    mgg::StateVec start = current_state_;
-    if (!projectToDrivingHeight(start)) start = physicalAnchorAtDrivingHeight(current_state_);
-    std::string exit_note;
-    std::vector<mgg::StateVec> exit_path;
-    bool stored_exit_sent = false;
-    if (validateStoredReverseExit(start, exit_path, exit_note) && !exit_path.empty()) {
-      stored_exit_sent = true;
-      response->status = Service::Response::DEPARTURE_FIRST;
-      response->reason = "stored reverse exit revalidated to refuge; request the objective again from there";
-      route_note = response->reason;
-      for (const auto& pose : exit_path) response->path.push_back(toPoseMsg(pose));
-    } else {
-      if (exit_note.empty()) exit_note = "; stored reverse exit unavailable at projected current pose";
-      mgg::Departure departure;
-      if (straightDeparture(start, departure, /*arrival_band=*/true)) {
-        response->status = Service::Response::DEPARTURE_FIRST;
-        response->reason = std::string("validated departure ") +
-            (departure.reverse ? "in reverse" : "ahead") +
-            "; request the objective again from its end" + exit_note;
-        route_note = response->reason;
-        for (const auto& pose : departure.path) response->path.push_back(toPoseMsg(pose));
-      } else {
-        response->status = Service::Response::BLOCKED;
-        response->reason = "objective requires a departure" + exit_note +
-            "; validated departure refused: no terrain-clear leg with turn room within " +
-            std::to_string(mgg::kDepartureMaxM) + " m";
-      }
-    }
-    // Departures bypass certify_route, but not the sent terrain contract or
-    // the request deadline. A refused departure must never be sent, nor its
-    // escape remembered: the stored exit is kept only once it is certified.
-    if (!groundPosePairsAdmissible(response->path)) {
-      response->path.clear();
-      response->status = Service::Response::BLOCKED;
-      response->reason = "sent ground path violates step/inclination contract";
-    } else if (stored_exit_sent) {
-      keepReverseDeparture(exit_path);
-    }
-    // Keep the remaining escape; never command an in-place turn.
-  };
-  const auto retain_exit = [&](bool needs_stored_exit) {
-    if (objectiveRouteIsGuidance()) return;
-    if (needs_stored_exit) {
-      const std::string refusal = retainReverseExit(route, false);
-      if (!refusal.empty()) {
-        response->reason = "escape corridor not retained: " + refusal;
-        RCLCPP_WARN(get_logger(), "%s", response->reason.c_str());
-      }
-    } else {
-      stored_reverse_exit_.clear();
-    }
-  };
   if (!anytime) {
-    shortcutAndResample(route, turns_ok, nullptr, /*lattice_route=*/local);
-    bool needs_departure = false;
-    if (!certify_route(needs_departure)) {
-      if (needs_departure) answer_with_departure();
-      return;
-    }
-    retain_exit(!route.empty() && currentPoseNeedsStoredExit());
+    shortcutAndResample(route, turns_ok, /*lattice_route=*/local);
+    if (!certify_route()) return;
   } else {
     // Anytime: certify the raw graph route first, without side effects, so
     // a certified route is in hand before the optional polish. Its failure
     // is not final. Then the base order (shortcut, then the same checks)
     // decides; the raw route stands in when the deadline cuts that short or
     // the polished route fails its checks. Cancellation always aborts.
-    const auto save_exit = [this] { return saveReverseExitMemory(); };
-    const auto restore_exit = [this](const ReverseExitMemory& memory) {
-      restoreReverseExitMemory(memory);
-    };
     const std::vector<mgg::StateVec> graph_route = route;
     const auto request_response = *response;
-    const ReverseExitMemory request_exit = save_exit();
-    const bool needs_stored_exit = !route.empty() && currentPoseNeedsStoredExit();
     const auto raw_started = std::chrono::steady_clock::now();
     // The unpolished graph route must also carry outgoing headings, as the
     // shortcut normally supplies them. Do not interpolate uncertified leaps.
@@ -7569,38 +5060,28 @@ void PlannerNode::onObjectiveRequestImpl(
       if (step.norm() > 1e-9) route[i][3] = std::atan2(step.y(), step.x());
     }
     if (route.size() > 1) route.back()[3] = route[route.size() - 2][3];
-    bool raw_departure = false;
-    const bool raw_certified = certify_route(raw_departure);
-    if (raw_certified) retain_exit(needs_stored_exit);
+    const bool raw_certified = certify_route();
     raw_route_certification_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - raw_started).count();
     const std::vector<mgg::StateVec> raw_route = route;
     const auto raw_response = *response;
-    const ReverseExitMemory raw_exit = save_exit();
     *response = request_response;
-    restore_exit(request_exit);
     bool polished_certified = false;
-    bool polished_departure = false;
     bool polish_expired = false;
     try {
       mgg::planningCheckpoint();
       route = graph_route;
-      shortcutAndResample(route, turns_ok, nullptr, /*lattice_route=*/false);
-      if (certify_route(polished_departure)) {
-        retain_exit(needs_stored_exit);
-        polished_certified = true;
-      }
+      shortcutAndResample(route, turns_ok, /*lattice_route=*/false);
+      polished_certified = certify_route();
     } catch (const mgg::PlanningInterrupted&) {
       if (budget.cancelled_ || !budget.exhausted_) throw;
       polish_expired = true;
     }
     if (!polished_certified) {
       if (raw_certified) {
-        const std::string polished_refusal = polished_departure
-            ? "it starts with a turn without room" : response->reason;
+        const std::string polished_refusal = response->reason;
         route = raw_route;
         *response = raw_response;
-        restore_exit(raw_exit);
         path_shortcut_corners_ = static_cast<int>(route.size());
         path_shortcut_to_ = path_shortcut_corners_;
         if (!reason.empty()) reason += "; ";
@@ -7609,24 +5090,12 @@ void PlannerNode::onObjectiveRequestImpl(
             : "kept certified global route: the polished route failed its final checks (" +
                   polished_refusal + ")";
       } else if (polish_expired) {
-        // Only the raw route was checked to the end: its verdict. A
-        // departure past the deadline ends as the budget refusal.
-        *response = request_response;
-        restore_exit(request_exit);
-        if (raw_departure) {
-          answer_with_departure();
-        } else {
-          *response = raw_response;
-          response->reason += "; final shortcut polish stopped at the request deadline";
-        }
+        // Only the raw route was checked to the end: its verdict.
+        *response = raw_response;
+        response->reason += "; final shortcut polish stopped at the request deadline";
         return;
       } else {
         // Both checked to the end: the polished verdict, as at base.
-        restore_exit(request_exit);
-        if (polished_departure) {
-          *response = request_response;
-          answer_with_departure();
-        }
         return;
       }
     }
@@ -7659,7 +5128,6 @@ void PlannerNode::onObjectiveRequestImpl(
       response->reason = budget.reason();
       throw;
     }
-    restoreReverseExitMemory(objective_exit_memory);
     response->path.clear();
     response->status = budget.cancelled_
         ? mgg_msgs::srv::PlanObjective::Response::BLOCKED

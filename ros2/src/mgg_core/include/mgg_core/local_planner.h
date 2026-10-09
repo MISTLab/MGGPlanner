@@ -42,6 +42,14 @@ struct LocalPlanInputs {
   bool executing_invalid = false;
   std::optional<Eigen::Vector3d> target;
   std::vector<Eigen::Vector3d> coarse_route;
+  /// Without a target, choose where to go by exploration gain (OmniPlanner's
+  /// local step) instead of waiting for one.
+  bool explore = false;
+  /// Where this robot has already been; unknown ground near these is not gain.
+  std::vector<Eigen::Vector3d> visited;
+  /// Where other robots have been; unknown ground near these is reduced
+  /// gain, so robots may share a tunnel but prefer the branch nobody took.
+  std::vector<Eigen::Vector3d> visited_by_others;
   double goal_tolerance_m = 0.2;
   NoGoZones no_go_zones;
   BrakingBounds braking;
@@ -69,7 +77,7 @@ struct LocalPlanProfile {
   ProfileCounter edge_admissibility, edge_pending_queries, edge_refused_footprints;
   /// Attribution only: why edges leaving the search root were refused.
   /// `status` is indexed by ProjectedEdgeStatus (0 counts admitted sweeps);
-  /// `other` is a geofence, a strict endpoint or an over-long hanging edge.
+  /// `other` is a strict endpoint or an over-long hanging edge.
   struct RootEdges {
     int tried = 0, admitted = 0, prefix = 0, pending = 0, other = 0,
         refused_terrain = 0, hanging_departure = 0, departure_segment = 0;
@@ -90,7 +98,8 @@ struct LocalPlanResult {
   bool terminal_failure = false;
   // Attribution only, of a completed blocked search: "terminal", or why it
   // was not one: "prefix", "no_goal", "at_goal", "root_ground_unobserved",
-  // "goal_excluded" or "start_uncertified". Empty otherwise.
+  // "goal_excluded", "start_uncertified", or "no_gain" (exploring without a
+  // target and nothing worth driving to in the window). Empty otherwise.
   std::string blocked_cause;
   double cycle_ms = 0;
   LocalPlanProfile profile;

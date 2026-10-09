@@ -1075,7 +1075,8 @@ std::shared_ptr<const MolaMap::Snapshot> MolaMap::loadOnce(
     auto evidence = map->coverageEvidence(revision,
         pending.request.deployment_from_component,
         config_.coverage_ground_interest_height_m,
-        [&] { return Clock::now() >= coverage_deadline; });
+        [&] { return Clock::now() >= coverage_deadline; },
+        config_.coverage_min_frontier_columns);
     if (evidence) coverage = std::make_shared<const CoverageEvidence>(std::move(*evidence));
   }
 

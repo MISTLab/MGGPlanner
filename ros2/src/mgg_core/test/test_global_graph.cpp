@@ -2212,7 +2212,7 @@ TEST(RebuildRoadmapFromTrajectory, ASegmentOverARockIsDroppedAndSplitsTheGraph) 
 
   EXPECT_TRUE(report.home_supported);
   EXPECT_GE(report.chain_edges_refused, 1);
-  int refusals = report.chain_refusals_geofence + report.chain_refusals_tilted;
+  int refusals = report.chain_refusals_tilted;
   for (int s = 1; s < 8; ++s) refusals += report.chain_refusals_by_status[s];
   EXPECT_EQ(refusals, report.chain_edges_refused);
   EXPECT_GE(report.components, 2);
@@ -2354,25 +2354,6 @@ TEST(RebuildRoadmapFromTrajectory, ASegmentOverALedgeIsDropped) {
   ASSERT_NE(below, nullptr);
   EXPECT_LT(below->state.z(), 0.0);
   EXPECT_FALSE(scene.reachable(0, below->id));
-}
-
-TEST(RebuildRoadmapFromTrajectory, GeofenceRefusalsAreCountedAsSuch) {
-  // Review r0, M-5: a keep-out zone across the track refuses the chain
-  // there, and the refusals by reason add up to the refusals.
-  TrajectoryScene scene;
-  mgg::GeofenceManager geofence;
-  mgg::Polygon2d zone(std::vector<Eigen::Vector2d>{
-      {4.0, -2.5}, {4.6, -2.5}, {4.6, 2.5}, {4.0, 2.5}});
-  geofence.addGeofenceArea(zone);
-  scene.planning.geofence_checking_enable = true;
-  scene.ctx.geofence = &geofence;
-  std::vector<TrajectoryKeyframe> keyframes;
-  TrajectoryScene::drive(keyframes, 0.0, 9.0, 0.0);
-  const mgg::RoadmapRebuildReport report = scene.rebuild(keyframes);
-  EXPECT_GE(report.chain_refusals_geofence, 1);
-  int by_reason = report.chain_refusals_geofence + report.chain_refusals_tilted;
-  for (int s = 1; s < 8; ++s) by_reason += report.chain_refusals_by_status[s];
-  EXPECT_EQ(by_reason, report.chain_edges_refused);
 }
 
 TEST(RebuildRoadmapFromTrajectory, NothingIsBuiltWithoutGroundUnderHome) {

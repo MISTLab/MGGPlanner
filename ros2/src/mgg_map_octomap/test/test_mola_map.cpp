@@ -387,7 +387,8 @@ TEST(MolaMap, CoverageRequiresExplicitAuthorityAndReloadsUnchangedGeometry) {
     const auto found = evidence->cells.find(id);
     ASSERT_NE(found, evidence->cells.end());
     EXPECT_EQ(found->second.observed_voxels, 1u);
-    EXPECT_EQ(found->second.frontier_voxels, 1u);
+    // One ground column is below the default minimum frontier cluster.
+    EXPECT_EQ(found->second.frontier_voxels, layer == mgg::CoverageLayer::kGround ? 0u : 1u);
     EXPECT_TRUE(found->second.target.isApprox(Eigen::Vector3d(8.1, -3.9, 4.1), 1e-12));
   }
   EXPECT_EQ(evidence->revision.deployment_frame, "deployment:test");
@@ -1115,33 +1116,6 @@ TEST(MolaMap, AerialRebuildDoesNotOffsetIntoUnobservedBodyVolume) {
   EXPECT_EQ(result.boxed_vertices, 1);
 }
 
-TEST(MolaMap, AerialStraightDepartureSkipsOnlyUnknownInsideOriginalRoot) {
-  for (int obstacle = 0; obstacle < 3; ++obstacle) {
-    SCOPED_TRACE(obstacle);
-    AerialMolaScene scene;
-    auto free = AerialMolaScene::observedRoom();
-    // Unknown inside the root is allowed; occupied there never is. Unknown
-    // beside the root must not become a progressively re-rooted exception.
-    free.erase(std::remove_if(free.begin(), free.end(), [&](const Voxel& v) {
-      return v.x == (obstacle == 2 ? 2 : 0) && v.y == 0 && v.z == 7;
-    }), free.end());
-    scene.load(free, obstacle == 1 ? std::vector<Voxel>{{0, 0, 7}}
-                                  : std::vector<Voxel>{});
-    mgg::GroundProjection ground(scene.map, scene.planning);
-    mgg::Departure departure;
-    scene.planning.departure_reverse_allowed = false;
-    const bool found = mgg::findDeparture(
-        scene.map, ground, scene.robot, scene.planning, scene.hover, departure,
-        [](const auto&) { return true; }, 1.0, true);
-    EXPECT_EQ(found, obstacle == 0);
-    if (found) {
-      ASSERT_GE(departure.path.size(), 2u);
-      EXPECT_EQ(scene.map.getStrictBoxStatus(departure.path.back().head<3>(),
-                                             scene.robot.size), VoxelStatus::kFree);
-    }
-  }
-}
-
 TEST(MolaMap, AerialDrone45NearFieldCarvePlansLocally) {
   AerialMolaScene scene;
   const mgg::StateVec hover(0.1, 0.1, 1.3, 0);
@@ -1188,25 +1162,6 @@ TEST(MolaMap, AerialDrone45NearFieldCarvePlansLocally) {
   grid.resolution = {0.4, 0.4, 0.2};
   mgg::buildGridGraph(graph, hover, grid, scene.ctx, 0);
   ASSERT_GT(graph.getNumVertices(), 2);
-  mgg::SensorParams lidar;
-  lidar.max_range = 4;
-  lidar.fov = {2 * M_PI, M_PI / 2};
-  lidar.resolution = {M_PI / 36, M_PI / 32};
-  lidar.update();
-  std::unordered_map<std::string, mgg::SensorParams> sensors{{"drone_45", lidar}};
-  scene.planning.exp_sensor_list = {"drone_45"};
-  scene.planning.unknown_voxel_gain = 1;
-  mgg::BoundedSpaceParams bounds;
-  bounds.min_val = {-4, -4, 0}; bounds.max_val = {4, 4, 3};
-  bounds.setCenter(Eigen::Vector3d(0, 0, 0), false);
-  mgg::GainContext gain;
-  gain.map = &scene.map; gain.robot = &scene.robot;
-  gain.planning = &scene.planning; gain.global_space = &bounds; gain.sensors = &sensors;
-  mgg::computeExplorationGain(graph, gain, false, false);
-  const auto chosen = mgg::selectBestPath(graph, scene.planning, scene.robot,
-                                         mgg::EdgeInclinations(), 0.2, 0);
-  ASSERT_GE(chosen.best_path.size(), 2u);
-  EXPECT_GT((chosen.best_path.back()->state - hover).head<2>().norm(), 0.5);
   // The same blind near-field hover must also depart into the roadmap.
   mgg::GraphManager roadmap;
   auto* anchor = new mgg::Vertex(0, mgg::StateVec(1.1, 0.1, 1.3, 0));
@@ -1216,68 +1171,6 @@ TEST(MolaMap, AerialDrone45NearFieldCarvePlansLocally) {
   EXPECT_TRUE(link.query_local);
   EXPECT_EQ(roadmap.getNumVertices(), 1);
   EXPECT_EQ(roadmap.getNumEdges(), 0);
-}
-
-TEST(MolaMap, ExplorationInACorridorNarrowerThanTheClearanceStillHasAPath) {
-  // A corridor 0.6 m wide along x: walls over y=[-0.4,-0.2] and [0.4,0.6].
-  std::vector<Voxel> walls;
-  std::vector<Voxel> corridor;
-  // Include the closed rear face of the root body at x=0. This test is
-  // about viewpoint clearance, not an unobserved aerial departure.
-  for (std::int64_t x = -1; x <= 10; ++x) {
-    for (std::int64_t z = 0; z <= 3; ++z) {
-      walls.push_back({x, -2, z});
-      walls.push_back({x, 2, z});
-      for (std::int64_t y = -1; y <= 1; ++y) corridor.push_back({x, y, z});
-    }
-  }
-  Publication publication;
-  MolaMap provider(config(publication));
-  provider.requestSnapshot(publication.publish(0, walls, corridor));
-  ASSERT_TRUE(waitFor([&]() { return provider.getStatus(); }))
-      << provider.lastError();
-
-  // Circumscribed radius 0.354 m, with no aerial margin: wider than the
-  // corridor's 0.3 m half-width, so no vertex along it has viewpoint
-  // clearance.
-  mgg::RobotParams robot;
-  robot.type = mgg::RobotType::kAerialRobot;
-  robot.size = Eigen::Vector3d(0.5, 0.5, 0.2);
-  mgg::PlanningParams planning;
-  planning.aerial_viewpoint_clearance_margin = 0.0;
-  planning.edge_length_min = 0.05;
-  planning.edge_length_max = 1.0;
-  planning.edge_overshoot = 0.0;
-  planning.nearest_range = 0.5;
-  planning.nearest_range_min = 0.05;
-  planning.nearest_range_max = 2.0;
-  planning.nearest_range_z = 1.0;
-  mgg::ExpandContext context;
-  context.map = &provider;
-  context.robot = &robot;
-  context.planning = &planning;
-  context.robot_box_size = Eigen::Vector3d(0.2, 0.2, 0.2);
-  const mgg::StateVec root(0.1, 0.1, 0.3, 0.0);
-  mgg::GraphManager graph;
-  graph.addVertex(new mgg::Vertex(0, root));
-  mgg::GridGraphParams grid;
-  grid.min_val = {0.0, 0.0, 0.0};
-  grid.max_val = {1.6, 0.0, 0.0};
-  grid.resolution = {0.2, 0.2, 0.2};
-  ASSERT_EQ(mgg::buildGridGraph(graph, root, grid, context, 0.0).status,
-            mgg::GridGraphStatus::kOk);
-  ASSERT_GT(graph.getNumVertices(), 2);
-  for (auto& entry : graph.vertices_map_) entry.second->vol_gain.gain = 1.0;
-
-  const auto selection = mgg::selectBestPath(
-      graph, planning, robot, mgg::EdgeInclinations(), 0.2, 0.0, {}, 0.0,
-      [&](const mgg::Vertex& v) {
-        return mgg::viewpointClear(provider, robot, planning, v.state);
-      });
-  ASSERT_FALSE(selection.best_path.empty());
-  EXPECT_TRUE(selection.unclear_viewpoint);
-  EXPECT_GT(selection.paths_without_clear_viewpoint, 0);
-  EXPECT_GT(selection.best_path.back()->state.x(), 1.0);
 }
 
 TEST(MolaMap, OccupiedOnlyCylinderPreservesRotatedCapsuleGeometry) {
@@ -2552,78 +2445,6 @@ TEST(MolaMap, SparseMeasuredRayCorridorGrowsFootprintValidatedGroundGraph) {
   }
 }
 
-TEST(NativeMolaGrid, AStraightDepartureAlongACorridorChecksTheBodyTurnedToItsHeading) {
-  // mgg::findDeparture on the native MOLA grid, as mgg_ros PlannerNode
-  // departs a boxed-in ground robot: 0.1 m steps checked with
-  // getProjectedEdgeStatus, stopping at unknown space, with the robot's
-  // rectangle turned to its heading, up to the first pose where
-  // mgg::turnClear finds room to turn in place. The robot is 1.2 m long and
-  // 0.4 m wide, facing +y in a corridor along y whose inside spans
-  // x = [-0.2, 0.4]: it can drive along the corridor, but has no room to
-  // turn in it. The corridor's walls end at y = 1.2.
-  using Grid = mgg::NativeMolaGrid;
-  std::vector<Grid::Cell> occupied;
-  std::vector<Grid::Cell> free;
-  std::vector<Grid::Surface> surfaces;
-  for (std::int64_t x = -10; x <= 10; ++x) {
-    for (std::int64_t y = -10; y <= 15; ++y) {
-      occupied.push_back({x, y, -1});  // floor, its top at z = 0
-      surfaces.push_back({{x, y, -1}, 0.0});
-      const bool wall = (x == -2 || x == 2) && y <= 5;
-      for (std::int64_t z = 0; z <= 2; ++z) {
-        if (wall) {
-          occupied.push_back({x, y, z});
-          surfaces.push_back({{x, y, z}, (z + 1) * 0.2});
-        } else {
-          free.push_back({x, y, z});
-        }
-      }
-    }
-  }
-  const Grid map(0.2, occupied, free, surfaces);
-
-  mgg::RobotParams robot;
-  robot.type = mgg::RobotType::kGroundRobot;
-  robot.size = Eigen::Vector3d(1.2, 0.4, 0.15);
-  robot.size_extension.setZero();
-  robot.size_extension_min.setZero();
-  robot.safety_extension.setZero();
-  robot.bound_mode = mgg::BoundModeType::kExactBound;
-  mgg::PlanningParams planning;
-  planning.max_ground_height = 0.3;
-  planning.max_step_height = 0.1;
-  planning.max_inclination = 0.52;
-  planning.path_interpolation_distance = 0.1;
-  const mgg::GroundProjection ground(map, planning);
-
-  // At driving height over the floor, facing +y.
-  Eigen::Vector3d probe(0.1, 0.1, 0.3);
-  VoxelStatus found = VoxelStatus::kUnknown;
-  const double below = ground.projectSample(probe, found);
-  ASSERT_EQ(found, VoxelStatus::kOccupied);
-  const double driving_z = 0.3 - below + planning.max_ground_height;
-  const mgg::StateVec start(0.1, 0.1, driving_z, M_PI / 2.0);
-  ASSERT_FALSE(mgg::turnClear(map, robot, start));
-
-  // Turned to face y the body is 0.4 m across the corridor: it drives out,
-  // to room to turn past the walls' end. The turning circle, 0.632 m in
-  // radius, clears the walls' corners 0.3 m to either side 0.556 m past
-  // their end at y = 1.2: the first step there is y = 1.8, 1.7 m out.
-  mgg::Departure departure;
-  ASSERT_TRUE(
-      mgg::findDeparture(map, ground, robot, planning, start, departure));
-  EXPECT_FALSE(departure.reverse);
-  EXPECT_EQ(departure.turn, 0.0);
-  EXPECT_NEAR(departure.path.back().y() - start.y(), 1.7, 1e-9);
-  EXPECT_NEAR(departure.path.back().x(), start.x(), 1e-9);
-  // The box aligned with the map is its 1.2 m length across the corridor,
-  // and meets the walls where the robot stands.
-  EXPECT_EQ(map.getPathStatus(start.head<3>(),
-                              start.head<3>() + Eigen::Vector3d(0, 0.1, 0),
-                              robot.getPlanningSize(), true),
-            VoxelStatus::kOccupied);
-}
-
 /// A planner grid cut from a SwarmDeck run around a robot that stood boxed
 /// in (test/data/README.md), and where the robot stood, on the ground.
 struct BoxedInFixture {
@@ -2689,74 +2510,6 @@ mgg::StateVec boxedInStart(const BoxedInFixture& fixture,
   return mgg::StateVec(fixture.robot.x(), fixture.robot.y(),
                        fixture.robot.z() + planning.max_ground_height,
                        yaw_deg * M_PI / 180.0);
-}
-
-TEST(Departure, Run5Robot0TurnsAFewDegreesThenBacksOutOfTheCorner) {
-  // Run 5, robot_0 (Bunker) at 1790345307: parked facing about 17 degrees
-  // in a room's corner, a wall 0.84 m ahead, a wall notch 0.57 m to its
-  // right and the south wall's foot about 0.9 m behind its right side. It
-  // had no room to turn, and every departure was refused at the first step:
-  // the box aligned with the map that holds the turned robot, 1.27 x 1.11 m,
-  // met the notch where the robot stood. Its own rectangle does not. Still,
-  // straight at 17 degrees there is no way out: ahead meets the east wall;
-  // back heads for the south wall, whose foot comes within the turning
-  // circle from 0.3 m out and meets the body's corner at 0.6 m. Turned 10
-  // degrees clockwise in place, which the notch leaves room for, it backs
-  // out straight west to room to turn 0.5 m out.
-  const BoxedInFixture fixture("boxed_in_r0.txt");
-  const mgg::RobotParams robot = bunker();
-  const mgg::PlanningParams planning = bunkerPlanning();
-  const mgg::GroundProjection ground(*fixture.map, planning);
-  for (const double yaw : {15.5, 17.0, 20.0}) {
-    SCOPED_TRACE(yaw);
-    const mgg::StateVec start = boxedInStart(fixture, planning, yaw);
-    ASSERT_FALSE(mgg::turnClear(*fixture.map, robot, start));
-    mgg::Departure departure;
-    ASSERT_TRUE(mgg::findDeparture(*fixture.map, ground, robot, planning,
-                                   start, departure));
-    // Not straight at its heading, which findDeparture tries first.
-    EXPECT_NE(departure.turn, 0.0);
-    EXPECT_LE(std::abs(departure.turn), mgg::kDepartureMaxTurnRad + 1e-9);
-    EXPECT_TRUE(departure.reverse);
-    const double out = (departure.path.back().head<2>() -
-                        departure.path.front().head<2>())
-                           .norm();
-    EXPECT_GE(out, mgg::kDepartureMinM - 1e-9);
-    EXPECT_LE(out, 1.0);
-    EXPECT_TRUE(departure.path.front().head<2>().isApprox(start.head<2>()));
-    EXPECT_TRUE(mgg::turnClear(*fixture.map, robot, departure.path.back()));
-    std::printf("robot_0 at %.1f deg: turns %+.0f deg, backs out %.2f m\n",
-                yaw, departure.turn * 180.0 / M_PI, out);
-  }
-}
-
-TEST(Departure, Run5Robot1DepartsFromBesideTheWallColumn) {
-  // Run 5, robot_1 (Bunker) from 1790345621: boxed in 43 times beside a
-  // wall column 0.49 m from its centre, turning in place between 113 and
-  // 174 degrees. That column lies inside its own planning rectangle, so
-  // every check of the body where it stood failed. Those cells are not
-  // checked where it stands, and at each heading it drives straight out.
-  const BoxedInFixture fixture("boxed_in_r1.txt");
-  const mgg::RobotParams robot = bunker();
-  const mgg::PlanningParams planning = bunkerPlanning();
-  const mgg::GroundProjection ground(*fixture.map, planning);
-  for (const double yaw : {90.0, 113.0, 133.0, 174.0, 180.0}) {
-    SCOPED_TRACE(yaw);
-    const mgg::StateVec start = boxedInStart(fixture, planning, yaw);
-    ASSERT_FALSE(mgg::turnClear(*fixture.map, robot, start));
-    mgg::Departure departure;
-    EXPECT_TRUE(mgg::findDeparture(*fixture.map, ground, robot, planning,
-                                   start, departure));
-    if (departure.path.empty()) continue;
-    EXPECT_EQ(departure.turn, 0.0);
-    const double out = (departure.path.back().head<2>() -
-                        departure.path.front().head<2>())
-                           .norm();
-    EXPECT_GE(out, mgg::kDepartureMinM - 1e-9);
-    std::printf("robot_1 at %.0f deg: turns %+.0f deg, %.2f m %s\n", yaw,
-                departure.turn * 180.0 / M_PI, out,
-                departure.reverse ? "back" : "ahead");
-  }
 }
 
 TEST(ObservedGround, Run5Robot0IsNotParkedAtTheLedge) {
@@ -2966,108 +2719,6 @@ std::unique_ptr<mgg::NativeMolaGrid> sparseRampCrest(
                                                surfaces);
 }
 
-/// The planner node's local plan for a Bunker on `map` from `start`, at
-/// driving height, facing `yaw`, as buildLocalGraph makes it: the lattice,
-/// PathTurnCheck, viewpointClear with the slope the lattice measures and
-/// SlopeEndRetreat. Each vertex scores by how far it lies below
-/// `crest_height` (a driving height). The lattice reaches `lattice_behind`
-/// and `lattice_ahead` along x from `start`; without `room_anywhere` the
-/// robot has room to turn nowhere.
-struct SparseCrestPlan {
-  mgg::PlanningParams planning;
-  mgg::GraphManager graph;
-  mgg::EdgeInclinations inclinations;
-  std::unique_ptr<mgg::PathTurnCheck> turns;
-  mgg::PathSelectionResult selection;
-  /// Vertices more than 0.25 m below the crest.
-  int down_the_ramp = 0;
-};
-
-std::unique_ptr<SparseCrestPlan> planOnSparseCrest(
-    const mgg::NativeMolaGrid& map, const mgg::RobotParams& robot,
-    const mgg::PlanningParams& planning, const Eigen::Vector3d& start,
-    double yaw, double crest_height, double lattice_behind = 3.0,
-    double lattice_ahead = 6.0, bool room_anywhere = true) {
-  auto plan = std::make_unique<SparseCrestPlan>();
-  mgg::PlanningParams& q = plan->planning;
-  q = planning;
-  q.edge_length_min = 0.05;
-  q.edge_length_max = 2.0;
-  q.nearest_range = 0.6;
-  q.nearest_range_z = 0.15;
-  q.nearest_range_min = 0.05;
-  q.nearest_range_max = 1.0;
-  q.num_vertices_max = 1500;
-  q.num_edges_max = 50000;
-  const mgg::GroundProjection ground(map, q, true);
-  plan->graph.addVertex(
-      new mgg::Vertex(0, mgg::StateVec(start.x(), start.y(), start.z(), yaw)));
-  mgg::ExpandContext context;
-  context.map = &map;
-  context.planning = &q;
-  context.robot = &robot;
-  context.ground = &ground;
-  context.inclinations = &plan->inclinations;
-  context.robot_box_size = robot.getPlanningSize();
-  context.allow_unknown_lattice_body = true;
-  context.root_footprint_exempt = true;
-  context.root_is_robot = true;
-  mgg::GridGraphParams grid;
-  grid.min_val = {-lattice_behind, -3.0, 0.0};
-  grid.max_val = {lattice_ahead, 3.0, 0.0};
-  grid.resolution = {0.4, 0.4, 0.1};
-  mgg::buildGridGraph(plan->graph, plan->graph.getVertex(0)->state, grid,
-                      context, yaw);
-  for (auto& [id, vertex] : plan->graph.vertices_map_) {
-    if (vertex == nullptr) continue;
-    const double drop = crest_height - vertex->state.z();
-    vertex->vol_gain.gain = 1.0 + 1000.0 * std::max(0.0, drop);
-    if (drop > 0.25) ++plan->down_the_ramp;
-  }
-  const mgg::MapInterface& m = map;
-  plan->turns = std::make_unique<mgg::PathTurnCheck>(
-      plan->graph, robot,
-      [&m, &robot, &q, room_anywhere](const mgg::StateVec& pose) {
-        return room_anywhere && mgg::roomToTurn(m, robot, q, pose);
-      });
-  mgg::PathTurnCheck& turns = *plan->turns;
-  mgg::SlopeEndRetreat retreat;
-  retreat.admitted_on_slope = [&](const mgg::Vertex& v) {
-    return mgg::slopeExemptsTurnSpace(turns.slopeAt(v.state.head<3>())) &&
-           !mgg::turnSpaceObserved(map, robot, q, v.state);
-  };
-  retreat.refuge_admissible = [&](const auto& path, std::size_t, std::size_t refuge) {
-    const auto& v = *path[refuge];
-    return room_anywhere && mgg::roomToTurn(map, robot, q, v.state);
-  };
-  plan->selection = mgg::selectBestPath(
-      plan->graph, q, robot, plan->inclinations, map.getResolution(), yaw, {},
-      0.0,
-      [&](const mgg::Vertex& v) {
-        return mgg::viewpointClear(map, robot, q, v.state,
-                                   turns.slopeAt(v.state.head<3>()));
-      },
-      std::ref(turns),
-      [&](const mgg::Vertex& v) {
-        return turns.sharpTurnAllowedAt(v.state.head<3>());
-      },
-      0.3, retreat);
-  return plan;
-}
-
-/// Path length back from the end of `path` to its last vertex with room
-/// to turn; infinity with none.
-double wayBackAlong(const mgg::MapInterface& map, const mgg::RobotParams& robot,
-                    const mgg::PlanningParams& planning,
-                    const std::vector<mgg::Vertex*>& path) {
-  double back = 0.0;
-  for (std::size_t i = path.size(); i-- > 0;) {
-    if (mgg::roomToTurn(map, robot, planning, path[i]->state)) return back;
-    if (i > 0) back += (path[i]->state - path[i - 1]->state).head<3>().norm();
-  }
-  return std::numeric_limits<double>::infinity();
-}
-
 TEST(ObservedGround, ADownRampSeenInRingsPastACrestIsDriven) {
   // Run 7: the robots came to a 16 degree ramp's crest and turned back.
   // Past a crest the lidar meets the ramp in rings; under the leading half
@@ -3112,152 +2763,6 @@ TEST(ObservedGround, ADownRampSeenInRingsPastACrestIsDriven) {
                                   16.0 * M_PI / 180.0));
   EXPECT_FALSE(mgg::viewpointClear(*map, robot, planning, end_state));
   EXPECT_FALSE(mgg::viewpointClear(*map, robot, planning, end_state, 0.0));
-
-  // The node's local plan from the level floor 0.5 m before the crest,
-  // facing it, scored by depth: it ends down the ramp, within
-  // kDepartureMaxM of room to turn back along its path. The lattice's
-  // points lie on cell centres.
-  const Eigen::Vector3d start = driving(-0.5);
-  const auto plan = planOnSparseCrest(*map, robot, planning, start, 0.0,
-                                      start.z());
-  const mgg::PathSelectionResult& selection = plan->selection;
-  ASSERT_FALSE(selection.best_path.empty());
-  const mgg::StateVec& best = selection.best_path.back()->state;
-  const double start_floor = start.z() - planning.max_ground_height;
-  std::printf("sparse crest: %d vertices down the ramp, the plan ends at "
-              "(%.2f, %.2f), %.2f m below the crest; %d slope ends without "
-              "a way back\n",
-              plan->down_the_ramp, best.x(), best.y(),
-              start_floor - (best.z() - planning.max_ground_height),
-              selection.slope_ends_without_way_back);
-  EXPECT_GT(best.x(), 1.0);
-  EXPECT_LT(best.z() - planning.max_ground_height, start_floor - 0.25);
-  EXPECT_FALSE(selection.unclear_viewpoint);
-  // The end's slope, measured over the lattice, exempts it; the root's,
-  // on the level floor, does not.
-  EXPECT_TRUE(
-      mgg::slopeExemptsTurnSpace(plan->turns->slopeAt(best.head<3>())));
-  EXPECT_FALSE(mgg::slopeExemptsTurnSpace(
-      plan->turns->slopeAt(selection.best_path.front()->state.head<3>())));
-  EXPECT_FALSE(mgg::turnSpaceObserved(*map, robot, planning, best));
-  EXPECT_LE(wayBackAlong(*map, robot, planning, selection.best_path),
-            mgg::kDepartureMaxM + 1e-9);
-  EXPECT_GT(selection.slope_ends_without_way_back, 0);
-}
-
-TEST(ObservedGround, ASlopeEndWithNoWayBackIsNoFallback) {
-  // Review r1 (P1): with no path ending clear, the best path was chosen as
-  // it was, unclear, before the slope-end rule looked at it: a path ending
-  // on the ramp with no room to turn within kDepartureMaxM behind was
-  // still sent. The robot stands 1.5 m down the sparse ramp, the lattice
-  // stays on the ramp, and the robot has room to turn nowhere: every end
-  // admitted on the slope lacks a way back, and none is chosen, clear or
-  // not.
-  const auto map = sparseRampCrest();
-  const mgg::RobotParams robot = bunker();
-  const mgg::PlanningParams planning = bunkerPlanning();
-  const double grade = std::tan(16.0 * M_PI / 180.0);
-  const Eigen::Vector3d start(1.5, 0.1,
-                              -1.5 * grade + planning.max_ground_height);
-  const auto plan = planOnSparseCrest(*map, robot, planning, start, 0.0,
-                                      start.z(), 0.0, 3.0, false);
-  const mgg::PathSelectionResult& selection = plan->selection;
-  const auto admitted_on_slope = [&](const mgg::StateVec& state) {
-    return mgg::slopeExemptsTurnSpace(plan->turns->slopeAt(state.head<3>())) &&
-           !mgg::turnSpaceObserved(*map, robot, plan->planning, state);
-  };
-  int on_slope = 0;
-  for (const auto& [id, vertex] : plan->graph.vertices_map_) {
-    if (vertex != nullptr && id != 0 && admitted_on_slope(vertex->state)) {
-      ++on_slope;
-    }
-  }
-  std::printf("no way back: %d vertices admitted on the slope, %d refused "
-              "ends, best path %zu vertices%s\n",
-              on_slope, selection.slope_ends_without_way_back,
-              selection.best_path.size(),
-              selection.unclear_viewpoint ? ", unclear" : "");
-  ASSERT_GT(on_slope, 10);
-  EXPECT_GT(selection.slope_ends_without_way_back, 0);
-  if (!selection.best_path.empty()) {
-    EXPECT_FALSE(admitted_on_slope(selection.best_path.back()->state));
-  }
-}
-
-TEST(ObservedGround, ASlopeEndBlockedAheadBacksOutOrWaits) {
-  // Review r0 (P1): a path end on the ramp, admitted without its turn space
-  // observed, must leave the robot a way on. The robot arrives where the
-  // first plan down the sparse crest ends, and finds a wall 1 m ahead. The
-  // next cycle, as the node runs it (buildLocalGraph: selection, then the
-  // boxed-in departure where the robot has no room to turn), must not turn
-  // on the slope: a path that turns only where it may, a straight departure
-  // back to room to turn, or no path, which the node answers as
-  // kStatusNoPath, retried (PlannerNodeTest.
-  // ExplorationBoxedInSendsNoPathThatStartsWithATurn), never as exploration
-  // complete.
-  const mgg::RobotParams robot = bunker();
-  const mgg::PlanningParams planning = bunkerPlanning();
-  const Eigen::Vector3d crest(-0.5, 0.1, planning.max_ground_height);
-  const auto first_map = sparseRampCrest();
-  const auto first =
-      planOnSparseCrest(*first_map, robot, planning, crest, 0.0, crest.z());
-  ASSERT_FALSE(first->selection.best_path.empty());
-  const mgg::StateVec arrived = first->selection.best_path.back()->state;
-  ASSERT_GT(arrived.x(), 0.5);
-  const double wall = arrived.x() + 1.0;
-
-  for (const bool air_seen : {false, true}) {
-    // Unseen, the ramp's air stays as the crest saw it; seen, the lidar
-    // carved it down to 0.6 m past the robot on its way down.
-    SCOPED_TRACE(air_seen ? "air seen on the way down" : "air unseen");
-    const auto map = sparseRampCrest(
-        Trench::kNone, wall,
-        air_seen ? arrived.x() + 0.6
-                 : -std::numeric_limits<double>::infinity());
-    const Eigen::Vector3d at = arrived.head<3>();
-    ASSERT_FALSE(mgg::roomToTurn(*map, robot, planning, arrived));
-    const auto plan =
-        planOnSparseCrest(*map, robot, planning, at, 0.0, crest.z());
-    const mgg::PathSelectionResult& selection = plan->selection;
-    const bool goes_nowhere = mgg::pathGoesNowhere(selection, at, 0.3);
-    std::printf("slope end (%.2f, %.2f), %.2f m down, wall at x %.2f, %s: "
-                "%zu poses, fallback %d, nowhere %d, unclear %d\n",
-                at.x(), at.y(), -(at.z() - crest.z()), wall,
-                air_seen ? "air seen" : "air unseen",
-                selection.best_path.size(), int(selection.sharp_turn_fallback),
-                int(goes_nowhere), int(selection.unclear_viewpoint));
-    if (selection.best_path.empty()) continue;  // no path, retried
-    if (!selection.sharp_turn_fallback && !goes_nowhere) {
-      // Sent: it turns only where it may, from the robot's heading on.
-      std::vector<Eigen::Vector3d> points;
-      for (const mgg::Vertex* v : selection.best_path) {
-        points.push_back(v->state.head<3>());
-      }
-      EXPECT_TRUE(plan->turns->admissible(points, 0.0));
-      for (const Eigen::Vector3d& p : points) EXPECT_LT(p.x(), wall);
-      continue;
-    }
-    // Boxed in: a straight departure back, or none and no path. (Here
-    // none: the departure's level body meets the ramp uphill of it.)
-    mgg::Departure departure;
-    const mgg::GroundProjection ground(*map, planning);
-    if (mgg::findDeparture(*map, ground, robot, planning, arrived,
-                           departure)) {
-      std::printf("  departs %.2f m %s, turning %.0f deg\n",
-                  (departure.path.back() - departure.path.front())
-                      .head<2>()
-                      .norm(),
-                  departure.reverse ? "back" : "ahead",
-                  departure.turn * 180.0 / M_PI);
-      EXPECT_TRUE(departure.reverse);
-      EXPECT_EQ(departure.turn, 0.0);
-      EXPECT_TRUE(mgg::roomToTurn(*map, robot, planning,
-                                  departure.path.back()));
-      EXPECT_LT(departure.path.back().x(), arrived.x());
-    } else {
-      std::printf("  no departure: no path\n");
-    }
-  }
 }
 
 TEST(ObservedGround, AHoleTheLidarLookedIntoIsNotBridged) {
@@ -3373,43 +2878,6 @@ TEST(MolaMap, CentreLineDiscsUseTheirOwnReachAndAllowOutwardSweeps) {
   provider.setNoGoCentreLineDiscs({}, {});
   EXPECT_FALSE(provider.dynamicBoxBlocked({0, 0, 0}, {1, 1, 1}));
   EXPECT_TRUE(provider.dynamicBoxBlocked({10, 0, 0}, {1, 1, 1}));
-}
-
-TEST(MolaMap, FullPadReachDepartureFromCentreAndNearWall) {
-  for (bool wall : {false, true}) {
-    SCOPED_TRACE(wall);
-    Publication publication;
-    std::vector<Voxel> occupied, free;
-    for (int x = -25; x < 25; ++x) {
-      for (int y = -8; y < 8; ++y) {
-        occupied.push_back({x, y, -1});
-        for (int z = 0; z < 8; ++z) {
-          (wall && x == 4 ? occupied : free).push_back({x, y, z});
-        }
-      }
-    }
-    const auto request = publication.publish(0, occupied, free, true,
-        Eigen::Isometry3d::Identity(), {}, {}, 0.5);
-    MolaMap provider(config(publication));
-    provider.requestSnapshot(request);
-    ASSERT_TRUE(waitFor([&]() { return provider.getStatus(); })) << provider.lastError();
-    provider.setNoGoCentreLineDiscs({{0, 0}}, {2.43});
-    auto robot = bunker();
-    auto planning = bunkerPlanning();
-    planning.min_observed_ground_fraction = 0.0;
-    const mgg::GroundProjection ground(provider, planning);
-    const mgg::StateVec start(0, 0, planning.max_ground_height - 0.1, 0);
-    mgg::Departure departure;
-    ASSERT_TRUE(mgg::findDeparture(provider, ground, robot, planning, start, departure,
-        [&](const auto& path) {
-          return !provider.dynamicBoxBlocked(path.back().template head<3>(), robot.getPlanningSize())
-              && mgg::roomToTurn(provider, robot, planning, path.back());
-        }, 3.0, true));
-    EXPECT_EQ(departure.reverse, wall);
-    EXPECT_GE(std::abs(departure.path.back().x()), 2.43);
-    EXPECT_LE(std::abs(departure.path.back().x()), 3.0);
-    EXPECT_TRUE(provider.dynamicSweepBlocked(departure.path.back().head<3>(), start.head<3>(), 0.6));
-  }
 }
 
 TEST(AerialRootRecovery, SyntheticWallOnlyOutwardDeparture) {
@@ -3607,8 +3075,6 @@ TEST(AerialRootRecovery, GroundCallSitesNeverUseAerialFallback) {
   planning.nearest_range_z = 1.0;
   mgg::GroundProjection ground(map, planning, true);
   const mgg::StateVec start(0.15,0.1,0.5,M_PI), end(-0.85,0.1,0.5,M_PI);
-  mgg::Departure departure;
-  mgg::findDeparture(map, ground, robot, planning, start, departure);
   mgg::ExpandContext ctx;
   ctx.map = &map;
   ctx.robot = &robot;
@@ -3905,50 +3371,6 @@ TEST(AerialDoor, AWiderDoorAt30DegreesToTheGridPasses) {
         door::navigate(scene, scene.at(-1.4, 0.0, 1.3), scene.at(2.2, 0.0, 1.3));
     ASSERT_TRUE(door::crossesTheWall(scene, route.points)) << route.vertices;
     door::expectWithinBudget(scene, route.points);
-  }
-}
-
-TEST(AerialDoor, ExplorationRoutesThroughTheDoorToWhatIsUnseenBeyond) {
-  for (const double frame : {0.0, 0.38}) {
-    for (const double left : {0.15}) {
-      SCOPED_TRACE(::testing::Message() << "frame " << frame << " left " << left);
-      door::Wall wall;
-      wall.left = left;
-      wall.unknown_beyond = true;
-      door::Scene scene(wall, frame);
-      auto& aerial = scene.aerial;
-      const Eigen::Vector3d start = scene.at(-1.4, 0.0, 1.3);
-      const mgg::StateVec root(start.x(), start.y(), start.z(), 0);
-      mgg::GraphManager graph;
-      graph.addVertex(new mgg::Vertex(0, root));
-      mgg::buildGridGraph(graph, root, door::lattice(), aerial.ctx,
-                          door::latticeHeading(aerial.map));
-      mgg::SensorParams lidar;
-      lidar.max_range = 4;
-      lidar.fov = {2 * M_PI, M_PI / 2};
-      lidar.resolution = {M_PI / 36, M_PI / 32};
-      lidar.update();
-      std::unordered_map<std::string, mgg::SensorParams> sensors{{"drone_45", lidar}};
-      aerial.planning.exp_sensor_list = {"drone_45"};
-      aerial.planning.unknown_voxel_gain = 1;
-      mgg::BoundedSpaceParams bounds;
-      bounds.min_val = {-20, -20, 0};
-      bounds.max_val = {20, 20, 3};
-      bounds.setCenter(Eigen::Vector3d(0, 0, 0), false);
-      mgg::GainContext gain;
-      gain.map = &aerial.map;
-      gain.robot = &aerial.robot;
-      gain.planning = &aerial.planning;
-      gain.global_space = &bounds;
-      gain.sensors = &sensors;
-      mgg::computeExplorationGain(graph, gain, false, false);
-      const auto chosen = mgg::selectBestPath(graph, aerial.planning, aerial.robot,
-                                             mgg::EdgeInclinations(), 0.2, 0);
-      std::vector<Eigen::Vector3d> path;
-      for (const auto* v : chosen.best_path) path.push_back(v->state.head<3>());
-      ASSERT_TRUE(door::crossesTheWall(scene, path)) << path.size() << " poses";
-      door::expectWithinBudget(scene, path);
-    }
   }
 }
 

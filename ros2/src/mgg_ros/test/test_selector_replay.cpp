@@ -53,7 +53,6 @@ std::string paramsYaml(const std::string& deadline_ms) {
   std::ostringstream yaml;
   yaml << "/" << kRobot << R"(/mgg/mggplanner_node:
   ros__parameters:
-    exploration_architecture: v2
     scouting_exclusion_ttl_s: 3.0
     RobotParams:
       type: kAerialRobot

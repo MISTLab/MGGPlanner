@@ -500,48 +500,6 @@ class PlannerNodeTestPeer {
     row["sweeps"]=sweeps;
     return row;
   }
-  static bool postSpin(PlannerNode& node, std::vector<mgg::StateVec>& path) {
-    node.applyLatestOdometry();
-    return node.startPathAfterChassisSpin(path,true);
-  }
-  static mgg::Departure turnedDeparture(PlannerNode& node) {
-    node.applyLatestOdometry();
-    mgg::StateVec start(0,0,.935,M_PI/2);
-    mgg::Departure departure;
-    // Reject endpoints at the original heading; exercise the first small
-    // turned departure without coupling the test to search scoring.
-    EXPECT_TRUE(mgg::findDeparture(*node.map_,*node.ground_,node.robot_params_,
-        node.planning_params_,start,departure,[](const auto& path) {
-          return std::abs(path.front()[3]-M_PI/2)>1e-3;
-        }));
-    return departure;
-  }
-  static std::vector<mgg::StateVec> storedOffsetReverse(PlannerNode& node) {
-    node.applyLatestOdometry();
-    const mgg::StateVec start(0,0,.935,.2);
-    node.stored_reverse_exit_ = {start, {-.5,0,.935,0}, {-1,0,.935,0}, {-2,0,.935,0}};
-    node.reverse_exit_entry_path_ = {node.stored_reverse_exit_.rbegin(),node.stored_reverse_exit_.rend()};
-    std::vector<mgg::StateVec> path;
-    std::string note;
-    EXPECT_TRUE(node.validateStoredReverseExit(start,path,note)) << note;
-    EXPECT_FALSE(path.empty()) << note;
-    return path;
-  }
-  static bool refugeBand(PlannerNode& node, double stored_yaw) {
-    node.applyLatestOdometry();
-    return node.refugeArrivalBandAdmissible({{0,0,.935,stored_yaw},
-                                            {1,0,.935,stored_yaw}});
-  }
-  static bool postSpinRecordsTurnBack(PlannerNode& node) {
-    node.applyLatestOdometry();
-    node.best_path_ = {{0,0,.935,M_PI},{.25,0,.935,0},{1,0,.935,0}};
-    node.lattice_path_ = node.best_path_;
-    node.best_path_from_global_graph_ = false;
-    node.lattice_selection_direction_ = M_PI;
-    if (!node.startPathAfterChassisSpin(node.best_path_,true)) return false;
-    node.recordSentPath();
-    return node.turn_back_hysteresis_.lastTurnedBack();
-  }
   static bool drivenReturn(PlannerNode& node, bool history) {
     node.applyLatestOdometry();
     PlannerNode::StandingStartScope scope(node);
@@ -578,7 +536,7 @@ class PlannerNodeTestPeer {
   }
   static void hardwarePolicy(PlannerNode& node) { node.allow_unknown_lattice_body_ = false; }
   static void shortcut(PlannerNode& node, std::vector<mgg::StateVec>& path) {
-    node.shortcutAndResample(path, {}, {}, true);
+    node.shortcutAndResample(path, {}, true);
   }
 
   static void expireRequest(PlannerNode& node) {
@@ -640,10 +598,6 @@ class PlannerNodeTestPeer {
     }
     node.global_root_supported_ = true;
     resetPolish(node);
-  }
-  static void exploreImpl(PlannerNode& node,
-      std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> response) {
-    node.onPlanRequestImpl(std::make_shared<mgg_msgs::srv::PlannerSrv::Request>(), response);
   }
   static void objective(
       PlannerNode& node,
@@ -802,21 +756,6 @@ TEST_F(PlannerNavigationTest, ObjectiveBudgetsNavigateHasOneSecondNotHalfSecond)
       EXPECT_LT(elapsed, 1.2);
     }
   }
-}
-
-TEST_F(PlannerNavigationTest, ObjectiveBudgetsExplorationStillStopsAtHalfSecond) {
-  MolaTerrainProduct product(.1, -4, 3, -3, 3, flat, {}, 2.5);
-  auto node = botmanNode("budget_explore", product);
-  PlannerNodeTestPeer::standAt(*node, 0, 0, 0, M_PI, 1);
-  CooperativeBudgetWork work(*node, 1.2);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  const auto start = std::chrono::steady_clock::now();
-  PlannerNodeTestPeer::exploreImpl(*node, response);
-  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-  EXPECT_TRUE(work.entered);
-  EXPECT_GE(elapsed, .5);
-  EXPECT_LT(elapsed, .7);
-  EXPECT_TRUE(response->path.empty());
 }
 
 TEST_F(PlannerNavigationTest, ObjectiveBudgetsCancelThreeSecondHomeWithin200ms) {
@@ -986,31 +925,6 @@ TEST_F(PlannerNavigationTest, ObjectiveBudgetsExpiryDuringPolishCertificationKee
   ASSERT_GE(response->path.size(), 2u);
   EXPECT_NEAR(response->path.back().position.x, -2, .001);
   EXPECT_NE(response->reason.find("certified"), std::string::npos) << response->reason;
-}
-
-// Both routes fail: polish cut by the deadline leaves the raw route's reason.
-TEST_F(PlannerNavigationTest, ObjectiveBudgetsBothRoutesFailingReportRawReasonAfterExpiry) {
-  MolaTerrainProduct product(.1, -4, 3, -3, 3, flat, {}, 2.5);
-  auto node = botmanNode("budget_both_fail", product);
-  PlannerNodeTestPeer::standAt(*node, 0, 0, 0, M_PI, 1);
-  PlannerNodeTestPeer::rawCornerRoadmap(*node);
-  bool expired = false;
-  mgg::PlanningCancellationScope instrument([&] {
-    if (!expired && PlannerNodeTestPeer::polishing(*node)) {
-      expired = true;
-      PlannerNodeTestPeer::expireRequest(*node);
-    }
-    return false;
-  });
-  auto response = std::make_shared<Service::Response>();
-  PlannerNodeTestPeer::objective(*node, budgetRequest(*node, Service::Request::RETURN_HOME), response);
-  EXPECT_TRUE(expired);
-  EXPECT_EQ(response->status, Service::Response::UNREACHABLE) << response->reason;
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_NE(response->reason.find("post-spin reference cannot join"), std::string::npos)
-      << response->reason;
-  EXPECT_NE(response->reason.find("polish stopped at the request deadline"), std::string::npos)
-      << response->reason;
 }
 
 TEST_F(PlannerNavigationTest, ObjectiveBudgetsCancelWhileCertifyingPolishNeverReturnsRoute) {
@@ -1183,70 +1097,12 @@ TEST_F(PlannerNavigationTest, RequestHistoryNeverConcatenatesSeparateReads) {
   EXPECT_EQ(PlannerNodeTestPeer::historicalUnknown(*node),mgg::VoxelStatus::kUnknown);
 }
 
-TEST_F(PlannerNavigationTest, TurnedDepartureStartsAtPostSpinReference) {
-  MolaTerrainProduct product(.1,-3,5,-3,3,flat,{},2.0);
-  auto node=botmanNode("turned_departure",product);
-  PlannerNodeTestPeer::standAt(*node,0,0,0,M_PI/2,1);
-  const auto departure=PlannerNodeTestPeer::turnedDeparture(*node);
-  ASSERT_GT(departure.path.size(),1u);
-  ASSERT_NE(departure.turn,0);
-  const double yaw=departure.path.front()[3];
-  const Eigen::Vector2d centre = departure.path.front().head<2>() +
-      Eigen::Vector2d(-.16*std::cos(yaw),-.16*std::sin(yaw));
-  EXPECT_NEAR(centre.x(),0,1e-9);
-  EXPECT_NEAR(centre.y(),-.16,1e-9);
-  EXPECT_GT(departure.path.front().head<2>().norm(),.001);
-}
-
-TEST_F(PlannerNavigationTest, StoredReverseStartsAtRotatedOffsetReference) {
-  MolaTerrainProduct product(.1,-4,2,-2,2,flat,{{0,.1,-.6,-.5,1.5}},2.0);
-  auto node=botmanNode("stored_spin",product);
-  PlannerNodeTestPeer::standAt(*node,0,0,0,.2,1);
-  const auto path=PlannerNodeTestPeer::storedOffsetReverse(*node);
-  ASSERT_GE(path.size(),2u);
-  const auto& post=path.front();
-  EXPECT_NEAR(post.x()-.16*std::cos(post[3]),-.16*std::cos(.2),1e-8);
-  EXPECT_NEAR(post.y()-.16*std::sin(post[3]),-.16*std::sin(.2),1e-8);
-  const double travel=std::atan2(path[1].y()-post.y(),path[1].x()-post.x());
-  EXPECT_NEAR(std::remainder(travel-post[3]-M_PI,2*M_PI),0,1e-8);
-}
-
-TEST_F(PlannerNavigationTest, RefugeBandUsesReverseChassisYawNotStoredYaw) {
-  // Reverse travel is +X, so the chassis centre is +.16 from the reference.
-  // The obstacle behind the arrival lies in a yaw-zero circle, not that circle.
-  MolaTerrainProduct product(.1,-1,3,-2,2,flat,{{.1,.2,.5,.6,1.5}},2.0);
-  auto node=botmanNode("refuge_chassis_yaw",product);
-  PlannerNodeTestPeer::standAt(*node,0,0,0,0,1);
-  EXPECT_TRUE(PlannerNodeTestPeer::refugeBand(*node,0));
-  EXPECT_TRUE(PlannerNodeTestPeer::refugeBand(*node,M_PI));
-}
-
-TEST_F(PlannerNavigationTest, OffsetStartSpinPreservesTurnBackHysteresis) {
-  MolaTerrainProduct product(.1,-3,5,-3,3,flat,{},2.0);
-  auto node=botmanNode("spin_hysteresis",product);
-  PlannerNodeTestPeer::standAt(*node,0,0,0,M_PI,1);
-  EXPECT_TRUE(PlannerNodeTestPeer::postSpinRecordsTurnBack(*node));
-}
-
 TEST_F(PlannerNavigationTest, BoundedPolicyWithoutPhysicalPairHasNoMask) {
   MolaTerrainProduct product(.1,-3,5,-3,3,flat,{},.5);
   auto node=botmanNode("bounded_no_physical",product);
   PlannerNodeTestPeer::sensorPolicy(*node);
   PlannerNodeTestPeer::standAt(*node,0,0,0,0,1);
   EXPECT_FALSE(PlannerNodeTestPeer::hasOwnBodyMask(*node,false,false));
-}
-
-TEST_F(PlannerNavigationTest, StartSpinMovesSentReferenceButNotChassisCentre) {
-  MolaTerrainProduct product(.1,-3,5,-3,3,flat,{},2.0);
-  auto node=botmanNode("post_spin",product);
-  PlannerNodeTestPeer::standAt(*node,0,0,0,M_PI,1);
-  std::vector<mgg::StateVec> path{{0,0,.935,M_PI},{.25,0,.935,0},{1,0,.935,0}};
-  ASSERT_TRUE(PlannerNodeTestPeer::postSpin(*node,path));
-  ASSERT_GE(path.size(),2u);
-  EXPECT_NEAR(path.front().x(),.32,1e-6);
-  EXPECT_NEAR(path.front().y(),0,1e-6);
-  EXPECT_NEAR(path.front()[3],0,1e-6);
-  EXPECT_GT(path[1].x(),path.front().x());
 }
 
 TEST_F(PlannerNavigationTest, OwnDrivenHistoryAdmitsReturnSweepOnlyWithEvidence) {

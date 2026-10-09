@@ -57,11 +57,6 @@ struct MapChange {
   bool everything = false;
 };
 
-/// The change's boxes grown by `halo_m` on every side; one unbounded box for
-/// `everything`.
-std::vector<Eigen::AlignedBox3d> dirtyRegions(const MapChange& change,
-                                              double halo_m);
-
 /// Whether `change` reaches the closed box `dependency`, touching included.
 bool changeReaches(const MapChange& change,
                    const Eigen::AlignedBox3d& dependency);

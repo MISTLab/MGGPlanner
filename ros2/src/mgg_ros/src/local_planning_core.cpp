@@ -564,7 +564,7 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   }
   const bool guided = guidance_ && guidance_->kind == GuidanceKind::kTarget;
   std::optional<Eigen::Isometry3d> guidance_T;
-  if (guided) {
+  if (guided || (guidance_ && !guidance_->visited.empty())) {
     guidance_T = resolve(guidance_->frame_id, failed);
     if (!guidance_T) return blocked();
   }
@@ -582,6 +582,15 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     in.coarse_route = transformed(*guidance_T, guidance_->route);
   }
 
+  // This robot's own trail is kept here, so exploring does not wait on the
+  // global planner; the guidance carries the other robots' trails.
+  if (visited_.empty() || (visited_.back() - anchor_.head<3>()).norm() > 1.0)
+    visited_.push_back(anchor_.head<3>());
+  in.explore = mode_ == LocalMode::kExplore;
+  in.visited = visited_;
+  in.visited.push_back(anchor_.head<3>());
+  if (guidance_T && guidance_)
+    in.visited_by_others = transformed(*guidance_T, guidance_->visited);
   in.profile_grid = profile_grid_;
   in.pose = anchor_;
   in.speed_mps = speed_mps_;

@@ -261,7 +261,6 @@ struct StatusProbe {
 };
 
 std::shared_ptr<PlannerNode> makePlanner(const std::string& name,
-                                         const std::string& architecture,
                                          const std::string& robot_type) {
   rclcpp::NodeOptions options;
   options.arguments({"--ros-args", "-r", "__node:=" + name, "-r",
@@ -271,7 +270,6 @@ std::shared_ptr<PlannerNode> makePlanner(const std::string& name,
       rclcpp::Parameter("map.mola.peer_root", "/nonexistent/selector_driver"),
       rclcpp::Parameter("PlanningParams.global_frame_id", kFrame),
       rclcpp::Parameter("RobotParams.type", robot_type),
-      rclcpp::Parameter("exploration_architecture", architecture),
       rclcpp::Parameter("fleet.enabled", false),
       rclcpp::Parameter("scouting_exclusion_ttl_s", 0.5),
       rclcpp::Parameter("viewpoint_selector.window_size_m",
@@ -325,7 +323,7 @@ std::vector<nlohmann::json> nativeEvents(const std::string& log) {
 }
 
 TEST(DroneSelectorDriver, CallbacksSurviveSaturatedPlannerPool) {
-  auto planner = makePlanner("saturated_pool", "v2", "kAerialRobot");
+  auto planner = makePlanner("saturated_pool", "kAerialRobot");
   auto* driver = PlannerNodeTestPeer::driver(*planner);
   ASSERT_NE(driver, nullptr);
   rclcpp::executors::MultiThreadedExecutor pool(rclcpp::ExecutorOptions(), 2);
@@ -703,7 +701,7 @@ TEST(DroneSelectorDriver, WindowFollowsOdometry) {
 }
 
 TEST(DroneSelectorDriver, LiveExclusions) {
-  auto planner = makePlanner("live_exclusions", "v2", "kAerialRobot");
+  auto planner = makePlanner("live_exclusions", "kAerialRobot");
   DroneSelectorDriver* driver = PlannerNodeTestPeer::driver(*planner);
   ASSERT_NE(driver, nullptr);
   StatusProbe probe("/live_exclusions/mgg/viewpoint_selector/status");
@@ -754,7 +752,7 @@ TEST(DroneSelectorDriver, LiveExclusions) {
 }
 
 TEST(DroneSelectorDriver, WallRefusalExclusionSelectsDifferentGoal) {
-  auto planner = makePlanner("wall_refusal", "v2", "kAerialRobot");
+  auto planner = makePlanner("wall_refusal", "kAerialRobot");
   auto* driver = PlannerNodeTestPeer::driver(*planner);
   ASSERT_NE(driver, nullptr);
   Drive drive{*driver};
@@ -807,20 +805,15 @@ TEST(DroneSelectorDriver, SessionReset) {
   EXPECT_GT(second.goal_id, first.goal_id);
 }
 
-TEST(DroneSelectorDriver, ConstructedOnlyForAerialV2) {
-  auto aerial_v2 = makePlanner("driver_aerial_v2", "v2", "kAerialRobot");
-  EXPECT_EQ(aerial_v2->get_parameter("exploration_architecture").as_string(),
-            "v2");
-  EXPECT_NE(PlannerNodeTestPeer::driver(*aerial_v2), nullptr);
-  auto aerial_legacy =
-      makePlanner("driver_aerial_legacy", "legacy", "kAerialRobot");
-  EXPECT_EQ(PlannerNodeTestPeer::driver(*aerial_legacy), nullptr);
-  auto ground_v2 = makePlanner("driver_ground_v2", "v2", "kGroundRobot");
-  EXPECT_EQ(PlannerNodeTestPeer::driver(*ground_v2), nullptr);
+TEST(DroneSelectorDriver, ConstructedOnlyForAerial) {
+  auto aerial = makePlanner("driver_aerial", "kAerialRobot");
+  EXPECT_NE(PlannerNodeTestPeer::driver(*aerial), nullptr);
+  auto ground = makePlanner("driver_ground", "kGroundRobot");
+  EXPECT_EQ(PlannerNodeTestPeer::driver(*ground), nullptr);
 }
 
 TEST(DroneSelectorDriver, CoverageTargetUsesDeploymentPlacementAndRetainsSameCommitment) {
-  auto planner = makePlanner("coverage_filter", "v2", "kAerialRobot");
+  auto planner = makePlanner("coverage_filter", "kAerialRobot");
   auto* driver = PlannerNodeTestPeer::driver(*planner);
   Drive drive{*driver};
   drive.observeRoom();
@@ -846,7 +839,7 @@ TEST(DroneSelectorDriver, CoverageTargetUsesDeploymentPlacementAndRetainsSameCom
 }
 
 TEST(DroneSelectorDriver, SkeletonGuidanceKeepsCertifiedTurnsAndStopsBeforeUnknown) {
-  auto planner = makePlanner("coverage_route", "v2", "kAerialRobot");
+  auto planner = makePlanner("coverage_route", "kAerialRobot");
   auto* driver = PlannerNodeTestPeer::driver(*planner);
   Drive drive{*driver};
   drive.observeRoom();
@@ -865,7 +858,7 @@ TEST(DroneSelectorDriver, SkeletonGuidanceKeepsCertifiedTurnsAndStopsBeforeUnkno
 }
 
 TEST(DroneSelectorDriver, HomeEndpointRequiresCurrentDwellAndRejectsPendingWork) {
-  auto planner = makePlanner("home_endpoint", "v2", "kAerialRobot");
+  auto planner = makePlanner("home_endpoint", "kAerialRobot");
   auto* driver = PlannerNodeTestPeer::driver(*planner);
   Drive drive{*driver};
   drive.observeRoom();

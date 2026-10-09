@@ -64,7 +64,6 @@ void GraphManager::reset() {
   quarantined_robots_.clear();
 
   // Other params.
-  subgraph_ind_ = -1;
   id_count_ = -1;
 }
 
@@ -302,24 +301,6 @@ bool GraphManager::getNearestVertices(const StateVec* state, double range,
   return true;
 }
 
-bool GraphManager::updatePoseIdToNearestVertices(const StateVec* state, 
-                                          double range, int pose_id) {
-  kdres* neighbors =
-      kd_nearest_range3(kd_tree_, state->x(), state->y(), state->z(), range);
-  int neighbors_size = kd_res_size(neighbors);
-  if (neighbors_size <= 0) return false;
-  
-  for (int i = 0; i < neighbors_size; ++i) {
-    Vertex* new_neighbor = (Vertex*)kd_res_item_data(neighbors);
-    int c_pose_graph_id = new_neighbor->pose_id;
-    if(c_pose_graph_id == 0){
-      new_neighbor->pose_id = pose_id;
-    }
-    if (kd_res_next(neighbors) <= 0) break;
-  }
-  return true;
-}
-
 void GraphManager::markOwnEdgesForRecertification(int robot_id, bool terrain_changed) {
   for (const auto& [id, edges] : edge_map_) {
     const auto a = vertices_map_.find(id);
@@ -523,8 +504,6 @@ void GraphManager::findLeafVertices(const ShortestPathsReport& rep) {
     getVertex(pid)->is_leaf_vertex = false;
   }
 }
-
-int GraphManager::generateSubgraphIndex() { return ++subgraph_ind_; }
 
 int GraphManager::generateVertexID() { return ++id_count_; }
 

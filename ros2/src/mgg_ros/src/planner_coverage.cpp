@@ -10,7 +10,7 @@ namespace mgg_ros {
 
 void PlannerNode::refreshCoverage() {
   coverage_ready_ = false;
-  if (exploration_architecture_ != "v2" || !mola_map_) return;
+  if (!mola_map_) return;
   const auto evidence = mola_map_->coverageEvidence();
   if (!evidence) return;
   if (evidence == coverage_evidence_) {
@@ -25,10 +25,6 @@ void PlannerNode::refreshCoverage() {
     next_coverage_cluster_id_ = 1;
     coverage_target_cell_.reset();
     coverage_target_position_.reset();
-    coverage_dwell_.clear();
-    coverage_settled_.clear();
-    coverage_entered_.clear();
-    coverage_dwell_at_s_.reset();
     tour_set_aside_.clear();
     tour_planner_->releaseTarget();
   }
@@ -38,10 +34,8 @@ void PlannerNode::refreshCoverage() {
   if (solution_changed) {
     coverage_target_cell_.reset();
     coverage_target_position_.reset();
-    coverage_dwell_.clear();
-    coverage_settled_.clear();
-    coverage_entered_.clear();
-    coverage_dwell_at_s_.reset();
+    coverage_looked_.clear();
+    coverage_visited_.clear();
     tour_planner_->releaseTarget();
   }
   std::set<mgg::CoverageCellId> affected;
@@ -86,38 +80,6 @@ void PlannerNode::refreshCoverage() {
   }
   coverage_evidence_ = evidence;
   coverage_ready_ = true;
-}
-
-void PlannerNode::noteCoverageDwell(const Eigen::Vector3d& robot, double dt_s) {
-  if (const auto own = coverage_->id(robot, mgg::CoverageLayer::kGround))
-    coverage_entered_.insert(*own);
-  for (const auto& entry : coverage_evidence_->cells) {
-    const auto& cell = entry.first;
-    const auto& evidence = entry.second;
-    if (cell.layer != mgg::CoverageLayer::kGround || !evidence.frontier_voxels ||
-        coverage_settled_.count(cell)) continue;
-    auto found = coverage_dwell_.find(cell);
-    if (found == coverage_dwell_.end() ||
-        double(evidence.observed_voxels) >=
-            (1.0 + kSettleObservedGrowth) * double(found->second.observed_voxels)) {
-      coverage_dwell_[cell] = {evidence.observed_voxels, 0, 0};
-      continue;
-    }
-    if (!coverage_entered_.count(cell)) continue;
-    // Planar distance from the robot to the cell's square.
-    const double size = mgg::CoverageGrid::kCellSizeM;
-    const Eigen::Vector2d low(double(cell.x) * size, double(cell.y) * size);
-    const Eigen::Vector2d high = low + Eigen::Vector2d(size, size);
-    const Eigen::Vector2d at = robot.head<2>();
-    const Eigen::Vector2d outside = (low - at).cwiseMax(at - high).cwiseMax(0.0);
-    if (outside.norm() > kSettleNearM) continue;
-    found->second.near_s += dt_s;
-    if (found->second.near_s >= kSettleNearS) {
-      coverage_settled_[cell] = {evidence.observed_voxels,
-                                 std::numeric_limits<double>::infinity()};
-      coverage_dwell_.erase(found);
-    }
-  }
 }
 
 bool PlannerNode::coverageComplete() const {
@@ -198,10 +160,76 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       ? mgg::CoverageLayer::kGround : mgg::CoverageLayer::kAerial;
   const Eigen::Vector3d current_deployment =
       navigation_from_deployment.inverse() * current_state_.head<3>();
+  // Ground: the local planner explores on its own. Only when it reports
+  // nothing left in its window is it given a target (OmniPlanner's global
+  // re-positioning): the nearest open frontier, routed along the robot's
+  // trail. Held until the robot is there or the local planner has refused it
+  // for kTargetRefusedS; either way that cell is not offered again until it
+  // holds a fifth more observed voxels.
+  if (layer == mgg::CoverageLayer::kGround) {
+    if (coverage_visited_.empty() ||
+        (coverage_visited_.back() - current_deployment.head<2>()).norm() > kVisitedStepM)
+      coverage_visited_.push_back(current_deployment.head<2>());
+    const double now_s = now().seconds();
+    const Eigen::Vector3d up(0, 0, planning_params_.max_ground_height);
+    if (coverage_target_cell_ && coverage_target_position_) {
+      const auto held = coverage_evidence_->cells.find(*coverage_target_cell_);
+      const bool arrived = (navigation_from_deployment * *coverage_target_position_ -
+          current_state_.head<3>()).head<2>().norm() <= kTargetArrivedM;
+      const bool refused = coverage_refused_since_ &&
+          now_s - *coverage_refused_since_ >= kTargetRefusedS;
+      if (held != coverage_evidence_->cells.end() && (arrived || refused))
+        coverage_looked_[*coverage_target_cell_] = held->second.observed_voxels;
+      if (held == coverage_evidence_->cells.end() || !held->second.frontier_voxels ||
+          arrived || refused) {
+        coverage_target_cell_.reset();
+        coverage_target_position_.reset();
+        coverage_refused_since_.reset();
+        coverage_local_exhausted_ = false;
+      }
+    }
+    if (!coverage_target_cell_ && !coverage_local_exhausted_) return std::nullopt;
+    if (!coverage_target_cell_) {
+      double best = std::numeric_limits<double>::infinity();
+      for (const auto& entry : coverage_evidence_->cells) {
+        const auto* cell = coverage_->find(entry.first);
+        if (entry.first.layer != layer || !entry.second.frontier_voxels || !cell ||
+            cell->owner != static_cast<int>(planning_params_.robot_id)) continue;
+        const auto seen = coverage_looked_.find(entry.first);
+        if (seen != coverage_looked_.end() &&
+            double(entry.second.observed_voxels) < 1.2 * double(seen->second)) continue;
+        for (const auto& frontier : entry.second.ground_frontiers) {
+          // ponytail: straight-line 3D distance, so another floor is only
+          // less likely, not excluded; add a floor check if robots chase one.
+          const double cost = (frontier.surface - current_deployment).norm();
+          if (cost >= best) continue;
+          best = cost;
+          coverage_target_cell_ = entry.first;
+          coverage_target_from_ = current_deployment;
+          coverage_target_position_ = navigation_from_deployment.inverse() *
+              (navigation_from_deployment * frontier.surface + up);
+        }
+      }
+    }
+    if (!coverage_target_cell_) return std::nullopt;
+    mgg::FrontierCluster cluster;
+    cluster.id = coverage_cluster_ids_.emplace(*coverage_target_cell_,
+        next_coverage_cluster_id_).first->second;
+    if (cluster.id == next_coverage_cluster_id_) ++next_coverage_cluster_id_;
+    cluster.owner_robot_id = static_cast<int>(planning_params_.robot_id);
+    cluster.position = navigation_from_deployment * *coverage_target_position_;
+    cluster.gain = coverage_evidence_->cells.at(*coverage_target_cell_).frontier_voxels;
+    // Along the trail to the portal nearest the target, then the target.
+    if (!coverageObjectiveRoute(cluster.position, route, false)) {
+      geometry_msgs::msg::Point target;
+      target.x = cluster.position.x(); target.y = cluster.position.y(); target.z = cluster.position.z();
+      route.assign(1, target);
+    }
+    return cluster;
+  }
   const auto source_position = coverageSkeletonPortalPosition(*source);
   if (!source_position) return std::nullopt;
   const double source_attachment = (current_deployment - *source_position).norm();
-  const double ground_slope = std::tan(std::clamp(planning_params_.max_inclination, 0.0, 1.55));
   struct Candidate {
     mgg::CoverageCellId cell;
     mgg::FrontierCluster cluster;
@@ -229,13 +257,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
   }
   std::vector<Candidate> candidates;
   const double now_s = now().seconds();
-  // A clock that went backwards, or a long gap, counts no dwell.
-  const double dwell_dt_s = coverage_dwell_at_s_ && now_s >= *coverage_dwell_at_s_
-      ? std::min(now_s - *coverage_dwell_at_s_, 1.5) : 0.0;
-  coverage_dwell_at_s_ = now_s;
-  // Every observed ground cell, whatever its ownership, cool-down or retry
-  // state: those say whether it may be offered now, not whether it changes.
-  if (layer == mgg::CoverageLayer::kGround) noteCoverageDwell(current_deployment, dwell_dt_s);
   for (const auto& entry : coverage_->cells()) {
     const auto& cell = entry.second;
     if (entry.first.layer != layer ||
@@ -246,13 +267,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       continue;
     const auto observed = coverage_evidence_->cells.find(entry.first);
     if (observed == coverage_evidence_->cells.end() || !observed->second.frontier_voxels) continue;
-    auto settled = coverage_settled_.find(entry.first);
-    if (settled != coverage_settled_.end()) {
-      if (now_s < settled->second.until_s &&
-          double(observed->second.observed_voxels) < (1.0 + kSettleReopenGrowth) *
-              double(settled->second.observed_voxels)) continue;
-      coverage_settled_.erase(settled);
-    }
     auto id = coverage_cluster_ids_.find(entry.first);
     if (id == coverage_cluster_ids_.end())
       id = coverage_cluster_ids_.emplace(entry.first, next_coverage_cluster_id_++).first;
@@ -305,23 +319,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
           candidate.distance = cost;
         }
       };
-      if (layer == mgg::CoverageLayer::kGround) {
-        Eigen::Vector3d portal_floor = navigation_from_deployment * *position;
-        portal_floor.z() -= planning_params_.max_ground_height;
-        for (const auto& representative : observed->second.ground_frontiers) {
-          const Eigen::Vector3d surface = navigation_from_deployment * representative.surface;
-          const double horizontal = (surface - portal_floor).head<2>().norm();
-          const double allowance = coverage_evidence_->resolution_m +
-              std::max(planning_params_.max_step_height, horizontal * ground_slope);
-          if (std::abs(surface.z() - portal_floor.z()) <= allowance) {
-            const Eigen::Vector3d target = navigation_from_deployment * representative.point;
-            // A reached point is not further exploration work; its cell may
-            // still contain frontiers and must remain unfinished.
-            if ((target - current_state_.head<3>()).head<2>().norm() > reach_distance_)
-              consider(representative.point);
-          }
-        }
-      } else consider(observed->second.target);
+      consider(observed->second.target);
     }
     if (!std::isfinite(candidate.distance)) continue;
     candidate.cluster.id = id->second;
@@ -405,7 +403,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
 
 
 void PlannerNode::emitCoverageProgress(const std::string& session, bool active, bool complete) {
-  if (session.empty() || exploration_architecture_ != "v2") return;
+  if (session.empty()) return;
   const bool fresh_pose = have_odometry_ && std::chrono::duration<double>(
       std::chrono::steady_clock::now() - last_odometry_received_).count() <= odometry_stale_s_;
   bool authoritative = fresh_pose && coverage_ready_ && coverage_evidence_ && mola_map_ &&
@@ -436,12 +434,11 @@ void PlannerNode::emitCoverageProgress(const std::string& session, bool active, 
                        entry.second.ground_frontiers.size()});
     }
     payload["frontier_cells"] = std::move(cells);
-    auto settled = nlohmann::json::array();
-    for (const auto& entry : coverage_settled_)
-      settled.push_back({entry.first.x, entry.first.y, entry.first.z,
-                         entry.second.observed_voxels,
-                         std::isfinite(entry.second.until_s)});
-    payload["settled_cells"] = std::move(settled);
+    payload["looked_cells"] = coverage_looked_.size();
+    // Trail points known: [this robot's, the other robots' as sent to the local planner].
+    payload["visited"] = {coverage_visited_.size(), coverageVisited().size()};
+    if (coverage_target_position_)
+      payload["target"] = {coverage_target_position_->x(), coverage_target_position_->y()};
   }
   const auto robot = robotIdFromNamespace(get_namespace(), get_name());
   RCLCPP_INFO(get_logger(), "%s", explorationEventLine(

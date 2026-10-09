@@ -47,7 +47,6 @@ enum class ExpandGraphStatus {
   kErrorKdTree,
   kErrorCollisionEdge,
   kErrorShortEdge,
-  kErrorGeofenceViolated,
   kNull,
 };
 
@@ -230,8 +229,6 @@ struct SampleStatistic {
     return build_graph_time + compute_exp_gain_time + shortest_path_time +
            evaluate_graph_time;
   }
-
-  std::string formatTimes(const std::string& title = "") const;
 };
 
 }  // namespace mgg

@@ -6,45 +6,6 @@
 
 namespace mgg {
 
-void truncateYaw(double& x) {
-  if (x > M_PI) x -= 2 * M_PI;
-  else if (x < -M_PI) x += 2 * M_PI;
-}
-
-double computeDistanceBetweenTrajectoryAndDirection(
-    const PathType& path, double heading, double discrete_length,
-    bool scale_with_length) {
-  if ((path.size() <= 0) || (discrete_length <= 0))
-    return std::numeric_limits<double>::max();
-
-  PathType path_intp;
-  if (!interpolatePath(path, discrete_length, path_intp))
-    return std::numeric_limits<double>::max();
-  double path_length = getPathLength(path_intp);
-  if (path_length == 0) return std::numeric_limits<double>::max();
-
-  Eigen::Vector3d p0(path[0][0], path[0][1], path[0][2]);
-  Eigen::Vector3d uvector =
-      Eigen::AngleAxisd(heading, Eigen::Vector3d::UnitZ()) *
-      Eigen::Vector3d(1, 0, 0) * discrete_length;
-  std::vector<Eigen::Vector3d> path_ref;
-  int n = (int)(path_length / discrete_length);
-  for (int i = 0; i < n; ++i) {
-    // `i`, not `n`. The ROS 1 code used n here, which made every reference
-    // point identical, so the DTW measured distance to a single point instead
-    // of deviation from a ray along the heading.
-    Eigen::Vector3d ei = p0 + uvector * i;
-    path_ref.push_back(ei);
-  }
-
-  // DTW distance.
-  double dtw_dist = computeDTWDistance(path_intp, path_ref);
-  // Scale with length or length square
-  if (scale_with_length) dtw_dist /= (path_length * path_length);
-
-  return dtw_dist;
-}
-
 double getPathLength(const PathType& path) {
   double total_len = 0;
   int path_size = path.size();

@@ -51,7 +51,7 @@ void SensorParams::update() {
 
   if (type == SensorType::kCamera) {
     // Frustum as a pyramid: four corner rays, and inward normals for the
-    // planes between them, used by isInsideFOV.
+    // planes between them.
     const double h_2 = fov[0] / 2.0;
     const double v_2 = fov[1] / 2.0;
     Eigen::Matrix<double, 3, 4> edges;
@@ -87,33 +87,6 @@ void SensorParams::update() {
                                         center_offset);
     }
   }
-}
-
-bool SensorParams::isInsideFOV(const StateVec& state,
-                               const Eigen::Vector3d& pos) const {
-  // World -> body -> sensor, then a range check followed by an angle check.
-  const Eigen::Vector3d origin(state[0], state[1], state[2]);
-  const Eigen::Vector3d pos_sensor =
-      rot_sensor_to_body_ * yawRotation(-state[3]) * (pos - origin) -
-      center_offset;
-  const double range = pos_sensor.norm();
-
-  if (range > max_range) return false;
-
-  if (type == SensorType::kCamera) {
-    for (int i = 0; i < 4; ++i) {
-      if (pos_sensor.dot(normal_vectors_.col(i)) <= 0.0) return false;
-    }
-    return true;
-  }
-  if (type == SensorType::kLidar) {
-    if (range < 1e-9) return true;
-    const double h_angle = std::atan2(pos_sensor.y(), pos_sensor.x());
-    const double v_angle = std::asin(pos_sensor.z() / range);
-    return std::abs(h_angle) <= fov[0] / 2.0 &&
-           std::abs(v_angle) <= fov[1] / 2.0;
-  }
-  return false;
 }
 
 void SensorParams::getFrustumEndpoints(

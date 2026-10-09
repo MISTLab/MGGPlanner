@@ -366,10 +366,6 @@ bool groundShortcutSegmentAdmissible(const ExpandContext& ctx,
   std::vector<Eigen::Vector3d> projected;
   const Eigen::Vector3d offset = ctx.robot->offsetForHeading(body.heading);
   // Driven from `from` to `to`: the shortcut is the path itself.
-  if (ctx.planning->geofence_checking_enable && ctx.geofence &&
-      ctx.geofence->getPathStatus((from + offset).head<2>(),
-          (to + offset).head<2>(), ctx.robot_box_size.head<2>()) ==
-              GeofenceManager::CoordinateStatus::kViolated) return false;
   return ctx.ground->getProjectedEdgeStatus(
              from + offset, to + offset,
              ctx.robot_box_size, stop_at_unknown, projected, is_hanging, false,

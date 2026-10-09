@@ -101,17 +101,6 @@ TEST(SensorParams, YawRotatesTheRayFan) {
   EXPECT_NEAR(rotated.front().y(), unrotated.front().x(), 1e-6);
 }
 
-TEST(SensorParams, LidarFovAcceptsNearbyAndRejectsDistant) {
-  const SensorParams s = makeVlp16();
-  const StateVec at_origin(0, 0, 0, 0);
-  // Well inside 20 m and within the 30 degree vertical band.
-  EXPECT_TRUE(s.isInsideFOV(at_origin, Eigen::Vector3d(5.0, 0.0, 0.0)));
-  // Beyond max_range.
-  EXPECT_FALSE(s.isInsideFOV(at_origin, Eigen::Vector3d(50.0, 0.0, 0.0)));
-  // Straight up: outside the +/- 15 degree vertical fan.
-  EXPECT_FALSE(s.isInsideFOV(at_origin, Eigen::Vector3d(0.1, 0.0, 5.0)));
-}
-
 TEST(SensorParams, FrontierTestUsesTheConfiguredThreshold) {
   const SensorParams s = makeVlp16();
   const double full = s.uniqueVoxelsFullFov(0.2);

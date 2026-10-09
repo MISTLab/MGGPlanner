@@ -91,7 +91,7 @@ struct GridGraphResult {
   /// ExpandGraphStatus. A sweep that finds plenty of free cells and produces
   /// no vertices is otherwise indistinguishable from one that found nothing,
   /// and the two have completely different causes.
-  int rejected[6] = {0, 0, 0, 0, 0, 0};
+  int rejected[5] = {0, 0, 0, 0, 0};
   /// Candidates rejected because no ground was found beneath them.
   int no_ground = 0;
   /// Projected candidates rejected by the explicit-objective endpoint box

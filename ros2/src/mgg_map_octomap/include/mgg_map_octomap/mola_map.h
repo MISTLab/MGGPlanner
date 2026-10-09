@@ -57,6 +57,8 @@ struct MolaMapConfig {
   /// every lock; not for a same-grid reload or a retained predecessor.
   std::function<void(const MolaInstallation&)> on_install{};
   double coverage_ground_interest_height_m = 2.0;
+  // Ground frontier clusters narrower than this many columns are not work.
+  std::size_t coverage_min_frontier_columns = 10;
 };
 
 /// Exact authority identity associated with one MappingSnapshot message.

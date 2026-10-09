@@ -53,7 +53,6 @@ class GraphManager {
 
   void setRobotId(int robot_id);
 
-  int generateSubgraphIndex();
   int generateVertexID();
 
   /// Takes ownership: the vertex is deleted by reset() or the destructor.
@@ -176,8 +175,6 @@ class GraphManager {
                                Vertex** v_res);
   bool getNearestVertices(const StateVec* state, double range,
                           std::vector<Vertex*>* v_res);
-  bool updatePoseIdToNearestVertices(const StateVec* state, double range,
-                                     int pose_id);
 
   void updateVertexTypeInRange(StateVec& state, double range);
 
@@ -214,7 +211,6 @@ class GraphManager {
   void removeRejectedEdges();
   /// Nearest-neighbour index over the vertices.
   kdtree* kd_tree_ = nullptr;
-  int subgraph_ind_ = -1;
   int id_count_ = -1;
   int robot_id_ = 0;
 

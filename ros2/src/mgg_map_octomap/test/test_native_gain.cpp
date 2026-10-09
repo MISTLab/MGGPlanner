@@ -290,7 +290,6 @@ TEST(NativeGain, WalledCorridorClearsDeployedInterestThresholds) {
       setup.planning.max_ground_height = 0.5;
       setup.planning.unknown_voxel_gain = 60;
       setup.planning.path_length_penalty = 0.25;
-      setup.planning.path_direction_penalty = 1.0;
       setup.sensors["VLP16"].mount_height = platform.first;
       setup.sensors["VLP16"].update();
       mgg::GraphManager graph;
@@ -304,31 +303,22 @@ TEST(NativeGain, WalledCorridorClearsDeployedInterestThresholds) {
       mgg::computeExplorationGain(graph, setup.ctx, true, true);
       const auto scored = std::chrono::steady_clock::now();
       const auto& gain = graph.getVertex(3)->vol_gain;
-      const auto selected = mgg::selectBestPath(graph, setup.planning, robot,
-                                                mgg::EdgeInclinations{}, resolution, 0);
       std::cout << "corridor resolution=" << resolution << " mount=" << platform.first
                 << " band=" << gain.num_unknown_voxels << " total="
-                << gain.num_total_unknown_voxels << " path_gain=" << selected.best_gain
+                << gain.num_total_unknown_voxels
                 << " gain_ms=" << std::chrono::duration<double, std::milli>(scored - start).count()
-                << " selection_ms=" << std::chrono::duration<double, std::milli>(
-                     std::chrono::steady_clock::now() - scored).count() << '\n';
+                << '\n';
       expectFullScanEquivalent(graph.getVertex(3)->state, setup);
       EXPECT_TRUE(gain.is_frontier);
-      EXPECT_GE(gain.num_unknown_voxels, setup.planning.low_gain_voxels);
-      EXPECT_GE(selected.best_gain, mgg::TourParams{}.min_cluster_gain);
-      EXPECT_EQ(selected.best_path_id, 3);
+      // 150: the former PlanningParams::low_gain_voxels default.
+      EXPECT_GE(gain.num_unknown_voxels, 150);
       for (double vfov : {45.0, 60.0}) {
         setup.sensors["VLP16"].fov.y() = vfov * M_PI / 180;
         setup.sensors["VLP16"].update();
         setup.planning.ground_gain_angular_resolution_deg = 7.5;
         setup.planning.ground_gain_max_range = 10;
         mgg::computeExplorationGain(graph, setup.ctx, true, true);
-        const auto sparse_path = mgg::selectBestPath(graph, setup.planning, robot,
-            mgg::EdgeInclinations{}, resolution, 0);
-        EXPECT_GE(graph.getVertex(3)->vol_gain.num_unknown_voxels,
-                  setup.planning.low_gain_voxels);
-        EXPECT_GE(sparse_path.best_gain, mgg::TourParams{}.min_cluster_gain);
-        EXPECT_EQ(sparse_path.best_path_id, 3);
+        EXPECT_GE(graph.getVertex(3)->vol_gain.num_unknown_voxels, 150);
         setup.planning.ground_gain_angular_resolution_deg = 0;
         setup.planning.ground_gain_max_range = 0;
         mgg::test::benchmarkGainModels("corridor_r" + std::to_string(resolution) +
@@ -391,30 +381,15 @@ TEST_P(TallRoomGain, UnknownCeilingDoesNotCompeteWithTheDoor) {
   for (int id : {1, 2, 4})
     expectFullScanEquivalent(graph.getVertex(id)->state, setup);
   EXPECT_TRUE(graph.getVertex(2)->vol_gain.is_frontier);
-  const auto selection_start = std::chrono::steady_clock::now();
-  const auto selected = mgg::selectBestPath(graph, setup.planning, robot,
-                                            mgg::EdgeInclinations{}, 0.2, 0);
   std::cout << "room range=" << GetParam()
             << " gain_ms=" << std::chrono::duration<double, std::milli>(scored - start).count()
-            << " selection_ms=" << std::chrono::duration<double, std::milli>(
-                 std::chrono::steady_clock::now() - selection_start).count() << '\n';
-  EXPECT_EQ(selected.best_path_id, 4);
-  ASSERT_FALSE(selected.best_path.empty());
-  EXPECT_GT(selected.best_path.back()->state.x(), 6.2);  // outside the room
-  for (std::size_t i = 1; i < selected.best_path.size(); ++i) {
-    EXPECT_EQ(map.getPathStatus(selected.best_path[i - 1]->state.head<3>(),
-                                selected.best_path[i]->state.head<3>(),
-                                robot.size, true), VoxelStatus::kFree);
-  }
+            << '\n';
   // A separate long-range room/door ranking comparison at hardware vertical FOV.
   setup.sensors["VLP16"].fov.y() = M_PI / 3;
   setup.sensors["VLP16"].update();
   setup.planning.ground_gain_angular_resolution_deg = 7.5;
   setup.planning.ground_gain_max_range = 10;
   mgg::computeExplorationGain(graph, setup.ctx, false, true);
-  const auto sparse_path = mgg::selectBestPath(graph, setup.planning, robot,
-      mgg::EdgeInclinations{}, kResolution, 0);
-  EXPECT_EQ(sparse_path.best_path_id, 4);
   if (GetParam() == 3.0) {
     EXPECT_FALSE(graph.getVertex(0)->vol_gain.is_frontier);
     EXPECT_FALSE(graph.getVertex(3)->vol_gain.is_frontier);

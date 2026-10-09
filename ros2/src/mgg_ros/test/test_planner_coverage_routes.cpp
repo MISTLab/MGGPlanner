@@ -35,8 +35,7 @@ struct CoverageRoutesTestPeer {
 namespace {
 struct RouteRig {
   MolaFloorProduct product{-1, 14, -1, 4};
-  std::shared_ptr<PlannerNode> node = makeNode("coverage_routes", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2")});
+  std::shared_ptr<PlannerNode> node = makeNode("coverage_routes");
   mgg::MolaMap* map = nullptr;
   mgg::MolaSnapshotRequest authority;
   mgg_msgs::msg::LocalPath path;

@@ -181,26 +181,6 @@ int Graph::getNumVertices() { return boost::num_vertices(graph_); }
 
 int Graph::getNumEdges() { return boost::num_edges(graph_); }
 
-void Graph::printResults(const ShortestPathsReport& rep) {
-  std::cout << "Shortest paths:" << std::endl;
-  for (int i = 0; i < num_vertices_; ++i) {
-    int id = rep.parent_id_map.at(i);
-    std::cout << "Path: "
-              << "[cost: " << rep.distance_map.at(i) << "] " << i << "<-" << id;
-    if (id == 0) {
-    } else if (id == i)
-      std::cout << "[isolated-vertex]";
-    else {
-      int id_parent = id;
-      while (id_parent != 0) {
-        id_parent = rep.parent_id_map.at(id_parent);
-        std::cout << "<-" << id_parent;
-      }
-    }
-    std::cout << std::endl;
-  }
-}
-
 void Graph::getEdgeIterator(
     std::pair<GraphType::edge_iterator, GraphType::edge_iterator>& ei) {
   ei = boost::edges(graph_);
@@ -212,15 +192,6 @@ std::tuple<int, int, double> Graph::getEdgeProperty(
       getVertexID(boost::source(*e, graph_)),
       getVertexID(boost::target(*e, graph_)),
       boost::get(boost::get(boost::edge_weight, graph_), *e));
-}
-
-void Graph::getVertexIterator(
-    std::pair<GraphType::vertex_iterator, GraphType::vertex_iterator>& vi) {
-  vi = boost::vertices(graph_);
-}
-
-int Graph::getVertexProperty(GraphType::vertex_iterator v) {
-  return boost::get(boost::get(boost::vertex_index, graph_), *v);
 }
 
 }  // namespace mgg

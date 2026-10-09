@@ -352,6 +352,7 @@ class MolaFloorProduct {
     mgg::MolaMapConfig config;
     config.peer_root = root_.string();
     config.snapshot_ttl_sec = ttl;
+    config.coverage_min_frontier_columns = 1;  // Fixture floors are a few columns wide.
     auto map = std::make_unique<Map>(config);
     map->requestSnapshot(request_);
     for (int i = 0; i < 400 && !map->getStatus(); ++i) {
@@ -410,6 +411,10 @@ class PlannerNodeTestPeer {
     node.ground_ = std::make_unique<mgg::GroundProjection>(
         *node.map_, node.planning_params_);
   }
+  static void withdrawUnplacedNeighbours(PlannerNode& node) {
+    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
+    node.withdrawUnplacedNeighbours();
+  }
   static void staleGuidanceOdometry(PlannerNode& node) {
     node.last_odometry_received_ = std::chrono::steady_clock::now() -
         std::chrono::hours(1);
@@ -462,9 +467,6 @@ class PlannerNodeTestPeer {
   }
   static void droneBypassChecks(PlannerNode& node) {
     EXPECT_EQ(node.local_graph_->getNumVertices(), 0);
-    EXPECT_TRUE(node.lifted_targets_.empty());
-    EXPECT_EQ(node.aerial_counters_.lifted_proposed, 0);
-    EXPECT_EQ(node.aerial_counters_.reach_cap_rejects, 0u);
   }
   static std::vector<mgg::Vertex> selectorFrontiers(PlannerNode& node) {
     std::vector<mgg::Vertex> vertices;
@@ -494,7 +496,6 @@ class PlannerNodeTestPeer {
     }
     node.guidanceTick();
     EXPECT_TRUE(node.best_path_.empty());
-    EXPECT_FALSE(node.departure_sent_now_);
   }
   static void guidanceMode(PlannerNode& node, const std::string& session,
                            mgg_msgs::msg::GlobalGuidance& published) {
@@ -531,14 +532,6 @@ class PlannerNodeTestPeer {
     node.onLocalPlannerStatus(status);
     return node.tour_set_aside_.count(42) != 0;
   }
-  static void guidanceStartChecks(PlannerNode& node, bool guidance) {
-    std::vector<mgg::StateVec> route{{3, 0, .35, M_PI}, {1, 0, .35, M_PI}};
-    mgg::PathType points;
-    for (const auto& pose : route) points.push_back(pose.head<3>());
-    EXPECT_EQ(node.routeStartsWithTurnWithoutRoom(points), !guidance);
-    EXPECT_EQ(node.startPathAfterChassisSpin(route, false), guidance);
-    if (guidance) EXPECT_DOUBLE_EQ(route.front().x(), 3.0);
-  }
   static void addCriticalGroups(PlannerNode& node, rclcpp::Executor& executor) {
     EXPECT_FALSE(node.input_callback_group_->automatically_add_to_executor_with_node());
     if (node.snapshot_callback_group_)
@@ -568,24 +561,14 @@ class PlannerNodeTestPeer {
   }
   static bool explorationCleared(PlannerNode& node) {
     std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.best_path_.empty() && !node.global_exploration_ongoing_ && !node.exploration_target_;
+    return node.best_path_.empty() && !node.exploration_target_;
   }
   static void retainExploration(PlannerNode& node) {
     node.best_path_ = {mgg::StateVec::Zero()};
-    node.global_exploration_ongoing_ = true;
     toward(node);
   }
   static void refresh(PlannerNode& node) { node.refreshMapRevision(); }
   static void offset(PlannerNode& node, const Eigen::Vector3d& offset) { node.robot_params_.center_offset = offset; }
-  static void prepareUntilFinalCancellation(PlannerNode& node,
-      std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> response) {
-    auto lock = holdPlannerMutex(node);
-    // Deliver cancellation exactly after the response has been computed,
-    // before the wrapper's final commit checkpoint. No production test hook.
-    mgg::PlanningCancellationScope cancellation([&] { return !response->path.empty(); });
-    node.onPlanRequestImpl(std::make_shared<mgg_msgs::srv::PlannerSrv::Request>(), response);
-    mgg::planningCheckpoint();
-  }
   static void cancel(PlannerNode& node) { node.cancelPlanning(); }
   static void heartbeat(PlannerNode& node, const mgg::MolaSnapshotRequest& request) {
     auto msg = std::make_shared<mgg_msgs::msg::MappingSnapshot>();
@@ -604,13 +587,6 @@ class PlannerNodeTestPeer {
     out.rotation.z = q.z(); out.rotation.w = q.w();
     node.onMappingSnapshot(msg);
   }
-  static void retainOldLiftedSlot(PlannerNode& node) { node.lifted_target_vertices_.push_back(999); }
-  static bool hasLiftedSlots(PlannerNode& node) { return !node.lifted_target_vertices_.empty(); }
-  static void retainOldLiftedTarget(PlannerNode& node) {
-    node.lifted_targets_.push_back({mgg::FrontierCluster{}, 0, 0.0});
-  }
-  static bool hasLiftedTargets(PlannerNode& node) { return !node.lifted_targets_.empty(); }
-  static bool acquiring(PlannerNode& node) { return node.acquiring_observations_.load(); }
   static double latestX(PlannerNode& node) {
     std::lock_guard<std::mutex> lock(node.input_mutex_);
     return node.latest_odometry_ ? node.latest_odometry_->pose.pose.position.x : -999;
@@ -627,63 +603,6 @@ class PlannerNodeTestPeer {
   }
   static void toward(PlannerNode& node) { node.exploration_target_ = Eigen::Vector3d(2, 0, 0); }
 
-  static void enforceSafeCompletion(PlannerNode& node, bool& complete) {
-    node.enforceSafeCompletion(complete);
-  }
-  static std::string retainBestPath(PlannerNode& node) { return node.rememberReverseExit(); }
-  static void trackMeasuredGround(PlannerNode& node) {
-    sceneMap(node).setTrackMeasuredSurfaceZ(true);
-  }
-  static std::pair<double, double> refugeSlopes(PlannerNode& node, const mgg::StateVec& pose) {
-    const double radius = std::max(node.robot_params_.size.x(), node.robot_params_.size.y());
-    return {mgg::groundSlope(*node.ground_, pose.head<3>(), radius),
-            mgg::groundSlope(*node.ground_, pose.head<3>(), radius, node.local_graph_.get())};
-  }
-  static bool shortcutReverseGuard(PlannerNode& node, const mgg::PathType& path) {
-    mgg::PathTurnCheck check(*node.local_graph_, node.robot_params_);
-    EXPECT_GT(check.slopeAt(path.back()), mgg::kLevelGroundSlopeRad);
-    return node.reverseExitShortcutAdmissible(path);
-  }
-  static bool routeStartsWithTurnWithoutRoom(PlannerNode& node, const mgg::PathType& points) {
-    return node.routeStartsWithTurnWithoutRoom(points);
-  }
-  static std::string storedRoomGateNote(PlannerNode& node, const mgg::StateVec& start) {
-    node.stored_reverse_exit_ = {start, start - mgg::StateVec(1, 0, 0, 0)};
-    std::string note;
-    EXPECT_FALSE(node.tryStoredReverseExit(start, note));
-    return note;
-  }
-  static void buildWithoutOdometry(PlannerNode& node) {
-    node.have_odometry_ = false;
-    auto response = std::make_shared<std_srvs::srv::Trigger::Response>();
-    node.onBuildRequest(std::make_shared<std_srvs::srv::Trigger::Request>(), response);
-    EXPECT_EQ(response->message, "no odometry received yet");
-    node.have_odometry_ = true;
-  }
-  static void unrelatedTourTarget(PlannerNode& node) {
-    mgg::FrontierCluster cluster;
-    cluster.id = 42;
-    cluster.position = {-4, 0, 0.2};
-    cluster.gain = 100;
-    node.tour_clusters_ = {cluster};
-    mgg::TourCostMatrix costs;
-    costs.from_robot = {1};
-    costs.distance_from_robot = {1};
-    costs.between = {{0}};
-    node.tour_planner_->solve(node.tour_clusters_, costs, 0, 0, 0);
-    ASSERT_EQ(node.tour_planner_->target(), 42u);
-  }
-  static void observeLowCorridorWalls(PlannerNode& node) {
-    for (double x = 0.85; x < 7; x += 0.1) {
-      for (double y : {-0.45, 0.45}) {
-        for (int repeat = 0; repeat < 6; ++repeat) {
-          sceneMap(node).insertPointCloud({Eigen::Vector3d(x, y, 0.25)},
-                                            Eigen::Vector3d(x, y, 1.5));
-        }
-      }
-    }
-    ++node.map_revision_;
-  }
   static void replaceGlobalRoute(PlannerNode& node, const mgg::StateVec& from,
                                  const mgg::StateVec& to) {
     node.global_graph_->reset();
@@ -697,74 +616,6 @@ class PlannerNodeTestPeer {
     node.global_graph_->addEdge(a, b, (to - from).head<3>().norm());
     ++node.graph_revision_;
   }
-  static std::string retainPath(PlannerNode& node, const std::vector<mgg::StateVec>& path) {
-    node.best_path_ = path;
-    return node.rememberReverseExit();
-  }
-  static mgg::StateVec storedRefuge(PlannerNode& node) { return node.stored_reverse_exit_.back(); }
-  static std::size_t reverseExitExclusions(PlannerNode& node) {
-    return node.reverse_exit_exclusions_.size();
-  }
-  static void excludeReverseExitEndpoint(PlannerNode& node, const Eigen::Vector3d& endpoint) {
-    node.excludeReverseExitEndpoint(endpoint);
-  }
-  static void advancePlanRequests(PlannerNode& node, std::uint64_t requests) {
-    node.plan_requests_ += requests;
-  }
-  /// The refusals counted for the exclusion at `position` (0: none), and
-  /// whether it is given up.
-  static std::pair<int, bool> reverseExitExclusionAt(PlannerNode& node,
-                                                     const Eigen::Vector3d& position) {
-    for (const auto& exclusion : node.reverse_exit_exclusions_) {
-      if ((exclusion.position - position).norm() <=
-          node.reach_distance_ + mgg::kViewpointArrivalSlack) {
-        return {exclusion.refusals, exclusion.given_up};
-      }
-    }
-    return {0, false};
-  }
-  /// Whether a lattice vertex with gain lies within the exclusion radius.
-  static bool gainNear(PlannerNode& node, const Eigen::Vector3d& position) {
-    for (const auto& entry : node.local_graph_->vertices_map_) {
-      if (entry.second->vol_gain.gain > 0 &&
-          (entry.second->state.head<3>() - position).norm() <=
-              node.reach_distance_ + mgg::kViewpointArrivalSlack) return true;
-    }
-    return false;
-  }
-  static void setReverseExitMaxLength(PlannerNode& node, double length) {
-    node.planning_params_.reverse_exit_max_length = length;
-  }
-  /// The frontier `id` explored elsewhere, as a re-check demotes it.
-  static void demoteGlobalFrontier(PlannerNode& node, int id) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.findGlobalVertex(id)->type = mgg::VertexType::kUnvisited;
-    ++node.graph_revision_;
-  }
-  static void clearStoredReverseExit(PlannerNode& node) {
-    node.stored_reverse_exit_.clear();
-  }
-  static std::size_t storedReversePoses(const PlannerNode& node) {
-    return node.stored_reverse_exit_.size();
-  }
-  /// Stored reverse exit, entry path and retreating flag, comparable.
-  static std::tuple<std::vector<mgg::StateVec>, std::vector<mgg::StateVec>, bool>
-  reverseExitMemory(const PlannerNode& node) {
-    return {node.stored_reverse_exit_, node.reverse_exit_entry_path_,
-            node.stored_reverse_retreating_};
-  }
-  static std::string executeStoredReverse(PlannerNode& node,
-                                           const std::vector<mgg::StateVec>& route) {
-    node.stored_reverse_exit_ = route;
-    node.reverse_exit_entry_path_.assign(route.rbegin(), route.rend());
-    mgg::GroundProjection ground(*node.map_, node.planning_params_, true);
-    for (std::size_t i = 1; i < route.size(); ++i) {
-      EXPECT_TRUE(node.reverseExitEdge(ground, route[i - 1], route[i]));
-    }
-    std::string note;
-    EXPECT_TRUE(node.tryStoredReverseExit(route.front(), note));
-    return note;
-  }
   static CountingBoxMap* countBoxQueries(PlannerNode& node) {
     auto map = std::make_unique<CountingBoxMap>();
     auto* result = map.get();
@@ -774,15 +625,6 @@ class PlannerNodeTestPeer {
     node.map_ = std::move(map);
     node.ground_ = std::make_unique<mgg::GroundProjection>(*node.map_, node.planning_params_);
     return result;
-  }
-  static std::pair<int, int> repeatedReverseQueries(PlannerNode& node, CountingBoxMap& map) {
-    PlannerNode::StandingStartScope plan(node);
-    mgg::GroundProjection ground(*node.map_, node.planning_params_, true);
-    const mgg::StateVec from(2, 0, 0.35, 0), to(0, 0, 0.35, 0);
-    EXPECT_TRUE(node.reverseExitEdge(ground, from, to));
-    const int first = map.box_queries;
-    EXPECT_TRUE(node.reverseExitEdge(ground, from, to));
-    return {first, map.box_queries};
   }
   static std::vector<mgg::FrontierCluster> frontierClusters(PlannerNode& node) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
@@ -894,13 +736,6 @@ class PlannerNodeTestPeer {
     ADD_FAILURE() << "no tour cluster " << id;
   }
 
-  /// When the tour's cluster `id` was set aside; NaN when it is not.
-  static double tourAsideAt(PlannerNode& node, mgg::ClusterId id) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    const auto found = node.tour_set_aside_.find(id);
-    return found == node.tour_set_aside_.end() ? std::nan("")
-                                               : found->second.at_s;
-  }
   /// Advance an aside past its retry deadline without sleeping.
   static void expireTourAside(PlannerNode& node, mgg::ClusterId id) {
     auto& aside = node.tour_set_aside_.at(id);
@@ -910,32 +745,9 @@ class PlannerNodeTestPeer {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     node.tour_params_.route_retry_s = seconds;
   }
-  /// One background expansion of the global graph, as its timer runs it,
-  /// after a first plan; the vertices it added.
-  static int expandGlobalGraph(PlannerNode& node) {
-    const int before = globalVertices(node);
-    node.planner_trigger_count_ = std::max(node.planner_trigger_count_, 1);
-    node.expandGlobalGraphTimerCallback();
-    return globalVertices(node) - before;
-  }
-  static mgg::StateVec nextExpansionSample(PlannerNode& node) {
-    auto sampler = node.random_sampler_;
-    mgg::StateVec sample;
-    sampler.generate(node.current_state_, sample);
-    return sample;
-  }
-
-  static double tourSolveMilliseconds(PlannerNode& node) { return node.tour_solve_ms_; }
   static void seedExpansionSampler(PlannerNode& node, unsigned seed) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     node.random_sampler_.reset(seed);
-  }
-  /// The expansion's sampler draws offsets in [lo, hi] from a centroid.
-  static void setExpansionSamplerBound(PlannerNode& node,
-                                       const Eigen::Vector3d& lo,
-                                       const Eigen::Vector3d& hi) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.random_sampler_.setBound(lo, hi);
   }
   static void setGlobalVertexType(PlannerNode& node, int id,
                                   mgg::VertexType type) {
@@ -1358,7 +1170,7 @@ class PlannerNodeTestPeer {
     p.max_inclination = 27 * M_PI / 180; p.max_footprint_tilt = 20 * M_PI / 180;
     p.max_footprint_step = .1; p.path_clearance_margin = .6;
     p.unknown_voxel_gain = 60; p.free_voxel_gain = 0; p.occupied_voxel_gain = 0;
-    p.path_length_penalty = .25; p.path_direction_penalty = 1;
+    p.path_length_penalty = .25;
     p.leafs_only_for_volumetric_gain = true;
     node.allow_unknown_lattice_body_ = true;
     node.hanging_root_edge_length_max_ = 1;
@@ -1398,14 +1210,6 @@ class PlannerNodeTestPeer {
     p.exp_sensor_list = {"VLP16"};
     return node.mola_map_->getStatus();
   }
-  static void setGroundGainModel(PlannerNode& node, double degrees, double range) {
-    node.planning_params_.ground_gain_angular_resolution_deg = degrees;
-    node.planning_params_.ground_gain_max_range = range;
-    for (auto& [name, sensor] : node.sensors_) {
-      sensor.fov.y() = M_PI / 3;
-      sensor.update();
-    }
-  }
   static void setGroundGainFullScan(PlannerNode& node, bool enabled) {
     node.planning_params_.ground_gain_full_scan = enabled;
   }
@@ -1443,28 +1247,10 @@ class PlannerNodeTestPeer {
   static int keyframeReadErrorsLogged(PlannerNode& node) {
     return node.keyframe_read_errors_logged_;
   }
-  static void planImpl(PlannerNode& node,
-                       std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> response) {
-    node.onPlanRequestImpl(std::make_shared<mgg_msgs::srv::PlannerSrv::Request>(), response);
-  }
-  static bool requestDeadlineActive(const PlannerNode& node) {
-    return node.lattice_deadline_.has_value();
-  }
-  static void expireRequestDeadline(PlannerNode& node) {
-    node.lattice_deadline_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-  }
   static void plan(PlannerNode& node,
                    std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> response) {
     node.onPlanRequest(std::make_shared<mgg_msgs::srv::PlannerSrv::Request>(),
                        response);
-  }
-  /// A plan request pinning `mode` for its cycle.
-  static void planWithBoundMode(
-      PlannerNode& node, mgg::BoundModeType mode,
-      std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> response) {
-    auto request = std::make_shared<mgg_msgs::srv::PlannerSrv::Request>();
-    request->bound_mode = static_cast<std::uint8_t>(mode);
-    node.onPlanRequest(request, response);
   }
   /// The robot's configured bound mode and its size extension.
   static void setBound(PlannerNode& node, mgg::BoundModeType mode,
@@ -1473,38 +1259,6 @@ class PlannerNodeTestPeer {
     node.robot_params_.bound_mode = mode;
     node.robot_params_.size_extension = Eigen::Vector3d(extension, extension, 0.0);
   }
-  /// A floor rising along +x at `grade` (rise over run) over [xmin, xmax] x
-  /// [ymin, ymax], observed by vertical rays at the centre of every 0.1 m
-  /// voxel but one in nine, (x, y) index 1 modulo 3 both ways. The
-  /// columns left out stay wholly unknown, so no turning circle is
-  /// observed (turnSpaceObserved), while the ground between is bridged.
-  static void observeSparseSlope(PlannerNode& node, double xmin, double xmax,
-                                 double ymin, double ymax, double grade,
-                                 bool sparse = true) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    std::vector<Eigen::Vector3d> floor;
-    const auto index = [](double v) {
-      return static_cast<long>(std::floor(v / 0.10 + 1e-6));
-    };
-    for (long ix = index(xmin); ix <= index(xmax); ++ix) {
-      for (long iy = index(ymin); iy <= index(ymax); ++iy) {
-        if (sparse && ((ix % 3) + 3) % 3 == 1 && ((iy % 3) + 3) % 3 == 1) continue;
-        const double x = (ix + 0.5) * 0.10;
-        floor.emplace_back(x, (iy + 0.5) * 0.10, grade * x);
-      }
-    }
-    for (int repeat = 0; repeat < 6; ++repeat) {
-      for (const Eigen::Vector3d& p : floor) {
-        sceneMap(node).insertPointCloud(
-            {p}, Eigen::Vector3d(p.x(), p.y(), p.z() + 1.5));
-      }
-    }
-    ++node.map_revision_;
-  }
-  /// The lattice's body may cross unknown space, as SwarmDeck deploys it.
-  static void allowUnknownLatticeBody(PlannerNode& node) {
-    node.allow_unknown_lattice_body_ = true;
-  }
   /// Whether the robot has room to turn in place at `state`: roomToTurn,
   /// its turn space observed.
   static bool roomToTurnObserved(PlannerNode& node,
@@ -1512,13 +1266,6 @@ class PlannerNodeTestPeer {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     return mgg::roomToTurn(*node.map_, node.robot_params_,
                            node.planning_params_, state);
-  }
-  /// The test lidar's SensorParams::mount_height.
-  static void setSensorMountHeight(PlannerNode& node, double height) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    mgg::SensorParams& sensor = node.sensors_.at("test_lidar");
-    sensor.mount_height = height;
-    sensor.update();
   }
   static void setDrivingHeight(PlannerNode& node, double height) {
     node.planning_params_.max_ground_height = height;
@@ -1558,10 +1305,9 @@ class PlannerNodeTestPeer {
   /// far.
   static int shortcutAndResample(PlannerNode& node,
                                  std::vector<mgg::StateVec>& path,
-                                 const mgg::PathOkFn& turns_ok,
-                                 const mgg::PathOkFn& corridor_ok = {}) {
+                                 const mgg::PathOkFn& turns_ok) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.shortcutAndResample(path, turns_ok, corridor_ok);
+    node.shortcutAndResample(path, turns_ok);
     return node.shortcut_turn_reverts_;
   }
   /// A robot `length` along x and `width` across, box and all.
@@ -1577,25 +1323,11 @@ class PlannerNodeTestPeer {
     node.planning_params_.free_voxel_gain = 0.0;
     node.planning_params_.occupied_voxel_gain = 0.0;
   }
-  /// The controller's goal tolerance the planner assumes.
-  static void setReachDistance(PlannerNode& node, double reach) {
-    node.reach_distance_ = reach;
-  }
-  /// Gain counts only voxels inside this box (the global space).
-  static void setGainSpace(PlannerNode& node, const Eigen::Vector3d& lo,
-                           const Eigen::Vector3d& hi) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.global_space_.setBound(lo, hi);
-  }
   /// The lattice spans `lo` to `hi` in x and y around the robot.
   static void setLattice(PlannerNode& node, const Eigen::Vector2d& lo,
                          const Eigen::Vector2d& hi) {
     node.grid_params_.min_val.head<2>() = lo;
     node.grid_params_.max_val.head<2>() = hi;
-  }
-  /// The lattice's cell size in x and y.
-  static void setLatticeResolution(PlannerNode& node, double resolution) {
-    node.grid_params_.resolution.head<2>().setConstant(resolution);
   }
   /// The test lidar sees all round, so no direction has more gain for the
   /// way a viewpoint faces.
@@ -1631,24 +1363,9 @@ class PlannerNodeTestPeer {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     return node.tourCandidates(std::move(clusters));
   }
-  static double aerialGraphProgress(PlannerNode& node, const Eigen::Vector3d& position) {
-    return node.aerialGraphProgress(position);
-  }
-  static double aerialFleetFront(PlannerNode& node) {
-    return node.aerialFleetFront();
-  }
-  static void ageAerialPeer(PlannerNode& node, int sender) {
-    node.aerial_peer_received_[sender] -= std::chrono::seconds(60);
-  }
   static std::uint64_t scoutingRevision(PlannerNode& node) {
     node.refreshScoutingExclusions();
     return node.scouting_revision_;
-  }
-  static void markLocalFrontier(PlannerNode& node) {
-    auto* v = node.local_graph_->vertices_map_.begin()->second;
-    v->type = mgg::VertexType::kFrontier;
-    v->vol_gain.is_frontier = true;
-    v->vol_gain.gain = 1e6;
   }
   // Cache an empty tour: candidate IDs and graph revision stay unchanged,
   // so only an assignment/region change can require another solve.
@@ -1665,11 +1382,6 @@ class PlannerNodeTestPeer {
     return node.tour_planner_->needsSolve(clusters, node.graph_revision_,
                                          node.tour_assignment_version_, 100.0);
   }
-  static void setExplorationTarget(PlannerNode& node,
-                                   const Eigen::Vector3d& target) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.exploration_target_ = target;
-  }
   static std::optional<Eigen::Vector3d> explorationTarget(PlannerNode& node) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     return node.exploration_target_;
@@ -1678,53 +1390,8 @@ class PlannerNodeTestPeer {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     node.applyPendingCancel();
   }
-  // Geometry/retention fixtures need real ground-level interest beyond the
-  // mapped floor, not positive free-space gain. Add a horizontal beam and
-  // enough range to see the unmapped continuation without changing geometry.
-  static void seeGroundContinuation(PlannerNode& node, double range = 12.0) {
-    auto& sensor = node.sensors_["test_lidar"];
-    sensor.max_range = range;
-    sensor.resolution.x() = M_PI / 36.0;
-    sensor.resolution.y() = sensor.fov.y() / 2.0;
-    sensor.update();
-    // Include the unknown continuation beyond the longest (10 m) fixture;
-    // the lattice, observed body clearance and floor remain unchanged.
-    node.global_space_.setBound(Eigen::Vector3d::Constant(-100),
-                                Eigen::Vector3d::Constant(100));
-  }
-  static void seeBelowHighMount(PlannerNode& node) {
-    auto& sensor = node.sensors_["test_lidar"];
-    sensor.max_range = 4.0;
-    sensor.fov.y() = M_PI / 2.0;
-    sensor.resolution.y() = M_PI / 12.0;
-    sensor.update();
-  }
-  static void setSensorRange(PlannerNode& node, double range) {
-    mgg::SensorParams& sensor = node.sensors_["test_lidar"];
-    sensor.max_range = range;
-    sensor.update();
-  }
-  /// Poses of the last lattice path dropped because it went nowhere.
-  static int lastNowherePoses(PlannerNode& node) {
-    return node.last_nowhere_poses_;
-  }
   static void setMinObservedGround(PlannerNode& node, double fraction) {
     node.planning_params_.min_observed_ground_fraction = fraction;
-  }
-  static void setMaxStepHeight(PlannerNode& node, double height) {
-    node.planning_params_.max_step_height = height;
-  }
-  static int pathsGoingNowhere(PlannerNode& node) {
-    return node.paths_going_nowhere_;
-  }
-  static int lowGainRounds(PlannerNode& node) {
-    return node.low_gain_rounds_;
-  }
-  /// Whether the next lattice selection is to be scored without the
-  /// direction penalty's bound (mgg::TurnBackHysteresis).
-  static bool lastTurnedBack(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.turn_back_hysteresis_.lastTurnedBack();
   }
   /// The exploration target service, as SwarmDeck calls it.
   static void requestExplorationTarget(PlannerNode& node, bool active,
@@ -1739,39 +1406,6 @@ class PlannerNodeTestPeer {
         mgg_msgs::srv::PlannerSetExplorationTarget::Response>();
     node.onExplorationTargetRequest(request, response);
   }
-  static int lowGainHandoffs(PlannerNode& node) {
-    return node.low_gain_handoffs_;
-  }
-  /// A path scoring under `voxels` unknown voxels is a low-gain round.
-  static void setGlobalFrontierReach(PlannerNode& node, double reach) {
-    node.global_frontier_reach_m_ = reach;
-  }
-  static void setLowGainVoxels(PlannerNode& node, double voxels) {
-    node.planning_params_.low_gain_voxels = voxels;
-  }
-  /// A global frontier takes over a low-gain path only when worth more than
-  /// `voxels` unknown voxels.
-  static void setLowGainHandoffMinVoxels(PlannerNode& node, double voxels) {
-    node.planning_params_.low_gain_handoff_min_voxels = voxels;
-  }
-  /// The global planner is consulted after `rounds` low-gain rounds, and
-  /// `so_far` have passed: due already when `so_far` >= `rounds`. A
-  /// positive `rounds`, as production clamps it.
-  static void lowGainRoundsDue(PlannerNode& node, int rounds, int so_far) {
-    node.auto_global_planner_low_gain_rounds_ = rounds;
-    node.low_gain_rounds_ = so_far;
-  }
-  /// The low-gain rounds are due at once; the tour is left as it is.
-  static void lowGainRoundsDueAtOnce(PlannerNode& node) {
-    node.auto_global_planner_low_gain_rounds_ = 0;
-  }
-  /// Gain is counted at leaves only, as bistro.yaml has it.
-  static void gainAtLeavesOnly(PlannerNode& node) {
-    node.planning_params_.leafs_only_for_volumetric_gain = true;
-  }
-  static void setDepartureReverseAllowed(PlannerNode& node, bool allowed) {
-    node.planning_params_.departure_reverse_allowed = allowed;
-  }
   /// The robot at (x, y) facing `yaw`, at driving height over the map.
   static mgg::StateVec drivingState(PlannerNode& node, double x, double y,
                                     double yaw) {
@@ -1784,16 +1418,6 @@ class PlannerNodeTestPeer {
   static bool roomToTurn(PlannerNode& node, const mgg::StateVec& state) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     return mgg::turnClear(*node.map_, node.robot_params_, state);
-  }
-  static bool straightDeparture(PlannerNode& node, const mgg::StateVec& start,
-                                std::vector<mgg::StateVec>& path,
-                                bool& reverse) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    mgg::Departure departure;
-    const bool found = node.straightDeparture(start, departure);
-    path = departure.path;
-    reverse = departure.reverse;
-    return found;
   }
   /// A chain of this robot's roadmap from the global graph's root through
   /// `points`, at driving height and facing `yaw`; its last vertex a
@@ -1818,13 +1442,6 @@ class PlannerNodeTestPeer {
     ++node.graph_revision_;
     return previous->id;
   }
-  /// The global planner runs as soon as the lattice has no frontier. That
-  /// is the low-gain rule, which the tour replaces (tour-exploration design
-  /// §2.4), so the tour is off.
-  static void consultGlobalPlannerAtOnce(PlannerNode& node) {
-    node.auto_global_planner_low_gain_rounds_ = 0;
-    node.tour_params_.enabled = false;
-  }
   /// The tour on or off, and the least cluster gain it takes: a frontier
   /// added by a test has no gain until the first re-check scores it.
   static void setTour(PlannerNode& node, bool enabled,
@@ -1844,13 +1461,6 @@ class PlannerNodeTestPeer {
     node.tour_params_.recompute_interval_s = 0.0;
     node.tour_planner_ = std::make_unique<mgg::TourPlanner>(node.tour_params_);
   }
-  /// refreshTour alone, outside a plan request; its note.
-  static std::string refreshTourNote(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    std::string note;
-    node.refreshTour(note);
-    return note;
-  }
   /// Where the clusters of the last tour solve are, in tour order.
   static std::vector<Eigen::Vector3d> tourPlanPositions(PlannerNode& node) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
@@ -1867,12 +1477,6 @@ class PlannerNodeTestPeer {
     std::string note;
     const std::optional<mgg::FrontierCluster> target = node.refreshTour(note);
     return target.has_value() ? target->id : mgg::kNoCluster;
-  }
-  static mgg::ClusterId reachedTourCluster(PlannerNode& node) {
-    return node.tour_reached_cluster_;
-  }
-  static bool lowGainPathNow(PlannerNode& node) {
-    return node.low_gain_path_now_;
   }
   /// The id of the global vertex at (x, y), or -1.
   static int globalVertexAt(PlannerNode& node, double x, double y) {
@@ -1943,13 +1547,6 @@ class PlannerNodeTestPeer {
     ++node.graph_revision_;
     return v->id;
   }
-  /// A global vertex's last scored gain.
-  /// Whether the last global search left a frontier it did not route to,
-  /// so that no frontier found is not exploration complete.
-  static bool globalFrontierNotRouted(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.global_frontier_not_routed_;
-  }
   static void setVertexGain(PlannerNode& node, int id, double gain) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     node.findGlobalVertex(id)->vol_gain.gain = gain;
@@ -1958,21 +1555,6 @@ class PlannerNodeTestPeer {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     node.findGlobalVertex(id)->type = mgg::VertexType::kFrontier;
     ++node.graph_revision_;
-  }
-  /// A peer's reservation of (x, y), in the planning frame.
-  static void receiveReservation(PlannerNode& node, double x, double y) {
-    auto msg = std::make_shared<geometry_msgs::msg::PoseArray>();
-    msg->header.frame_id = node.world_frame_;
-    geometry_msgs::msg::Pose pose;
-    pose.position.x = x;
-    pose.position.y = y;
-    pose.orientation.w = 1.0;
-    msg->poses.push_back(pose);
-    node.onCoordinationExclusions(msg);
-  }
-  static int tourRoutesFailed(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.tour_routes_failed_;
   }
   /// Where the tour's target is; NaN when it has none.
   static Eigen::Vector3d tourTargetPosition(PlannerNode& node) {
@@ -1998,22 +1580,6 @@ class PlannerNodeTestPeer {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     return node.tour_planner_->target();
   }
-  static double tourTargetSince(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.tour_planner_->targetSince();
-  }
-  /// localPathServesTour with the robot at the origin facing `yaw`.
-  static bool localPathServesTour(PlannerNode& node, double yaw,
-                                  const Eigen::Vector3d& viewpoint,
-                                  const Eigen::Vector3d& target) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.current_state_ = mgg::StateVec(0.0, 0.0, 0.0, yaw);
-    return node.localPathServesTour(viewpoint, target);
-  }
-  static bool bestPathFromGlobalGraph(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.best_path_from_global_graph_;
-  }
   /// This robot's bid as it would broadcast it.
   static mgg_msgs::msg::TourBid ownTourBidMsg(PlannerNode& node) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
@@ -2022,11 +1588,6 @@ class PlannerNodeTestPeer {
     bid.robot_id = static_cast<int>(node.planning_params_.robot_id);
     bid.stamp_s = node.now().seconds();
     return toTourBidMsg(bid, node.world_frame_);
-  }
-  /// Dijkstra runs of the tour's distance cache so far.
-  static std::size_t tourDistanceSolves(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.tour_distances_.solves();
   }
   static void setFlightReach(PlannerNode& node, double reach_m) {
     auto msg = std::make_shared<std_msgs::msg::Float64>();
@@ -2085,13 +1646,6 @@ class PlannerNodeTestPeer {
   static std::vector<Eigen::Vector3d> fleetExclusions(PlannerNode& node) {
     return node.fleetExclusions();
   }
-  static void localGainRemains(PlannerNode& node, bool remains) {
-    node.local_gain_remains_now_ = remains;
-  }
-  static bool settleIdle(PlannerNode& node, std::string& summary, bool& complete) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.settleIdleRobot(summary, complete);
-  }
   static mgg::FleetTickOutput fleetStep(PlannerNode& node, double now_s) {
     const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
     return node.fleet_->tick(now_s, [&node]() { return node.ownTourBid(); },
@@ -2144,36 +1698,6 @@ class PlannerNodeTestPeer {
     auto response = std::make_shared<mgg_msgs::srv::ReleaseClaims::Response>();
     node.onReleaseClaims(request, response);
     return response;
-  }
-  /// A global repositioning to `target_id` under way, and resumed while
-  /// the robot is more than a metre from it.
-  static void repositionTowards(PlannerNode& node, int target_id) {
-    node.global_frontier_reach_m_ = 1.0;
-    node.global_exploration_ongoing_ = true;
-    node.current_global_vertex_id_ = target_id;
-  }
-  /// The last lattice's candidate ends: its vertices with gain, the root
-  /// aside.
-  static std::vector<Eigen::Vector3d> localGainVertices(PlannerNode& node) {
-    std::vector<Eigen::Vector3d> positions;
-    for (const auto& entry : node.local_graph_->vertices_map_) {
-      if (entry.first != 0 && entry.second->vol_gain.gain > 0) {
-        positions.push_back(entry.second->state.head<3>());
-      }
-    }
-    return positions;
-  }
-  static std::vector<mgg::StateVec> localStates(PlannerNode& node) {
-    std::vector<mgg::StateVec> states;
-    for (const auto& entry : node.local_graph_->vertices_map_)
-      states.push_back(entry.second->state);
-    return states;
-  }
-  static int boxedInWithoutDeparture(PlannerNode& node) {
-    return node.boxed_in_without_departure_;
-  }
-  static int boxedInDepartures(PlannerNode& node) {
-    return node.boxed_in_departures_;
   }
   /// Routes to a goal sent although no route complied with the turn rule.
   static int routeSharpTurnFallbacks(PlannerNode& node) {
@@ -2264,13 +1788,8 @@ class PlannerNodeTestPeer {
     return node.latest_flight_state_;
   }
   static int homeReroots(PlannerNode& node) { return node.home_reroots_; }
-  static int homeRelinks(PlannerNode& node) { return node.home_relinks_; }
   static std::string homeLinkStatus(PlannerNode& node) {
     return node.home_link_status_;
-  }
-  static int homeEdges(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return static_cast<int>(node.global_graph_->edge_map_[0].size());
   }
   /// The flight state SwarmDeck's adapter publishes on flight_state.
   static void setFlightState(PlannerNode& node, const std::string& state) {
@@ -2285,14 +1804,6 @@ class PlannerNodeTestPeer {
     node.robot_params_.center_offset = center_offset;
   }
 
-  static PlannerNode::AerialCounters aerialCounters(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.aerial_counters_;
-  }
-  static std::string aerialStatusJson(PlannerNode& node) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    return node.aerialStatusJson();
-  }
   static void setAerialBodySize(PlannerNode& node, const Eigen::Vector3d& size) {
     node.robot_params_.size = size;
   }
@@ -2303,9 +1814,6 @@ class PlannerNodeTestPeer {
     return node.mergeNeighbourRoadmap(incoming);
   }
   static void advanceMapRevision(PlannerNode& node) { ++node.map_revision_; }
-  static void movePeerTransform(PlannerNode& node, double x) {
-    node.poses_->setOffset(2, x, 0);
-  }
   static void addCheckedOwnPeerEdge(PlannerNode& node, int own, int peer) {
     auto* a = node.global_graph_->getVertex(own);
     auto* b = node.global_graph_->vertex_by_robot_id_.at(2).at(peer);
@@ -2354,36 +1862,6 @@ class PlannerNodeTestPeer {
   static const mgg::FlownTrail& flownTrail(PlannerNode& node) {
     return node.flown_trail_;
   }
-  static bool repositioningOngoing(PlannerNode& node) {
-    return node.global_exploration_ongoing_;
-  }
-  static int repositioningTarget(PlannerNode& node) {
-    return node.current_global_vertex_id_;
-  }
-  /// An accepted exploration path joins the global graph.
-  static void addExplorationPath(PlannerNode& node,
-                                 const std::vector<mgg::StateVec>& path) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.addRefPathToGraph(path);
-  }
-  /// A lattice of one chain through `states`, every vertex seen (no
-  /// frontier, no gain), as a lattice computed inside an exploration region
-  /// leaves the vertices outside it.
-  static void setSeenLattice(PlannerNode& node,
-                             const std::vector<mgg::StateVec>& states) {
-    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
-    node.local_graph_->reset();
-    mgg::Vertex* previous = nullptr;
-    for (const mgg::StateVec& state : states) {
-      auto* v = new mgg::Vertex(node.local_graph_->generateVertexID(), state);
-      node.local_graph_->addVertex(v);
-      if (previous != nullptr) {
-        node.local_graph_->addEdge(
-            v, previous, (v->state - previous->state).head<3>().norm());
-      }
-      previous = v;
-    }
-  }
 };
 
 namespace {
@@ -2407,49 +1885,6 @@ std::shared_ptr<PlannerNode> makeNode(
   if (install_scene) PlannerNodeTestPeer::installSceneMap(*node);
   PlannerNodeTestPeer::configureGroundRobot(*node);
   return node;
-}
-
-// Full request comparison supplements the fixed-graph gain-phase experiment:
-// the normal turn/clearance/tour policies remain active here.
-void compareGainModelRequests(const std::string& scene,
-    const std::function<std::shared_ptr<PlannerNode>(int)>& make) {
-  std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> dense;
-  std::vector<std::tuple<int, int, int, int, bool, double>> dense_evidence;
-  int index = 0;
-  for (const auto setting : {std::pair<double, double>{0, 0}, {10, 0}, {0, 10},
-                             {0, 8}, {10, 10}, {10, 8}, {7.5, 10}}) {
-    auto node = make(index++);
-    PlannerNodeTestPeer::setGroundGainModel(*node, setting.first, setting.second);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    const auto start = std::chrono::steady_clock::now();
-    PlannerNodeTestPeer::plan(*node, response);
-    const double elapsed = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count();
-    const auto evidence = PlannerNodeTestPeer::localGainEvidence(*node);
-    if (!dense) { dense = response; dense_evidence = evidence; }
-    int matches = 0;
-    EXPECT_EQ(evidence.size(), dense_evidence.size());
-    for (std::size_t i = 0; i < std::min(evidence.size(), dense_evidence.size()); ++i) {
-      EXPECT_EQ(std::get<0>(evidence[i]), std::get<0>(dense_evidence[i]));
-      matches += std::get<4>(evidence[i]) == std::get<4>(dense_evidence[i]);
-    }
-    std::ostringstream row;
-    row << "SERVICE_MODEL scene=" << scene << " step=" << setting.first
-        << " range=" << setting.second << " total_ms=" << elapsed
-        << " frontier_agree=" << matches << "/" << dense_evidence.size()
-        << " path_agree=" << (response->path == dense->path)
-        << " status_agree=" << (response->status == dense->status)
-        << " status=" << response->status << " poses=" << response->path.size();
-    if (!response->path.empty()) {
-      row << " end_x=" << response->path.back().position.x
-          << " end_y=" << response->path.back().position.y;
-    }
-    if (setting.first == 7.5 && setting.second == 10 && scene == "room_door_grid") {
-      ASSERT_FALSE(response->path.empty());
-      EXPECT_GT(response->path.back().position.x, 6.2);  // actually through the door
-    }
-    std::cout << row.str() << std::endl;
-  }
 }
 
 double pathLength(const std::vector<geometry_msgs::msg::Pose>& path) {
@@ -2510,33 +1945,22 @@ TEST_F(PlannerNodeTest, SceneMapReplacementsDisconnectSnapshotSubscription) {
 }
 
 TEST_F(PlannerNodeTest, DroneV2VerticalProgress) {
-  auto node = makeNode("v2_progress", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2")});
+  auto node = makeNode("v2_progress");
   PlannerNodeTestPeer::setAerialRobot(*node);
   EXPECT_TRUE(PlannerNodeTestPeer::droneProgress(*node, 2.0));
   EXPECT_FALSE(PlannerNodeTestPeer::droneProgress(*node, 0.1));
 }
 
-TEST_F(PlannerNodeTest, ArchitectureParameter) {
-  auto node = makeNode("architecture_default");
-  EXPECT_EQ(node->get_parameter("exploration_architecture").as_string(), "legacy");
-  EXPECT_THROW(makeNode("architecture_invalid", "world",
-      {rclcpp::Parameter("exploration_architecture", "v3")}), std::invalid_argument);
-  auto aerial = makeNode("architecture_aerial", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2"),
-       rclcpp::Parameter("RobotParams.type", "kAerialRobot"),
-       rclcpp::Parameter("viewpoint_selector.handover_distance_m", 4.9),
-       rclcpp::Parameter("viewpoint_selector.v_max_mps", 1.0),
-       rclcpp::Parameter("viewpoint_selector.yaw_rate_max_rps", 1.0)});
-  // p1b lifts p1a's aerial restriction: an aerial v2 planner runs the
-  // viewpoint selector.
-  EXPECT_EQ(aerial->get_parameter("exploration_architecture").as_string(), "v2");
+TEST_F(PlannerNodeTest, StrayArchitectureOverrideIsIgnored) {
+  // The parameter is gone; a launch file that still passes it must not
+  // keep the node from starting.
+  EXPECT_NO_THROW(makeNode("architecture_stray", "world",
+      {rclcpp::Parameter("exploration_architecture", "legacy")}));
 }
 
 std::shared_ptr<mgg_msgs::srv::PlanObjective::Response> narrowGuidanceObjective(
-    bool guidance, bool no_go = false, bool wall = false) {
-  auto node = makeNode(guidance ? "v2_narrow" : "legacy_narrow", "world",
-      {rclcpp::Parameter("exploration_architecture", guidance ? "v2" : "legacy")});
+    bool no_go = false, bool wall = false) {
+  auto node = makeNode("v2_narrow");
   std::vector<std::array<double, 4>> walls{
       {-2, 7, .6, .8}, {-2, 7, -.8, -.6}};
   if (wall) walls.push_back({1.8, 2.2, -.6, .6});
@@ -2548,7 +1972,6 @@ std::shared_ptr<mgg_msgs::srv::PlanObjective::Response> narrowGuidanceObjective(
   PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 1);
   EXPECT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
       PlannerNodeTestPeer::drivingState(*node, 3, 0, 0)));
-  PlannerNodeTestPeer::guidanceStartChecks(*node, guidance);
   if (no_go) PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {{2, 0}});
   auto request = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
   request->objective = request->NAVIGATE;
@@ -2562,19 +1985,14 @@ std::shared_ptr<mgg_msgs::srv::PlanObjective::Response> narrowGuidanceObjective(
 }
 
 TEST_F(PlannerNodeTest, V2OffsetNarrowStartIsGuidance) {
-  const auto response = narrowGuidanceObjective(true);
+  const auto response = narrowGuidanceObjective();
   EXPECT_EQ(response->status, response->SUCCEEDED) << response->reason;
   EXPECT_FALSE(response->path.empty());
 }
 
-TEST_F(PlannerNodeTest, LegacyStillRequiresSafeSpin) {
-  const auto response = narrowGuidanceObjective(false);
-  EXPECT_NE(response->status, response->SUCCEEDED);
-}
-
 TEST_F(PlannerNodeTest, V2OffsetGuidanceKeepsBodyAndNoGoChecks) {
   for (bool wall : {false, true}) {
-    const auto response = narrowGuidanceObjective(true, !wall, wall);
+    const auto response = narrowGuidanceObjective(!wall, wall);
     EXPECT_NE(response->status, response->SUCCEEDED);
     EXPECT_TRUE(response->path.empty());
   }
@@ -2582,8 +2000,7 @@ TEST_F(PlannerNodeTest, V2OffsetGuidanceKeepsBodyAndNoGoChecks) {
 
 TEST_F(PlannerNodeTest, V2OffsetGuidanceWire) {
   using namespace std::chrono_literals;
-  auto node = makeNode("guidance_wire", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2")});
+  auto node = makeNode("guidance_wire");
   PlannerNodeTestPeer::observeFloor(*node, -2, 7, -2, 2);
   for (int x = 0; x <= 4; ++x)
     PlannerNodeTestPeer::acceptOdometry(*node, x, 0, x + 1);
@@ -2635,8 +2052,7 @@ TEST_F(PlannerNodeTest, V2OffsetGuidanceWire) {
 TEST_F(PlannerNodeTest, V2OffsetGuidanceDiscoversFromVisitedStart) {
   using namespace std::chrono_literals;
   auto node = makeNode("guidance_bootstrap", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2"),
-       rclcpp::Parameter("fleet.enabled", false)});
+      {rclcpp::Parameter("fleet.enabled", false)});
   PlannerNodeTestPeer::setTour(*node, true, 1);
   PlannerNodeTestPeer::observeFloor(*node, -1, 4, -1.5, 1.5);
   PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
@@ -2674,14 +2090,12 @@ TEST_F(PlannerNodeTest, V2OffsetGuidanceDiscoversFromVisitedStart) {
 TEST_F(PlannerNodeTest, GuidanceRouteFailureOffersTargetUntilLocalGridBlocks) {
   using namespace std::chrono_literals;
   auto node = makeNode("guidance_failed_route", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2"),
-       rclcpp::Parameter("fleet.enabled", false)});
+      {rclcpp::Parameter("fleet.enabled", false)});
   PlannerNodeTestPeer::observeFloor(*node, -6, 5, -2, 2);
   PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
   // Isolate the stored global tour from new lattice frontiers.
   PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
   PlannerNodeTestPeer::setTour(*node, true, 1);
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, .5);
   const int blocked = PlannerNodeTestPeer::addGlobalChainToFrontier(
       *node, {{1, 0}, {2, 0}, {3, 0}});
   const int reachable = PlannerNodeTestPeer::addGlobalChainToFrontier(
@@ -2736,8 +2150,7 @@ TEST_F(PlannerNodeTest, GuidanceRouteFailureOffersTargetUntilLocalGridBlocks) {
 TEST_F(PlannerNodeTest, GuidancePreservesDiscoveryBudgetReason) {
   using namespace std::chrono_literals;
   auto node = makeNode("guidance_budget_reason", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2"),
-       rclcpp::Parameter("lattice_time_budget_s", 1e-9),
+      {rclcpp::Parameter("lattice_time_budget_s", 1e-9),
        rclcpp::Parameter("fleet.enabled", false)});
   PlannerNodeTestPeer::observeFloor(*node, -1, 4, -1.5, 1.5);
   PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
@@ -2759,8 +2172,7 @@ TEST_F(PlannerNodeTest, GuidancePreservesDiscoveryBudgetReason) {
 }
 
 TEST_F(PlannerNodeTest, StaleStatusCannotBlockTarget) {
-  auto node = makeNode("guidance_status", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2")});
+  auto node = makeNode("guidance_status");
   mgg_msgs::msg::GlobalGuidance published;
   PlannerNodeTestPeer::guidanceMode(*node, "new-session", published);
   ASSERT_NE(published.sequence_id, 0u);
@@ -2788,7 +2200,7 @@ TEST_F(PlannerNodeTest, CriticalInputsSurviveAllPlannerExecutorThreadsBlocked) {
   auto blocker = PlannerNodeTestPeer::blockingService(*node, entered, release);
   auto caller = std::make_shared<rclcpp::Node>("critical_input_caller");
   auto busy = caller->create_client<std_srvs::srv::Trigger>("busy_planner");
-  auto plan = caller->create_client<mgg_msgs::srv::PlannerSrv>("mggplanner");
+  auto plan = caller->create_client<mgg_msgs::srv::PlanObjective>("plan_objective");
   auto cancel = caller->create_client<std_srvs::srv::Trigger>("cancel_planning");
   auto odom = caller->create_publisher<nav_msgs::msg::Odometry>("odometry", 10);
   auto heartbeat = caller->create_publisher<mgg_msgs::msg::MappingSnapshot>(
@@ -2810,7 +2222,13 @@ TEST_F(PlannerNodeTest, CriticalInputsSurviveAllPlannerExecutorThreadsBlocked) {
     ~QueryHold() { map.hold_until_cancel = false; }
   } query_hold(*map);  // releases on every exit, including an assertion failure
   map->slow = true;
-  auto first = plan->async_send_request(std::make_shared<mgg_msgs::srv::PlannerSrv::Request>());
+  auto goal = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
+  goal->objective = goal->NAVIGATE;
+  goal->component_id = product.request().component_id;
+  goal->map_epoch = product.request().epoch;
+  goal->goal.position.x = 2;
+  goal->goal.orientation.w = 1;
+  auto first = plan->async_send_request(goal);
   const auto planning_by = std::chrono::steady_clock::now() + 2s;
   while (!map->entered && std::chrono::steady_clock::now() < planning_by) std::this_thread::sleep_for(1ms);
   EXPECT_TRUE(map->entered);
@@ -2849,7 +2267,7 @@ TEST_F(PlannerNodeTest, CriticalInputsSurviveAllPlannerExecutorThreadsBlocked) {
   if (first.wait_for(0ms) == std::future_status::ready) {
     const auto response = first.get();
     EXPECT_TRUE(response->path.empty());
-    EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::CANCELLED);
+    EXPECT_EQ(response->status, mgg_msgs::srv::PlanObjective::Response::BLOCKED);
   }
   const double cancel_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - cancel_start).count();
@@ -2889,7 +2307,7 @@ TEST_F(PlannerNodeTest, GeneralCancelEventuallyClearsStateAfterBackgroundLock) {
   EXPECT_TRUE(PlannerNodeTestPeer::explorationCleared(*node));
 }
 
-TEST_F(PlannerNodeTest, NavigateProbePreservesExplorationTargetAndRepositioning) {
+TEST_F(PlannerNodeTest, NavigateProbePreservesExplorationTarget) {
   auto node = makeNode("probe_preserves_target");
   PlannerNodeTestPeer::observeFloor(*node, -1.5, 4, -1.5, 1.5);
   PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
@@ -2907,7 +2325,6 @@ TEST_F(PlannerNodeTest, NavigateProbePreservesExplorationTargetAndRepositioning)
   const auto after = PlannerNodeTestPeer::explorationTarget(*node);
   ASSERT_TRUE(after);
   EXPECT_TRUE(after->isApprox(*target));
-  EXPECT_TRUE(PlannerNodeTestPeer::repositioningOngoing(*node));
   PlannerNodeTestPeer::cancel(*node);
   PlannerNodeTestPeer::applyPendingCancel(*node);
   EXPECT_TRUE(PlannerNodeTestPeer::explorationCleared(*node));
@@ -2922,60 +2339,14 @@ TEST_F(PlannerNodeTest, TargetSetImmediatelyAfterCancelSurvivesDeferredClear) {
   const auto target = PlannerNodeTestPeer::explorationTarget(*node);
   ASSERT_TRUE(target);
   EXPECT_TRUE(target->isApprox(Eigen::Vector3d(-10, 0, 0)));
-  EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
 }
 
-TEST_F(PlannerNodeTest, NavigateProbePreemptsExplorationWithoutLosingTargetBias) {
-  auto node = makeNode("probe_preempts_exploration");
-  auto provider = std::make_unique<SlowPlanningMap>();
-  auto* slow = provider.get();
-  PlannerNodeTestPeer::useSceneMap(*node, std::move(provider));
-  PlannerNodeTestPeer::observeFloor(*node, -2.5, 2.5, -2.5, 2.5);
-  PlannerNodeTestPeer::setLattice(*node, {-2, -2}, {2, 2});
-  PlannerNodeTestPeer::seeAllRound(*node);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  PlannerNodeTestPeer::requestExplorationTarget(*node, true, {-10, 0, 0});
-  slow->slow = true;
-  auto interrupted = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  auto work = std::async(std::launch::async, [&] {
-    PlannerNodeTestPeer::plan(*node, interrupted);
-  });
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!slow->entered && std::chrono::steady_clock::now() < deadline)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  EXPECT_TRUE(slow->entered);
-  slow->slow = false;
-  auto request = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
-  request->objective = mgg_msgs::srv::PlanObjective::Request::NAVIGATE;
-  request->goal.position.x = 1;
-  request->goal.position.z = 0.075;
-  request->goal.orientation.w = 1;
-  auto response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
-  auto probe = std::async(std::launch::async, [&] {
-    PlannerNodeTestPeer::objective(*node, request, response);
-  });
-  EXPECT_EQ(work.wait_for(std::chrono::milliseconds(200)), std::future_status::ready);
-  work.get();
-  probe.get();
-  EXPECT_EQ(interrupted->status, mgg_msgs::srv::PlannerSrv::Response::CANCELLED);
-  EXPECT_TRUE(interrupted->path.empty());
-  EXPECT_EQ(response->status, mgg_msgs::srv::PlanObjective::Response::SUCCEEDED);
-  const auto target = PlannerNodeTestPeer::explorationTarget(*node);
-  EXPECT_TRUE(target);
-  if (target) EXPECT_TRUE(target->isApprox(Eigen::Vector3d(-10, 0, 0)));
-  auto next = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, next);
-  ASSERT_FALSE(next->path.empty());
-  EXPECT_LT(next->path.back().position.x, -1.0) << "the retained target must bias exploration west";
-}
-
-TEST_F(PlannerNodeTest, TransformOnlyChangeMovesTheGraphAndWithdrawsLiftedTargets) {
+TEST_F(PlannerNodeTest, TransformOnlyChangeMovesTheGraph) {
   // mapvalid m8 reset both graphs on a transform-only change, so that
   // nothing placed with the old component_from_navigation was used with
   // the new one. The same map placed anew is not another map: the graph
   // moves with it (mgg-flown), keeping its place in the map its edges were
-  // checked against. Lifted targets, placed by peers' transforms and
-  // anchored on vertices that moved, are withdrawn and placed again.
+  // checked against.
   auto node = makeNode("transform_follow");
   MolaFloorProduct product(-1, 4, -1, 1);
   auto provider = product.serve();
@@ -2986,7 +2357,6 @@ TEST_F(PlannerNodeTest, TransformOnlyChangeMovesTheGraphAndWithdrawsLiftedTarget
   const int vertices = PlannerNodeTestPeer::globalVertices(*node);
   ASSERT_GT(vertices, 0);
   const mgg::StateVec home = PlannerNodeTestPeer::globalVertexState(*node, 0);
-  PlannerNodeTestPeer::retainOldLiftedTarget(*node);
   auto moved = product.request();
   moved.component_from_navigation.translation().x() = 1;
   map->requestSnapshot(moved);
@@ -2995,7 +2365,6 @@ TEST_F(PlannerNodeTest, TransformOnlyChangeMovesTheGraphAndWithdrawsLiftedTarget
          std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
   ASSERT_TRUE(map->activeRequest());
   PlannerNodeTestPeer::refresh(*node);
-  EXPECT_FALSE(PlannerNodeTestPeer::hasLiftedTargets(*node));
   EXPECT_EQ(PlannerNodeTestPeer::globalVertices(*node), vertices);
   // p_component = T_old p_old = T_new p_new: one metre back in x.
   const mgg::StateVec followed = PlannerNodeTestPeer::globalVertexState(*node, 0);
@@ -3021,31 +2390,6 @@ TEST_F(PlannerNodeTest, FootprintGroundSupportUsesBodyCenterOffset) {
   PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, M_PI / 2, 2);
   EXPECT_EQ(map->getGroundRayStatus({1, 0.25, 0.4}, {1, 0.25, -0.4}, false, hit), mgg::VoxelStatus::kOccupied);
   EXPECT_NE(map->getGroundRayStatus({1.25, 0, 0.4}, {1.25, 0, -0.4}, false, hit), mgg::VoxelStatus::kOccupied);
-}
-
-TEST_F(PlannerNodeTest, FinalCancellationDoesNotCommitObservationStateOrPublishPath) {
-  auto node = makeNode("cancel_at_commit");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  MolaFloorProduct product(-1, 4, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::setMinObservedGround(*node, 0.75);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  int published = 0;
-  auto subscriber = node->create_subscription<nav_msgs::msg::Path>(
-      "best_path", rclcpp::QoS(1).transient_local(),
-      [&](nav_msgs::msg::Path::ConstSharedPtr) { ++published; });
-  ASSERT_TRUE(PlannerNodeTestPeer::acquiring(*node));
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  EXPECT_THROW(PlannerNodeTestPeer::prepareUntilFinalCancellation(*node, response),
-               mgg::PlanningInterrupted);
-  ASSERT_FALSE(response->path.empty()) << "the cancellation must land after path computation";
-  EXPECT_TRUE(PlannerNodeTestPeer::acquiring(*node)) << "unsent computation must not finish bootstrap";
-  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-  while (std::chrono::steady_clock::now() < end) {
-    rclcpp::spin_some(node);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  EXPECT_EQ(published, 0);
 }
 
 TEST_F(PlannerNodeTest, LatestOdometryIngestedDuringFiveSecondPlannerCall) {
@@ -3076,119 +2420,10 @@ TEST_F(PlannerNodeTest, LatestOdometryIngestedDuringFiveSecondPlannerCall) {
   EXPECT_EQ(PlannerNodeTestPeer::drainLatestX(*node), 2);
 }
 
-TEST_F(PlannerNodeTest, CancellationInterruptsSlowPlanWithoutReturningPath) {
-  auto node = makeNode("cancel_slow_plan");
-  int published = 0;
-  auto subscriber = node->create_subscription<nav_msgs::msg::Path>(
-      "best_path", rclcpp::QoS(1).transient_local(),
-      [&](nav_msgs::msg::Path::ConstSharedPtr) { ++published; });
-  auto map = std::make_unique<SlowPlanningMap>();
-  auto* slow = map.get();
-  PlannerNodeTestPeer::useSceneMap(*node, std::move(map));
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  slow->slow = true;
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  auto work = std::async(std::launch::async, [&] { PlannerNodeTestPeer::plan(*node, response); });
-  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!slow->entered && std::chrono::steady_clock::now() < limit)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  EXPECT_TRUE(slow->entered);
-  const auto start = std::chrono::steady_clock::now();
-  PlannerNodeTestPeer::cancel(*node);
-  EXPECT_EQ(work.wait_for(std::chrono::milliseconds(200)), std::future_status::ready);
-  work.get();
-  EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), 0.2);
-  RecordProperty("interruption_ms", std::to_string(
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()));
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::CANCELLED);
-  const auto receive_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-  while (std::chrono::steady_clock::now() < receive_until) {
-    rclcpp::spin_some(node);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  EXPECT_EQ(published, 0) << "superseded work must not publish even a latched path";
-}
-
-// Exercise the public endpoint: a delayed PCI stop must not share the
-// generation that supersedes operator objectives.
-TEST_F(PlannerNodeTest, ExplorationCancelInterruptsOnlyExplorationRequests) {
+TEST_F(PlannerNodeTest, NewObjectiveSupersedesSlowObjectiveAndUsesNewestPose) {
   using Service = mgg_msgs::srv::PlanObjective;
-  for (int kind : std::vector<int>{-1, Service::Request::NAVIGATE, Service::Request::RETURN_HOME}) {
-    SCOPED_TRACE(kind);
-    auto node = makeNode("scoped_cancel");
-    int published = 0;
-    auto subscriber = node->create_subscription<nav_msgs::msg::Path>(
-        "best_path", rclcpp::QoS(1).transient_local(),
-        [&](nav_msgs::msg::Path::ConstSharedPtr) { ++published; });
-    auto provider = std::make_unique<SlowPlanningMap>();
-    auto* slow = provider.get();
-    PlannerNodeTestPeer::useSceneMap(*node, std::move(provider));
-    PlannerNodeTestPeer::observeFloor(*node, -1.5, 4, -1.5, 1.5);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.5, 0, 2);
-    auto client = node->create_client<std_srvs::srv::Trigger>("cancel_exploration_planning");
-    const bool available = client->wait_for_service(std::chrono::milliseconds(300));
-    EXPECT_TRUE(available) << "PCI requires a distinct exploration-only cancel service";
-    slow->slow = true;
-    auto plan = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    auto request = std::make_shared<Service::Request>();
-    request->objective = kind == -1 ? Service::Request::NAVIGATE : kind;
-    request->goal.position.x = 1.5;
-    request->goal.position.z = 0.075;
-    request->goal.orientation.w = 1;
-    auto objective = std::make_shared<Service::Response>();
-    auto work = std::async(std::launch::async, [&] {
-      if (kind == -1) PlannerNodeTestPeer::plan(*node, plan);
-      else PlannerNodeTestPeer::objective(*node, request, objective);
-    });
-    const auto entered_by = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!slow->entered && std::chrono::steady_clock::now() < entered_by)
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    EXPECT_TRUE(slow->entered);
-    rclcpp::executors::SingleThreadedExecutor critical;
-    PlannerNodeTestPeer::addCriticalGroups(*node, critical);
-    std::thread critical_thread([&] { critical.spin(); });
-    const auto cancel_started = std::chrono::steady_clock::now();
-    if (available) {
-      auto answer = client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
-      EXPECT_EQ(rclcpp::spin_until_future_complete(node, answer, std::chrono::seconds(1)),
-                rclcpp::FutureReturnCode::SUCCESS);
-      if (answer.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-        EXPECT_TRUE(answer.get()->success);
-      if (kind == -1)
-        EXPECT_EQ(work.wait_for(std::chrono::milliseconds(200)), std::future_status::ready);
-    }
-    critical.cancel();
-    critical_thread.join();
-    slow->slow = false;
-    work.get();
-    if (kind == -1) {
-      const double elapsed_ms = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - cancel_started).count();
-      EXPECT_LT(elapsed_ms, 200.0);
-      RecordProperty("exploration_cancel_ms", std::to_string(elapsed_ms));
-      EXPECT_TRUE(plan->path.empty());
-      EXPECT_EQ(plan->status, mgg_msgs::srv::PlannerSrv::Response::CANCELLED);
-      const auto receive_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-      while (std::chrono::steady_clock::now() < receive_until) {
-        rclcpp::spin_some(node);
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      }
-      EXPECT_EQ(published, 0);
-    } else {
-      EXPECT_EQ(objective->status, Service::Response::SUCCEEDED) << objective->reason;
-      EXPECT_FALSE(objective->path.empty());
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, NewObjectiveSupersedesSlowPlanAndUsesNewestPose) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  for (bool old_objective : {false, true})
   for (auto kind : {Service::Request::NAVIGATE, Service::Request::RETURN_HOME}) {
-  SCOPED_TRACE(std::to_string(kind) + (old_objective ? " supersedes objective" : " supersedes plan"));
+  SCOPED_TRACE(std::to_string(kind));
   auto node = makeNode("preempt_slow_plan");
   auto provider = std::make_unique<SlowPlanningMap>();
   auto* slow = provider.get();
@@ -3196,7 +2431,6 @@ TEST_F(PlannerNodeTest, NewObjectiveSupersedesSlowPlanAndUsesNewestPose) {
   PlannerNodeTestPeer::observeFloor(*node, -1.5, 4, -1.5, 1.5);
   PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
   slow->slow = true;
-  auto old_response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
   auto old_goal = std::make_shared<Service::Request>();
   old_goal->objective = Service::Request::NAVIGATE;
   old_goal->goal.position.x = 2.5;
@@ -3204,8 +2438,7 @@ TEST_F(PlannerNodeTest, NewObjectiveSupersedesSlowPlanAndUsesNewestPose) {
   old_goal->goal.orientation.w = 1;
   auto old_goal_response = std::make_shared<Service::Response>();
   auto old_work = std::async(std::launch::async, [&] {
-    if (old_objective) PlannerNodeTestPeer::objective(*node, old_goal, old_goal_response);
-    else PlannerNodeTestPeer::plan(*node, old_response);
+    PlannerNodeTestPeer::objective(*node, old_goal, old_goal_response);
   });
   const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (!slow->entered && std::chrono::steady_clock::now() < limit)
@@ -3223,7 +2456,6 @@ TEST_F(PlannerNodeTest, NewObjectiveSupersedesSlowPlanAndUsesNewestPose) {
   EXPECT_EQ(old_work.wait_for(std::chrono::milliseconds(200)), std::future_status::ready);
   old_work.get();
   objective.get();
-  EXPECT_TRUE(old_response->path.empty());
   EXPECT_TRUE(old_goal_response->path.empty());
   ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
   ASSERT_FALSE(response->path.empty());
@@ -3300,308 +2532,6 @@ TEST_F(PlannerNodeTest, IncompatibleAuthorityInterruptsPlanButRefinementKeepsPre
   }
 }
 
-TEST_F(PlannerNodeTest, EmptyAndSparseBootstrapRetriesWhenFirstObservationsArrive) {
-  for (bool sparse : {false, true}) for (bool toward : {false, true}) {
-    SCOPED_TRACE(std::string(sparse ? "sparse" : "empty") + (toward ? " toward" : " explore"));
-    auto node = makeNode("bootstrap_observations");
-    // Sparse ground is beyond home; the empty product has no voxels at all.
-    MolaFloorProduct initial(sparse ? 2.0 : 2.0, sparse ? 3.0 : -2.0, -1, 1);
-    auto provider = initial.serve();
-    auto* map = provider.get();
-    PlannerNodeTestPeer::useMolaMap(*node, std::move(provider));
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-    PlannerNodeTestPeer::setMinObservedGround(*node, 0.0);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-    if (toward) PlannerNodeTestPeer::toward(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    EXPECT_EQ(response->status, PlannerNode::kStatusNotReady);
-    EXPECT_TRUE(PlannerNodeTestPeer::acquiring(*node));
-    // The first parked keyframe observes adjacent floor but retains the
-    // sensor's blind spot under the physical footprint.
-    MolaFloorProduct observed(-1, 4, -1, 1, {},
-        {{-1, -1, -1}, {-1, 0, -1}, {0, -1, -1}, {0, 0, -1}});
-    const auto revision = map->activeGeneration();
-    initial.publishFrom(observed);
-    map->requestSnapshot(initial.request());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (map->activeGeneration() == revision && std::chrono::steady_clock::now() < deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_GT(map->activeGeneration(), revision) << map->lastError();
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response); // no new pose or operator action
-    EXPECT_FALSE(response->path.empty());
-    EXPECT_FALSE(PlannerNodeTestPeer::acquiring(*node));
-
-    PlannerNodeTestPeer::retainOldLiftedSlot(*node);
-    MolaFloorProduct reset(2, -2, -1, 1, {}, {}, 2);
-    initial.publishFrom(reset);
-    map->requestSnapshot(reset.request());
-    const auto reset_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while ((!map->activeRequest() || map->activeRequest()->epoch != 2) &&
-           std::chrono::steady_clock::now() < reset_deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_TRUE(map->activeRequest());
-    ASSERT_EQ(map->activeRequest()->epoch, 2u);
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    EXPECT_EQ(response->status, PlannerNode::kStatusNotReady);
-    EXPECT_TRUE(PlannerNodeTestPeer::acquiring(*node));
-
-    EXPECT_FALSE(PlannerNodeTestPeer::hasLiftedSlots(*node));
-
-    MolaFloorProduct reset_observed(-1, 4, -1, 1, {},
-        {{-1, -1, -1}, {-1, 0, -1}, {0, -1, -1}, {0, 0, -1}}, 2);
-    const auto reset_revision = map->activeGeneration();
-    initial.publishFrom(reset_observed);
-    map->requestSnapshot(reset_observed.request());
-    const auto observed_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (map->activeGeneration() == reset_revision &&
-           std::chrono::steady_clock::now() < observed_deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_GT(map->activeGeneration(), reset_revision);
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_FALSE(response->path.empty());
-    EXPECT_FALSE(PlannerNodeTestPeer::acquiring(*node));
-  }
-}
-
-TEST_F(PlannerNodeTest, EmptyAndSparseBootstrapWithDeployedObservedGroundGate) {
-  for (bool sparse : {false, true}) for (bool toward : {false, true}) {
-    SCOPED_TRACE(std::string(sparse ? "sparse" : "empty") + (toward ? " toward" : " explore"));
-    auto node = makeNode("bootstrap_observations");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    // Sparse ground is beyond home; the empty product has no voxels at all.
-    MolaFloorProduct initial(sparse ? 2.0 : 2.0, sparse ? 3.0 : -2.0, -1, 1);
-    auto provider = initial.serve();
-    auto* map = provider.get();
-    PlannerNodeTestPeer::useMolaMap(*node, std::move(provider));
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-    PlannerNodeTestPeer::setMinObservedGround(*node, 0.75);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-    if (toward) PlannerNodeTestPeer::toward(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    EXPECT_EQ(response->status, PlannerNode::kStatusNotReady);
-    EXPECT_TRUE(PlannerNodeTestPeer::acquiring(*node));
-    // The first parked keyframe observes adjacent floor but retains the
-    // sensor's blind spot under the physical footprint.
-    MolaFloorProduct observed(-1, 4, -1, 1, {},
-        {{-1, -1, -1}, {-1, 0, -1}, {0, -1, -1}, {0, 0, -1}});
-    const auto revision = map->activeGeneration();
-    initial.publishFrom(observed);
-    map->requestSnapshot(initial.request());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (map->activeGeneration() == revision && std::chrono::steady_clock::now() < deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_GT(map->activeGeneration(), revision) << map->lastError();
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response); // no new pose or operator action
-    EXPECT_FALSE(response->path.empty());
-    EXPECT_FALSE(PlannerNodeTestPeer::acquiring(*node));
-
-    PlannerNodeTestPeer::retainOldLiftedSlot(*node);
-    MolaFloorProduct reset(2, -2, -1, 1, {}, {}, 2);
-    initial.publishFrom(reset);
-    map->requestSnapshot(reset.request());
-    const auto reset_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while ((!map->activeRequest() || map->activeRequest()->epoch != 2) &&
-           std::chrono::steady_clock::now() < reset_deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_TRUE(map->activeRequest());
-    ASSERT_EQ(map->activeRequest()->epoch, 2u);
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    EXPECT_EQ(response->status, PlannerNode::kStatusNotReady);
-    EXPECT_TRUE(PlannerNodeTestPeer::acquiring(*node));
-
-    EXPECT_FALSE(PlannerNodeTestPeer::hasLiftedSlots(*node));
-
-    MolaFloorProduct reset_observed(-1, 4, -1, 1, {},
-        {{-1, -1, -1}, {-1, 0, -1}, {0, -1, -1}, {0, 0, -1}}, 2);
-    const auto reset_revision = map->activeGeneration();
-    initial.publishFrom(reset_observed);
-    map->requestSnapshot(reset_observed.request());
-    const auto observed_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (map->activeGeneration() == reset_revision &&
-           std::chrono::steady_clock::now() < observed_deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_GT(map->activeGeneration(), reset_revision);
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_FALSE(response->path.empty());
-    EXPECT_FALSE(PlannerNodeTestPeer::acquiring(*node));
-  }
-}
-
-TEST_F(PlannerNodeTest, ExplorationReturnsTheWholeLatticePath) {
-  auto node = makeNode("explore_whole");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  // Starts at the robot, ends at a lattice leaf looking into unknown space:
-  // the whole path, not a stub of it.
-  EXPECT_LT(std::hypot(response->path.front().position.x,
-                       response->path.front().position.y),
-            0.30);
-  EXPECT_GE(std::hypot(response->path.back().position.x,
-                       response->path.back().position.y),
-            1.0);
-  EXPECT_NEAR(pathLength(response->path),
-              std::hypot(response->path.back().position.x,
-                         response->path.back().position.y),
-              1.0);
-  // Resampled at path_interpolation_distance: a controller sees a dense
-  // path, not lattice corners.
-  EXPECT_LE(maxStep(response->path), 0.25);
-  // The accepted path joined the global graph (rrg.cpp:4538).
-  EXPECT_GT(PlannerNodeTestPeer::globalVertices(*node), 2);
-
-  // A second cycle plans afresh: it is answered from a new lattice, not by
-  // the previous path handed back again.
-  const auto first = response->path;
-  PlannerNodeTestPeer::acceptOdometry(*node, first.back().position.x,
-                                      first.back().position.y, 2.0);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_LT(std::hypot(response->path.front().position.x - first.back().position.x,
-                       response->path.front().position.y - first.back().position.y),
-            0.30);
-}
-
-TEST_F(PlannerNodeTest, ExplorationFinalTerrainCertificationUsesRequestDeadline) {
-  auto node = makeNode("explore_final_terrain_budget");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  bool final_phase_reached = false;
-  bool deadline_active = false;
-  mgg::PlanningCancellationScope instrument([&] {
-    if (!final_phase_reached && !response->path.empty()) {
-      final_phase_reached = true;
-      deadline_active = PlannerNodeTestPeer::requestDeadlineActive(*node);
-      PlannerNodeTestPeer::expireRequestDeadline(*node);
-    }
-    return false;
-  });
-  // Exercise the implementation's own DeadlineScope with a checkpoint probe;
-  // the public exploration handler installs its independent authority fence.
-  PlannerNodeTestPeer::planImpl(*node, response);
-  ASSERT_TRUE(final_phase_reached);
-  EXPECT_TRUE(deadline_active);
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, PlannerNode::kStatusNotReady);
-}
-
-TEST_F(PlannerNodeTest, ExplorationDeadlineExpiryKeepsNoEscapeOfAnUnsentPath) {
-  // review r1, P2: the corridor's path would be remembered with its reverse
-  // exit before final certification; expiring there sends nothing, so
-  // nothing may be remembered either.
-  MolaFloorProduct map(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("explore_expiry_escape_memory");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, map.serve());
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  const auto memory = PlannerNodeTestPeer::reverseExitMemory(*node);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  bool final_phase_reached = false;
-  std::size_t remembered = 0;
-  mgg::PlanningCancellationScope instrument([&] {
-    if (!final_phase_reached && !response->path.empty()) {
-      final_phase_reached = true;
-      remembered = PlannerNodeTestPeer::storedReversePoses(*node);
-      PlannerNodeTestPeer::expireRequestDeadline(*node);
-    }
-    return false;
-  });
-  PlannerNodeTestPeer::planImpl(*node, response);
-  ASSERT_TRUE(final_phase_reached);
-  EXPECT_GT(remembered, 1u);  // the escape was retained for the path
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, PlannerNode::kStatusNotReady);
-  EXPECT_TRUE(PlannerNodeTestPeer::reverseExitMemory(*node) == memory);
-}
-
-TEST_F(PlannerNodeTest, FullyMappedGroundFixtureCompletesWithoutAnExplorationSpin) {
-  MolaFloorProduct mapped(-5, 8, -5, 5);
-  auto node = makeNode("fully_mapped_no_spin");
-  PlannerNodeTestPeer::useMolaMap(*node, mapped.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {-1, -1}, {3, 1});
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  ASSERT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-      PlannerNodeTestPeer::drivingState(*node, 0, 0, 0)));
-  for (int request = 0; request < 3; ++request) {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    EXPECT_EQ(response->status, PlannerNode::kStatusComplete);
-    EXPECT_TRUE(PlannerNodeTestPeer::localGainVertices(*node).empty());
-  }
-}
-
-TEST_F(PlannerNodeTest, FullyMappedRoomWithoutTurnSpaceDoesNotLoop) {
-  MolaFloorProduct mapped(-5, 8, -5, 5,
-      {{-5, 8, -0.6, -0.4}, {-5, 8, 0.4, 0.6}});
-  auto node = makeNode("mapped_roomless_no_spin");
-  PlannerNodeTestPeer::useMolaMap(*node, mapped.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {-1, -1}, {3, 1});
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-      PlannerNodeTestPeer::drivingState(*node, 0, 0, 0)));
-  for (int request = 0; request < 3; ++request) {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    EXPECT_EQ(response->status, PlannerNode::kStatusComplete);
-    EXPECT_TRUE(PlannerNodeTestPeer::localGainVertices(*node).empty());
-  }
-}
-
-TEST_F(PlannerNodeTest, MappedRoomWithoutTurnSpaceStillTakesAStraightGlobalRoute) {
-  MolaFloorProduct mapped(-5, 8, -5, 5,
-      {{-5, 4, -0.6, -0.4}, {-5, 4, 0.4, 0.6}});
-  auto node = makeNode("mapped_roomless_route");
-  PlannerNodeTestPeer::useMolaMap(*node, mapped.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {-1, -1}, {2, 1});
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  const int door = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{2, 0}, {4, 0}, {6, 0}});
-  PlannerNodeTestPeer::setFrontierOwner(*node, door, 2);
-  PlannerNodeTestPeer::setReportedUnknown(*node, door, 1000);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-      PlannerNodeTestPeer::drivingState(*node, 0, 0, 0)));
-  for (int request = 0; request < 3; ++request) {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_FALSE(response->path.empty());
-    EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    EXPECT_GT(response->path.back().position.x, 5);
-    EXPECT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  }
-}
-
 TEST_F(PlannerNodeTest, GroundRoomAndCorridorPlanTiming) {
   for (bool corridor : {false, true}) {
     std::vector<std::array<double, 4>> walls = corridor
@@ -3614,20 +2544,8 @@ TEST_F(PlannerNodeTest, GroundRoomAndCorridorPlanTiming) {
           for (int z = 0; z < 4; ++z) unknown.push_back({x, y, z});
     }
     MolaFloorProduct product(-6, corridor ? 20 : 7, -6, 6, walls, unknown);
-    if (std::getenv("MGG_GAIN_MODEL_BENCH")) {
-      compareGainModelRequests(corridor ? "corridor_grid" : "room_door_grid",
-          [&](int index) {
-            auto node = makeNode("gain_service_" + std::to_string(index));
-            PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-            PlannerNodeTestPeer::useBistroScoutGain(*node);
-            PlannerNodeTestPeer::setLattice(*node, {-1, -2}, {corridor ? 1.5 : 6.5, 2});
-            PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-            return node;
-          });
-    }
     for (int iteration = 0; iteration < 5; ++iteration) {
       std::vector<std::tuple<int, int, int, int, bool, double>> pruned_evidence;
-      std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response> pruned_response;
       for (bool full_scan : {false, true}) {
         // The unpruned reference is a diagnostic mode, ~4x the room's gain
         // work: keep mgg-astar's 0.5 s request budget for the production
@@ -3642,25 +2560,21 @@ TEST_F(PlannerNodeTest, GroundRoomAndCorridorPlanTiming) {
         PlannerNodeTestPeer::setGroundGainFullScan(*node, full_scan);
         PlannerNodeTestPeer::setLattice(*node, {-1, -2}, {corridor ? 1.5 : 6.5, 2});
         PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-        auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
         const auto start = std::chrono::steady_clock::now();
-        PlannerNodeTestPeer::plan(*node, response);
+        PlannerNodeTestPeer::buildLocalGraph(*node);
         const double elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         std::cout << "PLAN_TIMING " << (corridor ? "corridor" : "room")
                   << " mode=" << (full_scan ? "full" : "pruned")
-                  << " iteration=" << iteration << " total_ms=" << elapsed
-                  << " path_poses=" << response->path.size() << '\n';
+                  << " iteration=" << iteration << " total_ms=" << elapsed << '\n';
         if (!full_scan) {
           pruned_evidence = PlannerNodeTestPeer::localGainEvidence(*node);
-          pruned_response = response;
+          EXPECT_FALSE(pruned_evidence.empty());
           if (iteration == 0 && std::getenv("MGG_GAIN_MODEL_BENCH"))
             PlannerNodeTestPeer::benchmarkLocalGain(*node,
                 corridor ? "corridor_grid" : "room_door_grid");
         } else {
           EXPECT_EQ(pruned_evidence, PlannerNodeTestPeer::localGainEvidence(*node));
-          EXPECT_EQ(pruned_response->path, response->path);
-          EXPECT_EQ(pruned_response->status, response->status);
         }
       }
     }
@@ -3672,18 +2586,6 @@ TEST_F(PlannerNodeTest, BotmanFixtureGainModelBenchmark) {
   if (!root || !*root) GTEST_SKIP() << "captured botman fixture not supplied";
   for (const auto pose : {std::array<double, 3>{0, 0, M_PI},
                          {1.13, .07, -.08}, {-3.17, -.01, 3.10}}) {
-    const auto make_botman = [&](int index) {
-      auto node = makeNode("botman_service_" + std::to_string(index), "world", {
-          rclcpp::Parameter("map.backend", "mola_snapshot"),
-          rclcpp::Parameter("map.resolution", .1),
-          rclcpp::Parameter("map.mola.peer_root", std::string(root)),
-          rclcpp::Parameter("roadmap_rebuild.robot_id", "botman_0"),
-          rclcpp::Parameter("map.mola.snapshot_ttl_sec", 3600.0)});
-      EXPECT_TRUE(PlannerNodeTestPeer::configureBotmanGainFixture(*node, root));
-      PlannerNodeTestPeer::acceptOdometryFacing(*node, pose[0], pose[1], pose[2], 1, 0);
-      return node;
-    };
-    compareGainModelRequests("botman_x" + std::to_string(pose[0]), make_botman);
     auto node = makeNode("botman_gain_fixture", "world", {
         rclcpp::Parameter("map.backend", "mola_snapshot"),
         rclcpp::Parameter("map.resolution", .1),
@@ -3753,376 +2655,6 @@ TEST_F(PlannerNodeTest, GroundReceiverOffersOnlyTheDoorNotAnAerialCeilingFrontie
       EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
     }
   }
-}
-
-TEST_F(PlannerNodeTest, AMountedLidarStillFindsTheFrontierAhead) {
-  // Lane mgg-sensor (review r0): gain rays cast from the lidar's mount
-  // instead of the vertex (0.30 m over the floor here) must not make an
-  // explored floor with unknown space ahead look finished. Below and above
-  // the vertex, the plan goes forward, to the lattice's edge.
-  for (const double mount : {0.0, 0.45, 1.2}) {
-    SCOPED_TRACE(mount);
-    auto node = makeNode("mounted_" + std::to_string(int(mount * 100)));
-    PlannerNodeTestPeer::seeBelowHighMount(*node);
-    PlannerNodeTestPeer::setSensorMountHeight(*node, mount);
-    PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_GE(std::hypot(response->path.back().position.x,
-                         response->path.back().position.y),
-              1.0);
-  }
-}
-
-TEST_F(PlannerNodeTest, ASlopeWithNoRoomToTurnOnTheDefaultLatticeGetsNoPathNotComplete) {
-  // Review r1 (P1), the original scene, kept alongside the finer one below
-  // (review r0 of mgg-run8): the default 0.5 m lattice to x = 3. Grown
-  // outward from the robot, it holds too few vertices round some ends to
-  // fit the ground's slope there, and such an end read as unmeasured, not
-  // on the slope: it needed its turn space observed to be clear, and the
-  // fallback for when no path ends clear sent it with no way back. Where
-  // the lattice cannot measure the slope the map does (groundSlope), and an
-  // end the map puts on the slope needs a way back too. No path, retried,
-  // and not exploration complete, not even with the global planner
-  // consulted: an automatic repositioning's end needs a way back as a
-  // lattice path's does (review r1, R1-3).
-  auto node = makeNode("slope_no_way_back_default");
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::allowUnknownLatticeBody(*node);
-  PlannerNodeTestPeer::observeSparseSlope(*node, -1.5, 4.0, -1.5, 1.5, 0.2);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const mgg::StateVec root =
-      PlannerNodeTestPeer::drivingState(*node, 0.0, 0.0, 0.0);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node, root));
-  const auto diagnostic = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_NE(diagnostic.find("first refused corner"), std::string::npos)
-      << diagnostic;
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses to ("
-      << response->path.back().position.x << ", "
-      << response->path.back().position.y << ")";
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses to ("
-      << response->path.back().position.x << ", "
-      << response->path.back().position.y << ")";
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-}
-
-TEST_F(PlannerNodeTest, ASlopeWithNoRoomToTurnWithinReachGetsNoPathNotComplete) {
-  // Review r1 (P1): the robot stands on an 11 degree slope whose every
-  // turning circle holds an unobserved column: no vertex has room to turn,
-  // the root included. Every path end is admitted on the slope without its
-  // turn space observed, and none has room to turn within kDepartureMaxM
-  // back along its path. The fallback for when no path ends clear sent the
-  // best of them anyway; it must not. No path, retried, and not
-  // exploration complete, not even with the global planner consulted.
-  // The lattice is fine enough, and short enough to stay on the slope, for
-  // every end's slope to be measured: grown outward from the robot, a 0.5 m
-  // lattice on this holed slope holds three vertices.
-  auto node = makeNode("slope_no_way_back");
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::setLatticeResolution(*node, 0.25);
-  PlannerNodeTestPeer::setLattice(*node, {-1.0, -1.0}, {2.0, 1.0});
-  PlannerNodeTestPeer::allowUnknownLatticeBody(*node);
-  PlannerNodeTestPeer::observeSparseSlope(*node, -1.5, 4.0, -1.5, 1.5, 0.2);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const mgg::StateVec root =
-      PlannerNodeTestPeer::drivingState(*node, 0.0, 0.0, 0.0);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node, root));
-  for (int cycle = 0; cycle < 2; ++cycle) {
-    SCOPED_TRACE(cycle);
-    if (cycle == 1) PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty())
-        << "path of " << response->path.size() << " poses to ("
-        << response->path.back().position.x << ", "
-        << response->path.back().position.y << ")";
-    EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  }
-}
-
-TEST_F(PlannerNodeTest, ExplorationGoesTheWayTheRobotFaces) {
-  // Run 6: a path back the way the robot came kept about 20 % of its score,
-  // measured from the last path sent, and robots turned back into an
-  // explored hangar. Paths are now measured from the robot's heading. Here
-  // the floor and the lattice are the same all round the robot and its
-  // lidar sees all round: whichever way it faces, it goes on that way, also
-  // right after a path the other way. Toward an exploration target, the
-  // target's bearing wins over the heading.
-  auto node = makeNode("heading_reference");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setTour(*node, false, 0.0);  // isolate heading selection
-  PlannerNodeTestPeer::observeFloor(*node, -2.5, 2.5, -2.5, 2.5);
-  PlannerNodeTestPeer::setLattice(*node, {-2.0, -2.0}, {2.0, 2.0});
-  PlannerNodeTestPeer::seeAllRound(*node);
-  int stamp = 1;
-  const auto plan_facing = [&](double yaw) {
-    auto msg = std::make_shared<nav_msgs::msg::Odometry>();
-    msg->header.stamp.sec = stamp++;
-    msg->pose.pose.position.z = 0.075;
-    msg->pose.pose.orientation.z = std::sin(yaw / 2.0);
-    msg->pose.pose.orientation.w = std::cos(yaw / 2.0);
-    PlannerNodeTestPeer::acceptOdometry(*node, msg);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    return response->path.empty()
-               ? Eigen::Vector2d(0.0, 0.0)
-               : Eigen::Vector2d(response->path.back().position.x,
-                                 response->path.back().position.y);
-  };
-  for (const double yaw : {0.0, M_PI, M_PI / 2.0, -M_PI / 2.0}) {
-    SCOPED_TRACE(yaw);
-    const Eigen::Vector2d end = plan_facing(yaw);
-    const Eigen::Vector2d ahead(std::cos(yaw), std::sin(yaw));
-    EXPECT_GT(end.dot(ahead), 1.0) << end.transpose();
-  }
-  // Facing east, with a target to the west.
-  PlannerNodeTestPeer::setExplorationTarget(*node,
-                                            Eigen::Vector3d(-10.0, 0.0, 0.0));
-  EXPECT_LT(plan_facing(0.0).x(), -1.0);
-}
-
-TEST_F(PlannerNodeTest, TheTurnBackHysteresisFollowsThePathActuallySent) {
-  // Review r0, M-1: the hysteresis recorded the lattice candidate before it
-  // could be dropped as going nowhere or handed over to a global route. The
-  // robot faces +x with an exploration target far to the west: the best
-  // lattice path goes east, back from the target's bearing.
-  const auto scene = [](const std::string& name) {
-    auto node = makeNode(name);
-    PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    PlannerNodeTestPeer::requestExplorationTarget(*node, true, {-10.0, 0.0, 0.0});
-    return node;
-  };
-  const auto plan = [](PlannerNode& node) {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(node, response);
-    return response;
-  };
-  {
-    SCOPED_TRACE("sent");
-    auto node = scene("hysteresis_sent");
-    const auto response = plan(*node);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_GT(response->path.back().position.x, 0.5);
-    EXPECT_TRUE(PlannerNodeTestPeer::lastTurnedBack(*node));
-    // A new target, or an objective, supersedes it.
-    PlannerNodeTestPeer::requestExplorationTarget(*node, true, {10.0, 0.0, 0.0});
-    EXPECT_FALSE(PlannerNodeTestPeer::lastTurnedBack(*node));
-    plan(*node);
-    PlannerNodeTestPeer::requestExplorationTarget(*node, true, {-10.0, 0.0, 0.0});
-    plan(*node);
-    ASSERT_TRUE(PlannerNodeTestPeer::lastTurnedBack(*node));
-    auto request = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
-    request->objective = mgg_msgs::srv::PlanObjective::Request::NAVIGATE;
-    request->goal.position.x = 1.0;
-    request->goal.orientation.w = 1.0;
-    auto objective = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
-    PlannerNodeTestPeer::objective(*node, request, objective);
-    EXPECT_FALSE(PlannerNodeTestPeer::lastTurnedBack(*node));
-  }
-  {
-    SCOPED_TRACE("dropped as going nowhere");
-    auto node = scene("hysteresis_nowhere");
-    PlannerNodeTestPeer::setReachDistance(*node, 10.0);
-    const auto response = plan(*node);
-    EXPECT_TRUE(response->path.empty());
-    EXPECT_FALSE(PlannerNodeTestPeer::lastTurnedBack(*node));
-  }
-  {
-    SCOPED_TRACE("handed over to a global route");
-    auto node = scene("hysteresis_handover");
-    PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}}, M_PI);
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    PlannerNodeTestPeer::setLowGainVoxels(*node, 1e9);
-    const auto response = plan(*node);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-    EXPECT_FALSE(PlannerNodeTestPeer::lastTurnedBack(*node));
-  }
-}
-
-TEST_F(PlannerNodeTest, APathEndingWithinTheGoalToleranceIsNoPath) {
-  // Run 5, robot_3: a 2-pose path with no gain, sent 28 times and refused
-  // each time by PCI as ending within its goal tolerance. Here every path
-  // ends within the tolerance the planner is told: no path, and the round
-  // counts towards global repositioning as one without gain does.
-  auto node = makeNode("goes_nowhere");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::setReachDistance(*node, 10.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses";
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  EXPECT_EQ(PlannerNodeTestPeer::pathsGoingNowhere(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainRounds(*node), 1);
-
-  // With the global planner due, it tries the global graph instead. That
-  // frontier is also inside the 10 m tolerance: no usable route exists
-  // here, so the answer stays retryable, not exploration complete.
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}}, M_PI);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_FALSE(PlannerNodeTestPeer::completionWithheld(*node).empty());
-}
-
-TEST_F(PlannerNodeTest, APathWithLittleGainCountsTowardsGlobalRepositioning) {
-  // Run 8, robot_3: every lattice vertex was a frontier, so rounds with a
-  // few voxels' gain never counted as low gain, and the robot lapped an
-  // explored hangar. A path scoring under low_gain_voxels is a low-gain
-  // round, and is still sent while the rounds are not due; one above it
-  // counts back.
-  auto node = makeNode("little_gain_counts");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 1e9);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  EXPECT_GE(response->path.size(), 2u);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainRounds(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainHandoffs(*node), 0);
-
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainRounds(*node), 0);
-}
-
-TEST_F(PlannerNodeTest, ALowGainPathIsHandedOverToTheGlobalPlannerWhenDue) {
-  // The low-gain rounds due, a low-gain lattice path is set aside for the
-  // global planner: with a global frontier behind the robot worth more than
-  // the threshold, it is routed there over the global graph instead. The
-  // native-grid lattice path scores 871, so a threshold of 100 voxels
-  // at unknown_voxel_gain 10 makes it low gain without excluding the frontier.
-  auto node = makeNode("low_gain_handoff");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}}, M_PI);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 100.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainHandoffs(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainRounds(*node), 0);
-}
-
-TEST_F(PlannerNodeTest, TheHandoffTakesAGlobalFrontierByItsOwnMinimumGain) {
-  // Review r0, I-1: the global frontier a low-gain path is handed over for
-  // must be worth low_gain_handoff_min_voxels (50), not low_gain_voxels,
-  // so that raising the local threshold does not reject more global
-  // alternatives. The lattice path scores 721 and the frontier behind the
-  // robot 938: with the local threshold far above both, the frontier is
-  // still taken; with the handoff minimum above it, it is not.
-  for (const bool minimum_above_frontier : {false, true}) {
-    SCOPED_TRACE(minimum_above_frontier ? "minimum above" : "default minimum");
-    auto node = makeNode(minimum_above_frontier ? "handoff_min_above"
-                                                : "handoff_min_default");
-    PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}}, M_PI);
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    PlannerNodeTestPeer::setLowGainVoxels(*node, 1e9);
-    if (minimum_above_frontier) {
-      PlannerNodeTestPeer::setLowGainHandoffMinVoxels(*node, 1e9);
-    }
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    EXPECT_EQ(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node),
-              !minimum_above_frontier);
-    EXPECT_EQ(PlannerNodeTestPeer::lowGainHandoffs(*node),
-              minimum_above_frontier ? 0 : 1);
-  }
-}
-
-TEST_F(PlannerNodeTest, ALowGainPathTowardTheTourTargetIsLeftToTheTour) {
-  // A distant target still decides; a reached target with little local
-  // gain must release the same path to the low-gain handoff.
-  auto node = makeNode("low_gain_tour");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0.0}, {1.0, 0.0}, {1.5, 0.0}, {2.0, 0.0}, {2.5, 0.0},
-              {3.0, 0.0}, {3.5, 0.0}});
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, 0.5);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  PlannerNodeTestPeer::lowGainRoundsDueAtOnce(*node);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 1e9);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainHandoffs(*node), 0);
-  EXPECT_GT(response->path.back().position.x, 0.0);
-}
-
-TEST_F(PlannerNodeTest, ALowGainPathIsKeptWhenNoGlobalFrontierIsWorthMore) {
-  // The rounds due, and the only global frontier, the one the lattice path
-  // itself leaves (678), is worth less than the handoff minimum (100 voxels
-  // at unknown_voxel_gain 10): it is not handed over for that, and the
-  // low-gain path is sent after all, not exploration complete.
-  auto node = makeNode("low_gain_kept");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 1e9);
-  PlannerNodeTestPeer::setLowGainHandoffMinVoxels(*node, 100.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainHandoffs(*node), 0);
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-}
-
-TEST_F(PlannerNodeTest, WithGainAtLeavesOnlyAPlanWithPathsPulledBackStillSendsOne) {
-  // Gain at leaves only, as deployed, and a wall across the far end of the
-  // lattice: the leaves against it are pulled back to vertices with room,
-  // which carry no gain of their own (5 paths pulled back). A path whose
-  // gain lies beyond its end goes somewhere (PathGoesNowhere, core), and
-  // the plan still sends one.
-  auto node = makeNode("pulled_back_sent");
-  PlannerNodeTestPeer::gainAtLeavesOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::observeWallAlongY(*node, -1.5, 1.5, 3.15);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_EQ(PlannerNodeTestPeer::pathsGoingNowhere(*node), 0);
-  EXPECT_GE(std::hypot(response->path.back().position.x,
-                       response->path.back().position.y),
-            1.0);
 }
 
 TEST_F(PlannerNodeTest, ReturnHomeIsTheWholeRouteOverTheGlobalGraph) {
@@ -4377,17 +2909,6 @@ double furthestX(const std::vector<geometry_msgs::msg::Pose>& path) {
   return x;
 }
 
-/// The least distance of a pose of `path` from `centre`, in the plane.
-double nearestTo(const std::vector<geometry_msgs::msg::Pose>& path,
-                 const Eigen::Vector2d& centre) {
-  double d = 1e9;
-  for (const auto& pose : path) {
-    d = std::min(d, std::hypot(pose.position.x - centre.x(),
-                               pose.position.y - centre.y()));
-  }
-  return d;
-}
-
 /// A robot on the mola_snapshot backend serving a level floor over
 /// [x0, x1] x [y0, y1].
 std::shared_ptr<PlannerNode> peerFloorNode(
@@ -4444,32 +2965,6 @@ TEST_F(PlannerNodeTest, AHomeInANoGoZoneIsUnreachableNotBlocked) {
   EXPECT_TRUE(response->path.empty());
 }
 
-TEST_F(PlannerNodeTest, LocalExplorationKeepsOutOfANoGoZoneOnEitherBackend) {
-  // Review r0, I-5: only the mola backend's map knew the zones; the cloud
-  // backend's lattice drove straight through them. The zone at x = 2.5
-  // closes the corridor: on either backend no pose of the path comes
-  // within its reach or gets past it, and without it the path goes on
-  // beyond.
-  for (const bool mola : {false, true}) {
-    SCOPED_TRACE(mola ? "mola_snapshot" : "native_scene");
-    std::unique_ptr<MolaFloorProduct> product;
-    auto node = corridorNode(mola ? "no_go_explore_mola" : "no_go_explore_cloud",
-                             mola, product);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    EXPECT_GT(furthestX(response->path), 2.0);
-
-    PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {{2.5, 0.0}});
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_LT(furthestX(response->path), 2.5)
-        << "path of " << response->path.size() << " poses";
-    EXPECT_GE(nearestTo(response->path, {2.5, 0.0}), 1.1 - 1e-6);
-  }
-}
-
 TEST_F(PlannerNodeTest, NavigateInTheLatticeKeepsOutOfANoGoZoneOnEitherBackend) {
   // Review r0, I-5: a goal inside the lattice, beyond a zone closing the
   // corridor, is refused on either backend; cleared, it is routed.
@@ -4498,203 +2993,6 @@ TEST_F(PlannerNodeTest, NavigateInTheLatticeKeepsOutOfANoGoZoneOnEitherBackend) 
               mgg_msgs::srv::PlanObjective::Response::SUCCEEDED)
         << response->reason;
   }
-}
-
-TEST_F(PlannerNodeTest, ExplorationFromInsideANoGoZoneOnlyDepartsOnEitherBackend) {
-  // Review r0, I-5 with I-3: the robot stands in the zone, west of its
-  // centre, facing east into it. It is sent a departure west that ends out
-  // of the zone; nothing goes east past where it stands.
-  for (const bool mola : {false, true}) {
-    SCOPED_TRACE(mola ? "mola_snapshot" : "native_scene");
-    std::unique_ptr<MolaFloorProduct> product;
-    auto node = corridorNode(mola ? "no_go_depart_mola" : "no_go_depart_cloud",
-                             mola, product);
-    PlannerNodeTestPeer::acceptOdometry(*node, 1.8, 0.0, 1.0);
-    PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {{2.3, 0.0}});
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    // Review r1, R1-1: a departure is sent, not an empty path.
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_LE(furthestX(response->path), 1.8 + 1e-3);
-    EXPECT_GE(std::hypot(response->path.back().position.x - 2.3,
-                         response->path.back().position.y),
-              1.1 - 1e-6);
-  }
-}
-
-TEST_F(PlannerNodeTest, AnEmptyNoGoSelectionEscapesStraightEvenOnASlope) {
-  for (const bool sloped : {false, true}) {
-    auto node = makeNode(sloped ? "slope_zone_exit" : "level_zone_exit", "world",
-        {rclcpp::Parameter("PlanningParams.no_go_radius_m", 1.0)});
-    PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-    PlannerNodeTestPeer::observeSparseSlope(*node, -1.5, 5, -1.5, 1.5,
-                                           sloped ? 0.25 : 0.0, false);
-    if (sloped) {
-      PlannerNodeTestPeer::observeWall(*node, -1.5, 5, 0.25);
-      PlannerNodeTestPeer::observeWall(*node, -1.5, 5, -0.25);
-    }
-    PlannerNodeTestPeer::setLattice(*node, {-0.25, -0.25}, {0.25, 0.25});
-    PlannerNodeTestPeer::setLatticeResolution(*node, 0.25);
-    auto odom = std::make_shared<nav_msgs::msg::Odometry>();
-    odom->header.stamp.sec = 1;
-    odom->pose.pose.position.x = 1.8;
-    odom->pose.pose.position.z = 0.075 + (sloped ? 0.45 : 0.0);
-    odom->pose.pose.orientation.w = 1;
-    PlannerNodeTestPeer::acceptOdometry(*node, odom);
-    PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {{2.3, 0}});
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_LE(response->path.back().position.x, 1.0);
-    EXPECT_GE(response->path.back().position.x, -1.2);
-    const auto& p = response->path.back().position;
-    EXPECT_EQ(PlannerNodeTestPeer::roomToTurnObserved(
-                  *node, mgg::StateVec(p.x, p.y, p.z, 0)), !sloped);
-    for (const auto& pose : response->path) {
-      EXPECT_NEAR(pose.position.y, 0, 1e-6);
-      EXPECT_LE(pose.position.x, 1.8 + 1e-6);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, ALevelZoneEscapeStillNeedsRoomToTurn) {
-  auto node = makeNode("level_zone_no_room", "world",
-      {rclcpp::Parameter("PlanningParams.no_go_radius_m", 1.0)});
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::observeFloor(*node, -4, 5, -1.5, 1.5);
-  PlannerNodeTestPeer::observeWall(*node, -4, 5, 0.25);
-  PlannerNodeTestPeer::observeWall(*node, -4, 5, -0.25);
-  PlannerNodeTestPeer::setLattice(*node, {-0.25, -0.25}, {0.25, 0.25});
-  PlannerNodeTestPeer::acceptOdometry(*node, 1.8, 0, 1);
-  PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {{2.3, 0}});
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  testing::internal::CaptureStderr();
-  PlannerNodeTestPeer::plan(*node, response);
-  const auto log = testing::internal::GetCapturedStderr();
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), 1);
-  EXPECT_NE(log.find("outside-zone endpoints refused for lack of turning room"),
-            std::string::npos) << log;
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-}
-
-TEST_F(PlannerNodeTest, AnEmptyNoGoSelectionWithNoEscapeIsRetryable) {
-  auto node = makeNode("zone_no_exit", "world",
-      {rclcpp::Parameter("PlanningParams.no_go_radius_m", 4.0)});
-  PlannerNodeTestPeer::observeFloor(*node, -5, 5, -2, 2);
-  PlannerNodeTestPeer::setLattice(*node, {-0.25, -0.25}, {0.25, 0.25});
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {{0.5, 0}});
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), 1);
-}
-
-TEST_F(PlannerNodeTest, TheNoGoReachFollowsTheRequestsBoundMode) {
-  // Review r1, R1-2: the zones' reach (radius plus half the planning box)
-  // was taken before the request's bound mode was applied, and the final
-  // check ran after the configured mode was restored, so the lattice and
-  // the check used the configured footprint, not the requested one. The
-  // robot is 0.2 m with a 0.6 m extension; a zone of 0.3 m radius stands
-  // 0.6 m beside the corridor's centre line, at (2, 0.6).
-  const Eigen::Vector2d zone(2.0, 0.6);
-  {
-    SCOPED_TRACE("configured exact, requested extended: the reach grows");
-    auto node = makeNode("no_go_bound_grow", "world",
-                         {rclcpp::Parameter("PlanningParams.no_go_radius_m", 0.3)});
-    PlannerNodeTestPeer::observeFloor(*node, -1.0, 5.0, -0.6, 0.6);
-    PlannerNodeTestPeer::setBound(*node, mgg::BoundModeType::kExactBound, 0.6);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {zone});
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::planWithBoundMode(
-        *node, mgg::BoundModeType::kExtendedBound, response);
-    // Reach 0.3 + 0.4: the centre line near x = 2 is closed.
-    EXPECT_GE(nearestTo(response->path, zone), 0.7 - 1e-6)
-        << "path to x " << furthestX(response->path);
-  }
-  {
-    SCOPED_TRACE("configured extended, requested exact: the reach shrinks");
-    auto node = makeNode("no_go_bound_shrink", "world",
-                         {rclcpp::Parameter("PlanningParams.no_go_radius_m", 0.3)});
-    // A corridor one lattice row wide: the way past is the centre line.
-    PlannerNodeTestPeer::observeFloor(*node, -1.0, 5.0, -0.3, 0.3);
-    PlannerNodeTestPeer::setBound(*node, mgg::BoundModeType::kExtendedBound, 0.6);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {zone});
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::planWithBoundMode(
-        *node, mgg::BoundModeType::kExactBound, response);
-    // Reach 0.3 + 0.1: the centre line stays open past the zone.
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    EXPECT_GT(furthestX(response->path), 2.5);
-    EXPECT_GE(nearestTo(response->path, zone), 0.4 - 1e-6);
-  }
-}
-
-TEST_F(PlannerNodeTest, ARestoredZoneSafeRouteThatTurnsWithoutRoomIsNotSent) {
-  // Review r2, R2-2, the reviewer's graph at twice its scale (roadmap links
-  // reach 0.55 m here): a zone of 2 m reach (1.7 m radius, 0.3 m
-  // half-length) at the origin; the robot at S = (1, 0) faces north, with a
-  // post 0.29 m south-west of it: no room to turn there, room everywhere
-  // else. The roadmap holds S-A-C-T, zone-safe but turning 90 degrees at S,
-  // and S-U-B-T, which starts north but re-enters the zone at B. A wall
-  // across S-C and A-T leaves the route no shortcut. The zone-safe route is
-  // found, the turn rule replaces it with S-U-B-T, and that is put back for
-  // re-entering the zone. The flag that makes a route starting with a turn
-  // the robot has no room for into a straight departure was left unset,
-  // and S-A-C-T was sent. It must be a straight departure or no path.
-  auto node = makeNode("no_go_restored_turn", "world",
-                       {rclcpp::Parameter("PlanningParams.no_go_radius_m", 1.7)});
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 5.0, -1.5, 4.5);
-  PlannerNodeTestPeer::observeWall(*node, 0.85, 0.85, -0.25);
-  PlannerNodeTestPeer::observeWallAlongY(*node, 1.3, 2.7, 2.5);
-  // Only the lattice's own cells, all inside the zone: no path may end
-  // there, so the global planner is consulted.
-  PlannerNodeTestPeer::setLatticeResolution(*node, 0.25);
-  PlannerNodeTestPeer::setLattice(*node, {-0.25, -0.25}, {0.25, 0.25});
-  auto odometry = std::make_shared<nav_msgs::msg::Odometry>();
-  odometry->header.stamp.sec = 1;
-  odometry->pose.pose.position.x = 1.0;
-  odometry->pose.pose.position.z = 0.075;
-  odometry->pose.pose.orientation.z = std::sin(M_PI / 4.0);
-  odometry->pose.pose.orientation.w = std::cos(M_PI / 4.0);
-  PlannerNodeTestPeer::acceptOdometry(*node, odometry);
-  const int a = PlannerNodeTestPeer::addIsolatedGlobalVertex(*node, 4.0, 0.0);
-  const int c = PlannerNodeTestPeer::addIsolatedGlobalVertex(*node, 4.0, 4.0);
-  const int t = PlannerNodeTestPeer::addIsolatedGlobalVertex(*node, 0.0, 4.0);
-  const int u = PlannerNodeTestPeer::addIsolatedGlobalVertex(*node, 1.0, 4.0);
-  const int b = PlannerNodeTestPeer::addIsolatedGlobalVertex(*node, 1.0, 1.0);
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, 0, a);
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, a, c);
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, c, t);
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, 0, u);
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, u, b);
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, b, t);
-  PlannerNodeTestPeer::markGlobalFrontier(*node, t);
-  PlannerNodeTestPeer::receiveNoGoZones(*node, "world", {{0.0, 0.0}});
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  // A straight departure, ahead or back along the robot's heading (turned
-  // by at most kDepartureMaxTurnRad), if any path at all.
-  for (const auto& pose : response->path) {
-    const double dx = pose.position.x - 1.0, dy = pose.position.y;
-    if (std::hypot(dx, dy) < 1e-6) continue;
-    EXPECT_LE(std::abs(dx) / std::hypot(dx, dy),
-              std::sin(mgg::kDepartureMaxTurnRad) + 1e-6)
-        << "pose at (" << pose.position.x << ", " << pose.position.y << ")";
-  }
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInDepartures(*node) +
-                PlannerNodeTestPeer::boxedInWithoutDeparture(*node),
-            1);
 }
 
 TEST_F(PlannerNodeTest, OverlappingNoGoZoneMessagesEndWithTheLastSet) {
@@ -4836,33 +3134,6 @@ TEST_F(PlannerNodeTest, AGoalSeededOnALowerLevelFindsTheFloorAboveIt) {
     // At driving height over the floor at z = 0, not down where it was asked.
     EXPECT_NEAR(response->path.back().position.z, 0.30, 0.15);
   }
-}
-
-TEST_F(PlannerNodeTest, BlindStartPlansFromThePhysicalAnchor) {
-  // The lidar never sees the floor under the robot: the map holds ground
-  // from 1.2 m outwards only. The root hangs at the physical driving height
-  // and one edge may reach the first supported cell.
-  auto node = makeNode("blind_start");
-  PlannerNodeTestPeer::observeFloor(*node, 1.2, 5.0, -1.5, 1.5);
-  PlannerNodeTestPeer::setHangingRootReach(*node, 2.0);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_LT(std::hypot(response->path.front().position.x,
-                       response->path.front().position.y),
-            0.30);
-  EXPECT_GE(response->path.back().position.x, 1.2);
-
-  // Without the allowance the same start has no admissible edge.
-  auto strict = makeNode("blind_start_strict");
-  PlannerNodeTestPeer::observeFloor(*strict, 1.2, 5.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*strict, 0.0, 0.0, 1.0);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*strict, response);
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
 }
 
 namespace {
@@ -5075,8 +3346,7 @@ TEST_F(PlannerNodeTest, AQuarantinedRoadmapIsMergedAgainWhenItsTransformReturns)
   // Robot 2 drives out of range: its roadmaps are no longer taken.
   PlannerNodeTestPeer::setCommunicationRange(*fleet.a, 1.0);
   std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*fleet.a, response);
+  PlannerNodeTestPeer::withdrawUnplacedNeighbours(*fleet.a);
   ASSERT_TRUE(PlannerNodeTestPeer::isQuarantined(*fleet.a, 2));
   EXPECT_EQ(PlannerNodeTestPeer::neighbourEdges(*fleet.a, 2), 0u);
 
@@ -5084,54 +3354,6 @@ TEST_F(PlannerNodeTest, AQuarantinedRoadmapIsMergedAgainWhenItsTransformReturns)
   fleet.share();
   EXPECT_FALSE(PlannerNodeTestPeer::isQuarantined(*fleet.a, 2));
   EXPECT_GT(PlannerNodeTestPeer::neighbourEdges(*fleet.a, 2), 0u);
-}
-
-TEST_F(PlannerNodeTest, AQuarantinedNeighbourRoadmapWithholdsExplorationComplete) {
-  // Run 8, robot_1: with every peer roadmap quarantined, its global graph
-  // had no frontier, and it declared exploration complete. While any is
-  // quarantined, a failed search is no path, retried.
-  auto node = makeNode("quarantine_not_complete");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 5.55, -2.55, 2.55);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{-0.5, 0.0}});
-  PlannerNodeTestPeer::addDisconnectedNeighbourVertex(*node, 5, 30.0, 0.0,
-                                                      0.3);
-  const auto plan = [&node]() {
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    return response->status;
-  };
-  PlannerNodeTestPeer::quarantine(*node, 5);
-  EXPECT_EQ(plan(), PlannerNode::kStatusNoPath);
-  PlannerNodeTestPeer::release(*node, 5);
-  EXPECT_EQ(plan(), PlannerNode::kStatusComplete);
-}
-
-TEST_F(PlannerNodeTest, AGlobalSearchCutShortIsNotExplorationComplete) {
-  // Two global frontiers in a room explored end to end: each re-check
-  // demotes one. With no time for more than one re-check, the search is
-  // cut short with nothing found: no path, retried. With time for both,
-  // exploration is complete.
-  auto node = makeNode("search_cut_short");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 5.55, -2.55, 2.55);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const auto plan = [&node]() {
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    return response->status;
-  };
-  PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{-0.5, 0.0}});
-  PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{0.0, -0.5}});
-  PlannerNodeTestPeer::setGlobalSearchBudget(*node, 0.0);
-  EXPECT_EQ(plan(), PlannerNode::kStatusNoPath);
-  PlannerNodeTestPeer::setGlobalSearchBudget(*node, 10.0);
-  EXPECT_EQ(plan(), PlannerNode::kStatusComplete);
 }
 
 TEST_F(PlannerNodeTest, AFrontierFoundButNotRoutedToLeavesTheSearchInconclusive) {
@@ -5184,93 +3406,6 @@ TEST_F(PlannerNodeTest, NeighbourRoadmapDoesNotReachThroughAKnownWall) {
   EXPECT_EQ(response->status,
             mgg_msgs::srv::PlanObjective::Response::UNREACHABLE);
   EXPECT_TRUE(response->path.empty());
-}
-
-TEST_F(PlannerNodeTest, ARobotAgainstAWallDepartsButItsPoseIsNoGoalLater) {
-  // A near-wall variant of the robot_1 SubT return incident (2026-09-23).
-  // Its home route starts with a turn without room,
-  // so a validated departure must precede the whole home route. The initial
-  // roadmap link is clear only for its centre line. Once driven away, the
-  // nearby wall-penetrating pose as a goal is refused: it was never checked for the
-  // box, so it is not a roadmap edge (review r0).
-  auto node = makeNode("wall_departure");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 6.0, -1.5, 1.5);
-  PlannerNodeTestPeer::observeWall(*node, 0.0, 3.0, 0.65);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  double stamp = 2.0;
-  for (double x = 0.5; x <= 2.0 + 1e-9; x += 0.5) {
-    PlannerNodeTestPeer::acceptOdometry(*node, x, 0.0, stamp);
-    stamp += 1.0;
-  }
-  // At y = 0.499, the 0.2 m box stops 1 mm short of wall cells at y = 0.6,
-  // but still has no turning room. The later goal at y = 0.52 penetrates
-  // those cells. Recovery from a penetrating start remains a separate
-  // native-map qualification (ROS2_PORT_PLAN.md migration follow-ups).
-  PlannerNodeTestPeer::acceptOdometry(*node, 2.0, 0.499, stamp++);
-
-  auto request = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
-  request->objective = mgg_msgs::srv::PlanObjective::Request::RETURN_HOME;
-  request->goal.position.z = 0.075;
-  request->goal.orientation.w = 1.0;
-  auto response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
-  PlannerNodeTestPeer::objective(*node, request, response);
-  ASSERT_EQ(response->status,
-            mgg_msgs::srv::PlanObjective::Response::DEPARTURE_FIRST)
-      << response->reason;
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_NEAR(response->path.front().position.x, 2.0, 0.05);
-  EXPECT_NEAR(response->path.front().position.y, 0.52, 0.05);
-  const auto departure_end = response->path.back();
-  const double yaw = 2 * std::atan2(departure_end.orientation.z, departure_end.orientation.w);
-  EXPECT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-      mgg::StateVec(departure_end.position.x, departure_end.position.y,
-                    departure_end.position.z, yaw)));
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, departure_end.position.x,
-      departure_end.position.y, yaw, stamp++);
-  response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
-  PlannerNodeTestPeer::objective(*node, request, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlanObjective::Response::SUCCEEDED)
-      << response->reason;
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_NEAR(response->path.back().position.x, 0.0, 1e-3);
-  EXPECT_NEAR(response->path.back().position.y, 0.0, 1e-3);
-
-  PlannerNodeTestPeer::acceptOdometry(*node, 1.0, 0.0, stamp++);
-  request->objective = mgg_msgs::srv::PlanObjective::Request::NAVIGATE;
-  request->goal.position.x = 2.0;
-  request->goal.position.y = 0.52;
-  response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
-  PlannerNodeTestPeer::objective(*node, request, response);
-  EXPECT_EQ(response->status,
-            mgg_msgs::srv::PlanObjective::Response::UNREACHABLE)
-      << "route of " << response->path.size() << " poses";
-  EXPECT_TRUE(response->path.empty());
-}
-
-TEST_F(PlannerNodeTest, ARobotRestingInADipStillPlans) {
-  // The floor around the robot is mapped a step higher than under it, so the
-  // robot's own body box overlaps occupied voxels. Where it stands is not an
-  // obstacle to it: the lattice still has admissible cells.
-  auto node = makeNode("dip");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  // As this scene was written: floor and ring stepped 0.1 m from their
-  // bounds, which leaves rows of voxels unobserved, and the lattice leaves
-  // the dip through them. The unobserved-ground check refuses exactly those
-  // edges, so it is off here; a hole-free ring 0.25 m up all round, a step
-  // over max_step_height, has no way out at all.
-  PlannerNodeTestPeer::setMinObservedGround(*node, 0.0);
-  // mgg-integ2 (ground12 review P1-1): the sent route's ground is walked two
-  // map cells apart, so a route through the holes still meets the ring's
-  // 0.25 m rise and is refused. The robot here can climb it.
-  PlannerNodeTestPeer::setMaxStepHeight(*node, 0.26);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5, false);
-  // A raised ring of floor 0.25 m up, from 0.3 m to 0.7 m out, all around.
-  PlannerNodeTestPeer::observeRaisedRing(*node, 0.3, 0.7, 0.25);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
 }
 
 TEST_F(PlannerNodeTest, AerialReturnHomeUsesTakeoffColumnEvidenceAndOccupiedWins) {
@@ -5357,212 +3492,6 @@ TEST_F(PlannerNodeTest, FiniteAerialReturnHomeUsesTakeoffColumnEvidenceAndOccupi
   }
 }
 
-TEST_F(PlannerNodeTest, AerialLiftsPeerFrontiersWithoutImportingGroundRoadmap) {
-  auto node = makeNode("lift_peer_frontier", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("PlanningParams.unknown_voxel_gain", 60.0),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2, 0, 0, 0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3),
-      rclcpp::Parameter("aerial_max_height_m", .6)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 5, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.1, .1, .4, {0});
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  mgg_msgs::msg::Vertex v;
-  v.id = 0; v.robot_id = 2; v.pose.position.x = 3.1;
-  v.pose.position.y = .1; v.pose.orientation.w = 1;
-  v.is_frontier = true; v.num_unknown_voxels = 300;
-  peer.vertices.push_back(v);
-  mgg_msgs::msg::Vertex peer_pose;
-  peer_pose.id = 100; peer_pose.robot_id = 2; peer_pose.visited = true;
-  peer_pose.pose.position.x = .1; peer_pose.pose.position.y = .1;
-  peer_pose.pose.orientation.w = 1;
-  peer.vertices.push_back(peer_pose);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  auto clusters = PlannerNodeTestPeer::frontierClusters(*node);
-  ASSERT_EQ(clusters.size(), 1u);
-  EXPECT_EQ(clusters.front().owner_robot_id, 2);
-  EXPECT_NEAR(clusters.front().position.z(), .4, 1e-9);
-  EXPECT_TRUE(PlannerNodeTestPeer::neighbourHeights(*node, 2).empty());
-  std::string reason;
-  EXPECT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(
-      *node, reason, clusters.front().representative_vertex_id)) << reason;
-  const auto published = PlannerNodeTestPeer::ownGraph(*node);
-  EXPECT_EQ(published.vertices.size(), 2u);
-  EXPECT_EQ(published.edges.size(), 1u);
-  // Default value floor, realistic sender evidence. A reachable own
-  // cluster below the distance-discounted floor must not hide the scout's
-  // lifted peer target.
-  mgg::FrontierCluster own;
-  own.id = 123; own.owner_robot_id = 1; own.representative_vertex_id = 1;
-  own.gain = mgg::TourParams().min_cluster_gain;
-  auto both = clusters;
-  both.push_back(own);
-  auto candidates = PlannerNodeTestPeer::tourCandidates(*node, both);
-  EXPECT_EQ(candidates.size(), 1u);
-  if (!candidates.empty()) EXPECT_EQ(candidates.front().owner_robot_id, 2);
-  PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), clusters.front().id);
-  PlannerNodeTestPeer::setFlightReach(*node, 1.0);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  // A newer map with a wall anywhere on the link withdraws the target.
-  MolaFloorProduct blocked(-1, 5, -1, 1, {{2, 2.2, -1, 1}});
-  PlannerNodeTestPeer::useMolaMap(*node, blocked.serve());
-  EXPECT_TRUE(PlannerNodeTestPeer::frontierClusters(*node).empty());
-  MolaFloorProduct unknown(-1, 5, -1, 1, {}, {{10, 0, 2}});
-  PlannerNodeTestPeer::useMolaMap(*node, unknown.serve());
-  EXPECT_TRUE(PlannerNodeTestPeer::frontierClusters(*node).empty());
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  EXPECT_EQ(PlannerNodeTestPeer::frontierClusters(*node).size(), 1u);
-  PlannerNodeTestPeer::movePeerTransform(*node, 20);
-  EXPECT_TRUE(PlannerNodeTestPeer::frontierClusters(*node).empty());
-  PlannerNodeTestPeer::movePeerTransform(*node, 0);
-  EXPECT_EQ(PlannerNodeTestPeer::frontierClusters(*node).size(), 1u);
-  peer.vertices.front().is_frontier = false;
-  peer.vertices.front().visited = true;
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  EXPECT_TRUE(PlannerNodeTestPeer::frontierClusters(*node).empty());
-  EXPECT_EQ(PlannerNodeTestPeer::globalVertices(*node), 3);
-  EXPECT_EQ(PlannerNodeTestPeer::globalEdges(*node), 1);
-}
-
-TEST_F(PlannerNodeTest, UnchangedPeerFrontierAndLiftDoNotRetriggerExpansionOrTour) {
-  auto node = makeNode("stable_aerial_peer", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 5, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.1, .1, .4, {0});
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  mgg_msgs::msg::Vertex v;
-  v.robot_id = 2; v.pose.position.x = 3.1; v.pose.position.y = .1;
-  v.is_frontier = true; v.num_unknown_voxels = 2000;
-  peer.vertices.push_back(v);
-  mgg_msgs::msg::Vertex peer_pose;
-  peer_pose.id = 100; peer_pose.robot_id = 2; peer_pose.visited = true;
-  peer_pose.pose.position.x = .1; peer_pose.pose.position.y = .1;
-  peer_pose.pose.orientation.w = 1;
-  peer.vertices.push_back(peer_pose);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, .5);
-  PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-  ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  PlannerNodeTestPeer::setExpansionSamplerBound(*node, {0,0,0}, {0,0,0});
-  EXPECT_EQ(PlannerNodeTestPeer::expandGlobalGraph(*node), 0);
-  const auto sample = PlannerNodeTestPeer::nextExpansionSample(*node);
-  const auto revision = PlannerNodeTestPeer::graphRevision(*node);
-  const auto solves = PlannerNodeTestPeer::tourDistanceSolves(*node);
-  const auto solve_ms = PlannerNodeTestPeer::tourSolveMilliseconds(*node);
-  for (int repeat = 0; repeat < 3; ++repeat) {
-    PlannerNodeTestPeer::receiveGraph(*node, peer);
-    EXPECT_EQ(PlannerNodeTestPeer::graphRevision(*node), revision);
-    EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-    EXPECT_EQ(PlannerNodeTestPeer::tourDistanceSolves(*node), solves);
-    EXPECT_EQ(PlannerNodeTestPeer::tourSolveMilliseconds(*node), solve_ms);
-    EXPECT_EQ(PlannerNodeTestPeer::expandGlobalGraph(*node), 0);
-    EXPECT_TRUE(PlannerNodeTestPeer::nextExpansionSample(*node).isApprox(sample, 0.0));
-  }
-}
-
-TEST_F(PlannerNodeTest, LiftedPeerSlotCapKeepsHighestGainAndReusesWithdrawnSlots) {
-  auto node = makeNode("lifted_slot_cap", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("communication_range", 0.0),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 245, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  int previous = 0;
-  for (int i = 0; i < 80; ++i) {
-    if (i) previous = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 3*i+.1, .1, .4, {previous});
-    mgg_msgs::msg::Vertex v;
-    v.id = i; v.robot_id = 2; v.pose.position.x = 3*i+.7; v.pose.position.y = .1;
-    v.is_frontier = true; v.num_unknown_voxels = 1000+i;
-    peer.vertices.push_back(v);
-  }
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  auto clusters = PlannerNodeTestPeer::frontierClusters(*node);
-  ASSERT_EQ(clusters.size(), 64u);
-  for (const auto& c : clusters) {
-    EXPECT_GE(c.position.x(), 3*16+.7-1e-6);
-    EXPECT_GE(c.gain, 10160.0);
-  }
-  EXPECT_DOUBLE_EQ(clusters.front().gain, 10790.0);
-  EXPECT_EQ(PlannerNodeTestPeer::globalVertices(*node), 80+64);
-  EXPECT_EQ(PlannerNodeTestPeer::ownGraph(*node).vertices.size(), 80u);
-  // Promote an excluded candidate: it displaces the lowest admitted one,
-  // without allocating a 65th query slot.
-  peer.vertices[0].num_unknown_voxels = 5000;
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  clusters = PlannerNodeTestPeer::frontierClusters(*node);
-  ASSERT_EQ(clusters.size(), 64u);
-  EXPECT_DOUBLE_EQ(clusters.front().gain, 50000.0);
-  EXPECT_NEAR(clusters.front().position.x(), .7, 1e-9);
-  EXPECT_EQ(PlannerNodeTestPeer::globalVertices(*node), 80+64);
-  for (const auto& c : clusters) EXPECT_GT(std::abs(c.position.x() - (3*16+.7)), 1e-6);
-  for (auto& v : peer.vertices) v.is_frontier = false;
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  EXPECT_TRUE(PlannerNodeTestPeer::frontierClusters(*node).empty());
-  EXPECT_EQ(PlannerNodeTestPeer::globalEdges(*node), 79);
-}
-
-TEST_F(PlannerNodeTest, MapRevisionAloneWithdrawsInvalidLiftedTargets) {
-  auto node = makeNode("lift_map_revision", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 5, -1, 1);
-  auto map = product.serve<MergeCountingMolaMap>();
-  auto* evidence = map.get();
-  PlannerNodeTestPeer::useMolaMap(*node, std::move(map));
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.1, .1, .4, {0});
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  mgg_msgs::msg::Vertex v;
-  v.robot_id = 2; v.pose.position.x = 3.1; v.pose.position.y = .1;
-  v.is_frontier = true; v.num_unknown_voxels = 2000;
-  peer.vertices.push_back(v);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  for (auto status : {mgg::VoxelStatus::kOccupied, mgg::VoxelStatus::kUnknown}) {
-    auto clusters = PlannerNodeTestPeer::frontierClusters(*node);
-    ASSERT_EQ(clusters.size(), 1u);
-    const int target = clusters.front().representative_vertex_id;
-    PlannerNodeTestPeer::repositionTowards(*node, target);
-    const auto revision = PlannerNodeTestPeer::graphRevision(*node);
-    const int sweeps = evidence->merge_sweeps;
-    evidence->sweep_status = status;
-    PlannerNodeTestPeer::advanceMapRevision(*node);
-    // Same map instance, peer snapshot and transform; no neighbour callback.
-    EXPECT_TRUE(PlannerNodeTestPeer::frontierClusters(*node).empty());
-    EXPECT_GT(evidence->merge_sweeps, sweeps);
-    EXPECT_GT(PlannerNodeTestPeer::graphRevision(*node), revision);
-    EXPECT_EQ(PlannerNodeTestPeer::globalEdges(*node), 1);
-    evidence->sweep_status = mgg::VoxelStatus::kFree;
-    PlannerNodeTestPeer::advanceMapRevision(*node);
-    clusters = PlannerNodeTestPeer::frontierClusters(*node);
-    ASSERT_EQ(clusters.size(), 1u);
-    EXPECT_EQ(clusters.front().representative_vertex_id, target);
-    EXPECT_EQ(PlannerNodeTestPeer::globalVertices(*node), 3);
-  }
-}
-
 TEST_F(PlannerNodeTest, AerialReachabilityPrecedesOwnPreferenceGroundUnchanged) {
   for (const bool aerial : {false, true}) {
     auto node = makeNode(aerial ? "aerial_reachable_peer" : "ground_own_preference", "world",
@@ -5593,100 +3522,6 @@ TEST_F(PlannerNodeTest, AerialReachabilityPrecedesOwnPreferenceGroundUnchanged) 
     ASSERT_EQ(candidates.size(), 1u);
     EXPECT_EQ(candidates.front().id, aerial ? 2u : 1u);
   }
-}
-
-TEST_F(PlannerNodeTest, ALiftedTargetIsSelectedUnderDeployedDefaultsWhenOwnClustersAreUnreachable) {
-  // drone-r3: no lifted target was ever selected, and nothing recorded how
-  // many were offered. Deployed defaults (tour min_cluster_gain, unknown
-  // gain 60), a finite battery reach, own clusters all unreachable.
-  auto node = makeNode("lift_selected_defaults", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("PlanningParams.unknown_voxel_gain", 60.0),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2, 0, 0, 0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3),
-      rclcpp::Parameter("aerial_max_height_m", .6)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 5, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.1, .1, .4, {0});
-  // The robot's own frontier, of far more gain, on an island of the
-  // roadmap the robot cannot reach (farther from the peer frontier than
-  // vertex 1, which anchors it).
-  const int island = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -.8, -.7, .4, {});
-  PlannerNodeTestPeer::setVertexGain(*node, island, 1e6);
-  PlannerNodeTestPeer::markGlobalFrontier(*node, island);
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  const auto add = [&peer](int id, double x, double y, int unknown) {
-    mgg_msgs::msg::Vertex v;
-    v.id = id; v.robot_id = 2; v.pose.position.x = x;
-    v.pose.position.y = y; v.pose.orientation.w = 1;
-    v.is_frontier = true; v.num_unknown_voxels = unknown;
-    peer.vertices.push_back(v);
-  };
-  add(0, 3.1, .1, 300);   // admitted
-  add(1, 2.0, -.6, 10);   // under the gain floor
-  add(2, 11.0, .1, 300);  // no own vertex within 5 m
-  add(3, 1.1, 3.0, 300);  // its link crosses unobserved space
-  mgg_msgs::msg::Vertex peer_pose;
-  peer_pose.id = 100; peer_pose.robot_id = 2; peer_pose.visited = true;
-  peer_pose.pose.position.x = .1; peer_pose.pose.position.y = .1;
-  peer_pose.pose.orientation.w = 1;
-  peer.vertices.push_back(peer_pose);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-  // A reach too short for the way out and back is refused and recorded
-  // with both distances and the budget.
-  PlannerNodeTestPeer::setFlightReach(*node, 5.0);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  auto counts = PlannerNodeTestPeer::aerialCounters(*node);
-  EXPECT_GE(counts.reach_cap_rejects, 1u);
-  EXPECT_EQ(counts.reach_cap_home_unreachable, 0u);
-  EXPECT_NEAR(counts.last_reach_out_m, 3.0, 1e-6);
-  EXPECT_NEAR(counts.last_reach_back_m, 3.0, 1e-6);
-  EXPECT_NEAR(counts.last_reach_budget_m, 5.0, 1e-9);
-  PlannerNodeTestPeer::setFlightReach(*node, 50.0);
-  mgg::FrontierCluster lifted;
-  for (const auto& cluster : PlannerNodeTestPeer::frontierClusters(*node)) {
-    if (cluster.owner_robot_id == 2) lifted = cluster;
-  }
-  ASSERT_EQ(lifted.owner_robot_id, 2);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), lifted.id);
-  const std::string note = PlannerNodeTestPeer::refreshTourNote(*node);
-  EXPECT_NE(note.find("lifted from robot 2's frontier"), std::string::npos) << note;
-  counts = PlannerNodeTestPeer::aerialCounters(*node);
-  EXPECT_EQ(counts.lifted_proposed, 4);
-  EXPECT_EQ(counts.lifted_rejected_gain, 1);
-  EXPECT_EQ(counts.lifted_rejected_no_anchor, 1);
-  EXPECT_EQ(counts.lifted_rejected_link, 1);
-  EXPECT_EQ(counts.lifted_rejected_cap, 0);
-  EXPECT_EQ(counts.lifted_rejected_merged, 0);
-  EXPECT_EQ(counts.lifted_admitted, 1);
-  EXPECT_EQ(counts.lifted_senders_unplaced, 0);
-  EXPECT_EQ(counts.lifted_selected, 1u);
-  EXPECT_EQ(PlannerNodeTestPeer::homeLinkStatus(*node), "connected");
-  const std::string status = PlannerNodeTestPeer::aerialStatusJson(*node);
-  EXPECT_NE(status.find("\"lifted\":{\"proposed\":4,\"admitted\":1,\"rejected\":"
-                        "{\"gain\":1,\"cap\":0,\"merged\":0,\"no_anchor\":1,"
-                        "\"link\":1,\"scouting\":0},\"senders_unplaced\":0,\"selected\":1}"),
-            std::string::npos) << status;
-  EXPECT_NE(status.find("\"last_out_m\":3.000,\"last_back_m\":3.000,"
-                        "\"last_budget_m\":5.000,\"reach_m\":50.000"),
-            std::string::npos) << status;
-  EXPECT_NE(status.find("\"home\":{\"status\":\"connected\""), std::string::npos)
-      << status;
-  // A scouting exclusion over the lifted target withdraws it.
-  PlannerNodeTestPeer::receiveScoutingExclusions(*node, "world", {{3.1, .1, .5}});
-  for (const auto& cluster : PlannerNodeTestPeer::frontierClusters(*node)) {
-    EXPECT_NE(cluster.owner_robot_id, 2);
-  }
-  counts = PlannerNodeTestPeer::aerialCounters(*node);
-  EXPECT_EQ(counts.lifted_rejected_scouting, 1);
-  EXPECT_EQ(counts.lifted_admitted, 0);
-  EXPECT_EQ(PlannerNodeTestPeer::scoutingCounters(*node).targets_refused, 0u)
-      << "lifted prefilter refusals must not trigger exclusion-only retry";
 }
 
 TEST_F(PlannerNodeTest, AerialFreshHoverCanDepartForTourAndGlobalRoute) {
@@ -5882,257 +3717,6 @@ TEST_F(PlannerNodeTest, AResampledRouteThatFailsTheTurnCheckIsSentUnshortcut) {
   }
 }
 
-TEST_F(PlannerNodeTest, ReverseEdgeQueriesAreCachedOnlyWithinOnePlan) {
-  auto node = makeNode("reverse_query_cache");
-  auto* map = PlannerNodeTestPeer::countBoxQueries(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -1, 4, -1, 1);
-  const auto first = PlannerNodeTestPeer::repeatedReverseQueries(*node, *map);
-  EXPECT_GT(first.first, 0);
-  EXPECT_EQ(first.first, first.second);
-  const auto second = PlannerNodeTestPeer::repeatedReverseQueries(*node, *map);
-  EXPECT_GT(second.first, first.second);  // no old map/peer result next plan
-  EXPECT_EQ(second.first, second.second);
-}
-
-TEST_F(PlannerNodeTest, ShortcutEndpointUsesRetentionSlopeInsteadOfTheTurnFit) {
-  auto node = makeNode("shortcut_endpoint_slope");
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::trackMeasuredGround(*node);
-  PlannerNodeTestPeer::observeSparseSlope(*node, -2, 3, -2, 2,
-      std::tan(7.7 * M_PI / 180), true);
-  const mgg::StateVec end(0, 0, 0.3, 0);
-  std::vector<mgg::StateVec> lattice;
-  for (double x : {-0.6, 0.0, 0.6}) {
-    for (double y : {-0.6, 0.0, 0.6}) {
-      lattice.emplace_back(x, y, end.z() + std::tan(8.3 * M_PI / 180) * x, 0);
-    }
-  }
-  PlannerNodeTestPeer::setSeenLattice(*node, lattice);
-  EXPECT_LT(PlannerNodeTestPeer::refugeSlopes(*node, end).second, mgg::kLevelGroundSlopeRad);
-  // The higher turn-fit exempts the unknown turn footprint, but retention's
-  // ground fit does not. With no refuge, even a two-point shortcut must fail.
-  EXPECT_FALSE(PlannerNodeTestPeer::shortcutReverseGuard(*node, {{-0.2, 0, 0.3}, end.head<3>()}));
-}
-
-TEST_F(PlannerNodeTest, SharpTurnFallbackShortcutStillPreservesItsReverseRefuge) {
-  auto node = makeNode("fallback_reverse_guard");
-  PlannerNodeTestPeer::observeFloor(*node, -1, 4, -1, 3);
-  std::vector<mgg::StateVec> path = {
-      {0, 0, 0.35, 0}, {1, 0, 0.35, 0}, {1, 1, 0.35, 0}, {2, 1, 0.35, 0}};
-  const mgg::PathOkFn slope_turn_refused = [](const auto&) { return false; };
-  const mgg::PathOkFn has_refuge = [](const mgg::PathType& points) {
-    return std::any_of(points.begin(), points.end(), [](const auto& p) {
-      return (p - Eigen::Vector3d(1, 0, 0.35)).norm() < 1e-6;
-    });
-  };
-  PlannerNodeTestPeer::shortcutAndResample(*node, path, slope_turn_refused, has_refuge);
-  mgg::PathType result;
-  for (const auto& pose : path) result.push_back(pose.head<3>());
-  EXPECT_TRUE(has_refuge(result));
-}
-
-namespace {
-
-/// A robot 0.6 m long and 0.2 m wide on a mapped corridor floor. Wall
-/// observations are at +/-0.25 m across the corridor, which runs along x
-/// or, with `along_y`, along y. With `wide_corridor`, observations move to
-/// +/-0.35 m on either axis (inner cell faces at +/-0.3 m), providing extra
-/// straight-line clearance without turning room: corners reach 0.32 m from
-/// the robot's centre. On the x axis this also fits the robot facing across.
-std::shared_ptr<PlannerNode> boxedIn(const std::string& name, double from,
-                                     double to, bool along_y = false,
-                                     bool wide_corridor = false) {
-  auto node = makeNode(name);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  if (along_y) {
-    // At voxel centres: stepping 0.1 m from -3.0 drifts across a voxel
-    // boundary and leaves a row of the floor unseen.
-    PlannerNodeTestPeer::observeFloor(*node, -1.55, 1.55, -3.05, 4.05);
-    const double wall = wide_corridor ? 0.35 : 0.25;
-    PlannerNodeTestPeer::observeWallAlongY(*node, from, to, wall);
-    PlannerNodeTestPeer::observeWallAlongY(*node, from, to, -wall);
-  } else {
-    PlannerNodeTestPeer::observeFloor(*node, -3.0, 4.0, -1.5, 1.5);
-    const double wall = wide_corridor ? 0.35 : 0.25;
-    PlannerNodeTestPeer::observeWall(*node, from, to, wall);
-    PlannerNodeTestPeer::observeWall(*node, from, to, -wall);
-  }
-  return node;
-}
-
-/// How far along the corridor, and across it, `pose` is.
-double alongCorridor(const mgg::StateVec& pose, bool along_y) {
-  return along_y ? pose.y() : pose.x();
-}
-double acrossCorridor(const mgg::StateVec& pose, bool along_y) {
-  return along_y ? pose.x() : pose.y();
-}
-
-}  // namespace
-
-TEST_F(PlannerNodeTest, ABoxedInRobotDepartsStraightAheadWhenThereIsRoom) {
-  // Run 4, robot_1: a Bunker in a pocket too tight to turn in was sent a
-  // path that began with a turn, and DWB found no trajectory three times.
-  // The corridor opens out 0.4 m ahead of the robot. Along y, the robot
-  // faces +y: its box is checked turned with it, 0.2 m across the
-  // corridor, not 0.6 m as a box aligned with the map would be (review r0).
-  for (const bool along_y : {false, true}) {
-    SCOPED_TRACE(along_y ? "along y" : "along x");
-    const double yaw = along_y ? M_PI / 2.0 : 0.0;
-    auto node = boxedIn(along_y ? "boxed_ahead_y" : "boxed_ahead", -2.5, 0.4,
-                        along_y);
-    const mgg::StateVec start =
-        PlannerNodeTestPeer::drivingState(*node, 0.0, 0.0, yaw);
-    ASSERT_FALSE(PlannerNodeTestPeer::roomToTurn(*node, start));
-    std::vector<mgg::StateVec> path;
-    bool reverse = true;
-    ASSERT_TRUE(
-        PlannerNodeTestPeer::straightDeparture(*node, start, path, reverse));
-    EXPECT_FALSE(reverse);
-    ASSERT_GE(path.size(), 2u);
-    EXPECT_TRUE(path.front().head<3>().isApprox(start.head<3>()));
-    // Out of the corridor to the first pose with room to turn, and no
-    // farther.
-    EXPECT_GE(alongCorridor(path.back(), along_y), 0.5);
-    EXPECT_LE(alongCorridor(path.back(), along_y), 1.2);
-    EXPECT_TRUE(PlannerNodeTestPeer::roomToTurn(*node, path.back()));
-    EXPECT_FALSE(PlannerNodeTestPeer::roomToTurn(
-        *node, path[path.size() - 2]));
-    for (const mgg::StateVec& pose : path) {
-      EXPECT_NEAR(acrossCorridor(pose, along_y), 0.0, 1e-9);
-      EXPECT_DOUBLE_EQ(pose[3], yaw);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, NoRoomAnywhereInTheLatticeTriggersABoxedInDeparture) {
-  auto node = boxedIn("narrow_no_fallback", -0.4, 2.5);
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {1.5, 0});
-  PlannerNodeTestPeer::setLatticeResolution(*node, 0.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  const auto states = PlannerNodeTestPeer::localStates(*node);
-  ASSERT_GE(states.size(), 2u);
-  for (const auto& state : states)
-    EXPECT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node, state));
-  // No legal lattice end, even though there is gain ahead. The boxed-in
-  // recovery reverses to room outside the lattice, rather than selecting
-  // the former narrow-end fallback with no way back.
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInDepartures(*node), 1);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_LT(response->path.back().position.x, -0.4);
-  for (const auto& pose : response->path)
-    EXPECT_NEAR(pose.position.y, 0.0, 1e-6);
-}
-
-TEST_F(PlannerNodeTest, ABoxedInRobotReversesOutWhenOnlyBehindHasRoom) {
-  // The corridor runs on 2.5 m ahead and opens out 0.4 m behind.
-  for (const bool along_y : {false, true}) {
-    SCOPED_TRACE(along_y ? "along y" : "along x");
-    const double yaw = along_y ? M_PI / 2.0 : 0.0;
-    auto node = boxedIn(along_y ? "boxed_behind_y" : "boxed_behind", -0.4,
-                        2.5, along_y, /*wide_corridor=*/along_y);
-    const mgg::StateVec start =
-        PlannerNodeTestPeer::drivingState(*node, 0.0, 0.0, yaw);
-    ASSERT_FALSE(PlannerNodeTestPeer::roomToTurn(*node, start));
-    std::vector<mgg::StateVec> path;
-    bool reverse = false;
-    ASSERT_TRUE(
-        PlannerNodeTestPeer::straightDeparture(*node, start, path, reverse));
-    EXPECT_TRUE(reverse);
-    ASSERT_GE(path.size(), 2u);
-    EXPECT_LE(alongCorridor(path.back(), along_y), -0.5);
-    EXPECT_GE(alongCorridor(path.back(), along_y), -1.2);
-    EXPECT_TRUE(PlannerNodeTestPeer::roomToTurn(*node, path.back()));
-    // Driven backwards: every pose faces the way the robot faces.
-    for (const mgg::StateVec& pose : path) {
-      EXPECT_NEAR(acrossCorridor(pose, along_y), 0.0, 1e-9);
-      EXPECT_DOUBLE_EQ(pose[3], yaw);
-    }
-
-    // A robot that may not reverse has no way out.
-    PlannerNodeTestPeer::setDepartureReverseAllowed(*node, false);
-    EXPECT_FALSE(
-        PlannerNodeTestPeer::straightDeparture(*node, start, path, reverse));
-    EXPECT_TRUE(path.empty());
-  }
-}
-
-TEST_F(PlannerNodeTest, ABoxedInRobotWithNoRoomEitherWayGetsNoDeparture) {
-  for (const bool along_y : {false, true}) {
-    SCOPED_TRACE(along_y ? "along y" : "along x");
-    auto node = boxedIn(along_y ? "boxed_both_y" : "boxed_both", -2.5, 2.5,
-                        along_y);
-    const mgg::StateVec start = PlannerNodeTestPeer::drivingState(
-        *node, 0.0, 0.0, along_y ? M_PI / 2.0 : 0.0);
-    std::vector<mgg::StateVec> path;
-    bool reverse = false;
-    EXPECT_FALSE(
-        PlannerNodeTestPeer::straightDeparture(*node, start, path, reverse));
-    EXPECT_TRUE(path.empty());
-  }
-}
-
-TEST_F(PlannerNodeTest, ExplorationBoxedInSendsNoPathThatStartsWithATurn) {
-  // Facing across the corridor, every exploration path starts with a
-  // right-angle turn the robot has no room for, so none complies. Straight
-  // ahead or back runs into a wall at once, and so does turning its ends
-  // by 5 degrees: no path, rather than the fallback path that turns.
-  auto node = boxedIn("boxed_explore", -2.5, 2.5, false, true);
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::seeAllRound(*node);
-  auto msg = std::make_shared<nav_msgs::msg::Odometry>();
-  msg->header.stamp.sec = 1;
-  msg->pose.pose.position.z = 0.075;
-  msg->pose.pose.orientation.z = std::sin(M_PI / 4.0);
-  msg->pose.pose.orientation.w = std::cos(M_PI / 4.0);
-  PlannerNodeTestPeer::acceptOdometry(*node, msg);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses";
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), 1);
-  // A path may come on a later cycle: not exploration complete.
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-}
-
-TEST_F(PlannerNodeTest, ABoxedInRobotGetsNoGlobalRouteThatStartsWithATurn) {
-  // Review r0: with no local frontier for long enough the global planner is
-  // consulted, and its route to a global frontier is kept when it turns
-  // where it may not. Boxed in facing across the corridor, a route along it
-  // to a frontier starts with a turn the robot has no room for, the very
-  // path the boxed-in rule withholds. Neither the low-gain repositioning
-  // nor one already under way may send it, and the robot is not told
-  // exploration is complete: it gets no path, and its adapter's recovery
-  // runs.
-  auto node = boxedIn("boxed_global", -2.5, 2.5, false, true);
-  auto msg = std::make_shared<nav_msgs::msg::Odometry>();
-  msg->header.stamp.sec = 1;
-  msg->pose.pose.position.z = 0.075;
-  msg->pose.pose.orientation.z = std::sin(M_PI / 4.0);
-  msg->pose.pose.orientation.w = std::cos(M_PI / 4.0);
-  PlannerNodeTestPeer::acceptOdometry(*node, msg);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0.0}, {1.0, 0.0}, {1.5, 0.0}, {2.0, 0.0}, {2.5, 0.0},
-              {3.0, 0.0}, {3.5, 0.0}});
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses";
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-
-  PlannerNodeTestPeer::repositionTowards(*node, frontier);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses";
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-}
-
 namespace {
 
 /// The robot, 0.6 m long and 0.2 m wide, at the origin facing +x, at the
@@ -6164,1651 +3748,7 @@ std::shared_ptr<PlannerNode> exploredDeadEnd(const std::string& name,
   return node;
 }
 
-/// The response is a straight reverse departure out of exploredDeadEnd's
-/// corridor: back along the robot's line to room to turn, every pose facing
-/// +x as the robot does.
-void expectReverseDepartureFromDeadEnd(
-    PlannerNode& node,
-    const mgg_msgs::srv::PlannerSrv::Response& response) {
-  EXPECT_EQ(response.status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response.path.size(), 2u);
-  EXPECT_LE(response.path.back().position.x, -0.5);
-  EXPECT_GE(response.path.back().position.x, -1.2);
-  for (const geometry_msgs::msg::Pose& pose : response.path) {
-    EXPECT_NEAR(pose.position.y, 0.0, 1e-6);
-    EXPECT_NEAR(pose.orientation.z, 0.0, 1e-6);
-  }
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInDepartures(node), 1);
-}
-
 }  // namespace
-
-TEST_F(PlannerNodeTest, APathGoingNowhereFromWhereTheRobotCannotTurnDepartsInstead) {
-  // Review r0, M-5: the robot faces +x in a corridor too narrow to turn in
-  // that opens out 0.4 m ahead. Every path ends within the goal tolerance
-  // the planner is told, so none goes anywhere; with no room to turn it
-  // departs straight ahead, as a boxed-in robot does, rather than getting
-  // no path.
-  auto node = boxedIn("nowhere_departs", -2.5, 0.4);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const mgg::StateVec start =
-      PlannerNodeTestPeer::drivingState(*node, 0.0, 0.0, 0.0);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurn(*node, start));
-  PlannerNodeTestPeer::setReachDistance(*node, 10.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::pathsGoingNowhere(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInDepartures(*node), 1);
-  EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_GE(response->path.back().position.x, 0.5);
-  EXPECT_LE(response->path.back().position.x, 1.2);
-  for (const geometry_msgs::msg::Pose& pose : response->path) {
-    EXPECT_NEAR(pose.position.y, 0.0, 1e-6);
-  }
-}
-
-TEST_F(PlannerNodeTest, ReverseExecutionRechecksCornersAgainstTheCurrentMap) {
-  MolaFloorProduct product(-2, 6, -2, 6,
-      {{{2.6, 2.8, 0.2, 0.4}}, {{3.4, 3.6, 2, 4}}});
-  auto node = makeNode("reverse_corner_current_map");
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  // The endpoint lacks turn room, so its stored escape applies. Both
-  // axis-aligned sweeps still fit. The newly observed corner obstacle
-  // prevents the chassis turning between them; edge checks alone miss it.
-  const auto note = PlannerNodeTestPeer::executeStoredReverse(*node,
-      {{3, 3, 0.2, M_PI_2}, {3, 0, 0.2, 0}, {0, 0, 0.2, 0}});
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-  EXPECT_NE(note.find("corner"), std::string::npos) << note;
-}
-
-TEST_F(PlannerNodeTest, ArrivedNarrowEndpointDrivesItsStoredReverseExitOrFailsClosed) {
-  for (const int obstruction : {0, 2, 3, 4}) {
-    SCOPED_TRACE(obstruction);  // clear, map, leaves entry route, yaw mismatch
-    MolaFloorProduct entry(-2, 7, -2, 2,
-        {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-    auto node = makeNode("stored_reverse_" + std::to_string(obstruction));
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    const double endpoint = response->path.back().position.x;
-    ASSERT_GT(endpoint, 4.0);
-
-    // The scan on arrival reveals a dead end. The original refuge is now
-    // more than 2 m behind, beyond the old straight-departure executor.
-    std::vector<std::array<double, 4>> walls = {
-        {0.8, 7, 0.4, 0.6}, {0.8, 7, -0.6, -0.4}, {endpoint + 0.6, endpoint + 0.8, -2, 2}};
-    if (obstruction == 2) walls.push_back({2.8, 3.0, -2, 2});
-    MolaFloorProduct arrived(-2, 7, -2, 2, walls);
-    PlannerNodeTestPeer::useMolaMap(*node, arrived.serve());
-    PlannerNodeTestPeer::setLattice(*node, {-5.5, 0}, {0.5, 0});
-    // Stop early, as a real controller does: the connector must be checked.
-    if (obstruction == 3) {
-      PlannerNodeTestPeer::acceptOdometryFacing(*node, endpoint - 0.2, 2, 0, 1.5);
-    }
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, endpoint - 0.2, 0,
-                                              obstruction == 4 ? M_PI_2 : 0, 2);
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    if (obstruction) {
-      EXPECT_TRUE(response->path.empty());
-      EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-    } else {
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_NEAR(response->path.front().position.x, endpoint - 0.2, 0.1);
-      EXPECT_LT(response->path.back().position.x, 0.8);
-      EXPECT_GT(pathLength(response->path), 4.0);
-      for (const auto& pose : response->path) {
-        EXPECT_NEAR(pose.position.y, 0, 1e-6);
-        EXPECT_NEAR(pose.orientation.z, 0, 1e-6);  // entry yaw, NOT pi
-      }
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, InterruptedEntryAndRetreatKeepARevalidatedWayToTheRefuge) {
-  for (const bool retreating : {false, true}) {
-    SCOPED_TRACE(retreating);
-    MolaFloorProduct map(-2, 7, -2, 2,
-        {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-    auto node = makeNode("interrupted_corridor");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, map.serve());
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    const double endpoint = response->path.back().position.x;
-    ASSERT_GT(endpoint, 4.0);
-    if (retreating) {
-      PlannerNodeTestPeer::setLattice(*node, {-5.5, 0}, {0, 0});
-      PlannerNodeTestPeer::acceptOdometryFacing(*node, endpoint, 0, 0, 2);
-      response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-      PlannerNodeTestPeer::plan(*node, response);
-      ASSERT_GE(response->path.size(), 2u);
-      ASSERT_LT(response->path.back().position.x, 0.8);
-    }
-    // Cancellation at x=3, on either the outward or reverse leg. This is
-    // farther than 2 m from the refuge and far from the original endpoint.
-    PlannerNodeTestPeer::setLattice(*node, {-3, 0}, {2.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 3);
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_NEAR(response->path.front().position.x, 3, 0.1);
-    EXPECT_LT(response->path.back().position.x, 0.8);
-    EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    for (const auto& pose : response->path) EXPECT_NEAR(pose.orientation.z, 0, 1e-6);
-    const auto refuge = response->path.back().position;
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, refuge.x, refuge.y, 0, 4);
-    EXPECT_EQ(PlannerNodeTestPeer::storedReversePoses(*node), 0u);
-  }
-}
-
-TEST_F(PlannerNodeTest, ReturnHomeFromANarrowEndpointUsesAndKeepsTheReverseCorridor) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  EXPECT_EQ(Service::Response::DEPARTURE_FIRST, 5);
-  MolaFloorProduct map(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("objective_reverse_exit");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, map.serve());
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto entry = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, entry);
-  ASSERT_GE(entry->path.size(), 2u);
-  ASSERT_GT(entry->path.back().position.x, 4.0);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, entry->path.back().position.x, 0, 0, 2);
-  auto request = std::make_shared<Service::Request>();
-  request->component_id = "component:test";
-  request->map_epoch = 1;
-  request->objective = Service::Request::RETURN_HOME;
-  request->goal.position.x = -0.8;
-  request->goal.position.y = 0;
-  request->goal.position.z = entry->path.front().position.z;
-  request->goal.orientation.w = 1;
-  auto response = std::make_shared<Service::Response>();
-  PlannerNodeTestPeer::objective(*node, request, response);
-  EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-  ASSERT_EQ(response->status, Service::Response::DEPARTURE_FIRST) << response->reason;
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_LT(response->path.back().position.x, 0.8);
-  for (const auto& pose : response->path) EXPECT_NEAR(pose.orientation.z, 0, 1e-6);
-  EXPECT_FALSE(response->reason.empty());
-  EXPECT_EQ(response->component_id, request->component_id);
-  EXPECT_EQ(response->map_epoch, request->map_epoch);
-  const auto refuge = response->path.back().position;
-  EXPECT_GT(std::abs(refuge.x - request->goal.position.x), 0.001);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, refuge.x, refuge.y, 0, 3);
-  response = std::make_shared<Service::Response>();
-  PlannerNodeTestPeer::objective(*node, request, response);
-  ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
-  ASSERT_FALSE(response->path.empty());
-  EXPECT_NEAR(response->path.back().position.x, request->goal.position.x, 0.001);
-  EXPECT_NEAR(response->path.back().position.y, request->goal.position.y, 0.001);
-  EXPECT_NEAR(response->path.back().position.z, request->goal.position.z, 0.001);
-}
-
-TEST_F(PlannerNodeTest, ObjectiveDepartureTerrainCertificationUsesRequestDeadline) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  MolaFloorProduct map(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("departure_terrain_budget");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, map.serve());
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto entry = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, entry);
-  ASSERT_GE(entry->path.size(), 2u);
-  ASSERT_GT(entry->path.back().position.x, 4.0);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, entry->path.back().position.x, 0, 0, 2);
-  auto request = std::make_shared<Service::Request>();
-  request->component_id = "component:test";
-  request->map_epoch = 1;
-  request->objective = Service::Request::RETURN_HOME;
-  request->goal.position.x = -0.8;
-  request->goal.position.z = entry->path.front().position.z;
-  request->goal.orientation.w = 1;
-  auto response = std::make_shared<Service::Response>();
-  bool final_phase_reached = false;
-  bool deadline_active = false;
-  // The departure answered is the stored exit: the escape memory it would
-  // keep differs from what the entry plan left (review r1, P2).
-  ASSERT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-  const auto memory = PlannerNodeTestPeer::reverseExitMemory(*node);
-  mgg::PlanningCancellationScope instrument([&] {
-    if (!final_phase_reached && !response->path.empty()) {
-      final_phase_reached = true;
-      deadline_active = PlannerNodeTestPeer::requestDeadlineActive(*node);
-      PlannerNodeTestPeer::expireRequestDeadline(*node);
-    }
-    return false;
-  });
-  PlannerNodeTestPeer::objective(*node, request, response);
-  ASSERT_TRUE(final_phase_reached);
-  EXPECT_TRUE(deadline_active);
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, Service::Response::UNREACHABLE) << response->reason;
-  EXPECT_NE(response->reason.find("budget exceeded"), std::string::npos);
-  // Nothing was sent: no retreat along it is remembered.
-  EXPECT_TRUE(PlannerNodeTestPeer::reverseExitMemory(*node) == memory);
-}
-
-TEST_F(PlannerNodeTest, ARefugeArrivalBandNeedsNoSecondDepartureAfterAnEarlyStop) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  for (double short_by : {0.0, 0.05, 0.15, 0.225, 0.30, 0.35}) {
-    SCOPED_TRACE(short_by);
-    MolaFloorProduct map(-2, 7, -2, 2,
-        {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-    auto node = makeNode("arrival_band_refuge");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, map.serve());
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto entry = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, entry);
-    ASSERT_GE(entry->path.size(), 2u);
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, entry->path.back().position.x, 0, 0, 2);
-    auto request = std::make_shared<Service::Request>();
-    request->component_id = "component:test";
-    request->map_epoch = 1;
-    request->objective = Service::Request::RETURN_HOME;
-    request->goal.position.x = -0.8;
-    request->goal.position.z = entry->path.front().position.z;
-    request->goal.orientation.w = 1;
-    auto response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    ASSERT_EQ(response->status, Service::Response::DEPARTURE_FIRST) << response->reason;
-    ASSERT_GE(response->path.size(), 2u);
-    const double stopped = response->path.back().position.x + short_by;
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, stopped, 0, 0, 3);
-    EXPECT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-        PlannerNodeTestPeer::drivingState(*node, stopped, 0, 0)));
-    response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    EXPECT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
-    if (response->status == Service::Response::SUCCEEDED) {
-      ASSERT_FALSE(response->path.empty());
-      EXPECT_NEAR(response->path.back().position.x, -0.8, 0.001);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, AChangedArrivalBandExtendsTheExitAlongTheRetainedEntry) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  for (bool during_retention : {false, true}) {
-    SCOPED_TRACE(during_retention);
-    MolaFloorProduct before(-2, 8, -2, 2,
-        {{{1.0, 8, 0.4, 0.6}}, {{1.0, 8, -0.6, -0.4}}});
-    auto node = makeNode("extend_arrival_band");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, before.serve());
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto entry = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, entry);
-    ASSERT_GE(entry->path.size(), 2u);
-    const auto old_refuge = PlannerNodeTestPeer::storedRefuge(*node);
-    ASSERT_GT(old_refuge.x(), 0.1);
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 2);
-    auto request = std::make_shared<Service::Request>();
-    request->component_id = "component:test";
-    request->map_epoch = 1;
-    request->objective = Service::Request::RETURN_HOME;
-    request->goal.position.x = -0.8;
-    request->goal.position.z = old_refuge.z();
-    request->goal.orientation.w = 1;
-    request->objective = Service::Request::NAVIGATE;
-    request->goal.position.x = 5.5;
-    auto response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
-    // A forward continuation must retain the entry beyond the refuge too.
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 5.5, 0, 0, 3);
-    request->objective = Service::Request::RETURN_HOME;
-    request->goal.position.x = -0.8;
-    response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    ASSERT_EQ(response->status, Service::Response::DEPARTURE_FIRST);
-    // Even after sending a retreat, retain the known entry beyond its refuge.
-    MolaFloorProduct changed(-2, 8, -2, 2,
-        {{{0.8, 8, 0.4, 0.6}}, {{0.8, 8, -0.6, -0.4}}});
-    PlannerNodeTestPeer::useMolaMap(*node, changed.serve());
-    if (during_retention) {
-      PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 4);
-      std::vector<mgg::StateVec> continued;
-      for (int i = 30; i <= 55; ++i) continued.emplace_back(i * 0.1, 0, old_refuge.z(), 0);
-      EXPECT_TRUE(PlannerNodeTestPeer::retainPath(*node, continued).empty());
-    }
-    response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    ASSERT_EQ(response->status, Service::Response::DEPARTURE_FIRST) << response->reason;
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_LT(response->path.back().position.x, old_refuge.x() - 0.1);
-  }
-
-}
-
-TEST_F(PlannerNodeTest, AnEntryTooShortToExtendTheBandUsesDepartureOrBlocks) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  for (double stopped : {1.0, 5.0}) {
-    auto node = makeNode("insufficient_entry_band");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    MolaFloorProduct before(-2, 8, -2, 2,
-        {{{1.2, 8, 0.4, 0.6}}, {{1.2, 8, -0.6, -0.4}}});
-    PlannerNodeTestPeer::useMolaMap(*node, before.serve());
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0.3, 0, 0, 1);
-    auto entry = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, entry);
-    ASSERT_GE(entry->path.size(), 2u);
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, stopped, 0, 0, 2);
-    // The now-required band-safe endpoint lies before the retained entry's
-    // root at x=0.3. Do not invent an unchecked extension of that corridor.
-    MolaFloorProduct changed(-2, 8, -2, 2,
-        {{{0.8, 8, 0.4, 0.6}}, {{0.8, 8, -0.6, -0.4}}});
-    PlannerNodeTestPeer::useMolaMap(*node, changed.serve());
-    auto request = std::make_shared<Service::Request>();
-    request->component_id = "component:test";
-    request->map_epoch = 1;
-    request->objective = Service::Request::RETURN_HOME;
-    request->goal.position.x = -0.8;
-    request->goal.position.z = entry->path.front().position.z;
-    request->goal.orientation.w = 1;
-    auto response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    if (stopped == 1.0) {
-      ASSERT_EQ(response->status, Service::Response::DEPARTURE_FIRST) << response->reason;
-      EXPECT_NE(response->reason.find("validated departure"), std::string::npos);
-      ASSERT_GE(response->path.size(), 2u);
-      for (double short_by : {0.0, 0.1, 0.225, 0.35}) {
-        const auto& end = response->path.back().position;
-        EXPECT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-            mgg::StateVec(end.x + short_by, end.y, end.z, 0)));
-      }
-    } else {
-      EXPECT_EQ(response->status, Service::Response::BLOCKED) << response->reason;
-      EXPECT_TRUE(response->path.empty());
-      EXPECT_NE(response->reason.find("arrival band"), std::string::npos);
-      EXPECT_NE(response->reason.find("validated departure refused"), std::string::npos);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, ReverseBoundIncludesTheRefugeArrivalBandExtension) {
-  for (double end : {6.0, 6.2}) {
-    auto node = makeNode("refuge_band_bound");
-    MolaFloorProduct map(-2, 8, -2, 2,
-        {{{0.8, 8, 0.4, 0.6}}, {{0.8, 8, -0.6, -0.4}}});
-    PlannerNodeTestPeer::useMolaMap(*node, map.serve());
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    const auto root = PlannerNodeTestPeer::drivingState(*node, 0, 0, 0);
-    std::vector<mgg::StateVec> path;
-    for (int i = 0; i <= std::lround(end * 10); ++i) path.emplace_back(i * 0.1, 0, root.z(), 0);
-    const auto refusal = PlannerNodeTestPeer::retainPath(*node, path);
-    if (end == 6.0) {
-      EXPECT_TRUE(refusal.empty());
-      EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    } else {
-      EXPECT_FALSE(refusal.empty());
-      EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, AnObjectiveNeverSucceedsWithARoomlessInitialTurnOutsideTheArrivalBand) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  // All three outcomes of a room-less objective start: retained reverse,
-  // no retained exit but validated departure, and neither exit available.
-  for (const int branch : {0, 1, 2}) {
-    SCOPED_TRACE(branch);
-    MolaFloorProduct corridor(-3, 8, -2, 2,
-        {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-    auto node = makeNode("early_refuge_objective");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, corridor.serve());
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto entry = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, entry);
-    ASSERT_GE(entry->path.size(), 2u);
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, entry->path.back().position.x, 0, 0, 2);
-    auto request = std::make_shared<Service::Request>();
-    request->component_id = "component:test";
-    request->map_epoch = 1;
-    request->objective = Service::Request::RETURN_HOME;
-    request->goal.position.x = -0.8;
-    request->goal.position.z = entry->path.front().position.z;
-    request->goal.orientation.w = 1;
-    auto response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    ASSERT_EQ(response->status, Service::Response::DEPARTURE_FIRST) << response->reason;
-    ASSERT_GE(response->path.size(), 2u);
-    const double stopped = response->path.back().position.x + 0.55;
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, stopped, 0, 0, 3);
-    EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    if (branch != 0) PlannerNodeTestPeer::clearStoredReverseExit(*node);
-    MolaFloorProduct no_refuge(-3, 8, -2, 2,
-        {{{-2, 7, 0.4, 0.6}}, {{-2, 7, -0.6, -0.4}}});
-    if (branch == 2) PlannerNodeTestPeer::useMolaMap(*node, no_refuge.serve());
-    ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-        PlannerNodeTestPeer::drivingState(*node, stopped, 0, 0)));
-    response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    // Invariant: matching the goal never licenses a turn at this root.
-    EXPECT_NE(response->status, Service::Response::SUCCEEDED);
-    const auto expected = branch == 2 ? Service::Response::BLOCKED : Service::Response::DEPARTURE_FIRST;
-    EXPECT_EQ(response->status, expected) << response->reason;
-    EXPECT_FALSE(response->reason.empty());
-    if (response->status != expected) continue;
-    if (branch == 2) {
-      EXPECT_TRUE(response->path.empty());
-      EXPECT_NE(response->reason.find("stored reverse exit unavailable"), std::string::npos);
-      EXPECT_NE(response->reason.find("validated departure refused"), std::string::npos);
-    } else {
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_NEAR(response->path.front().position.x, stopped, 1e-6);
-      EXPECT_LT(response->path.back().position.x, stopped);
-      for (const auto& pose : response->path) EXPECT_NEAR(pose.orientation.z, 0, 1e-6);
-      EXPECT_NE(response->reason.find(branch == 0 ? "stored reverse exit revalidated"
-                                                : "validated departure"), std::string::npos);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, ARefusedStoredRefugeStillAllowsAValidatedStraightDeparture) {
-  MolaFloorProduct entry(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("lost_refuge_departure");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  // The old refuge at x=0 lost turn room, but new observations show an
-  // opening ahead of x=3.4. The ordinary terrain-validated departure fits.
-  MolaFloorProduct changed(-2, 7, -2, 2,
-      {{{-0.8, 3.4, 0.4, 0.6}}, {{-0.8, 3.4, -0.6, -0.4}}});
-  PlannerNodeTestPeer::useMolaMap(*node, changed.serve());
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 2);
-  const auto root = PlannerNodeTestPeer::drivingState(*node, 3, 0, 0);
-  std::vector<mgg::StateVec> departure;
-  bool reverse = false;
-  ASSERT_TRUE(PlannerNodeTestPeer::straightDeparture(*node, root, departure, reverse));
-  ASSERT_FALSE(reverse);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_GE(response->path.back().position.x, 3.8 - 1e-9);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), 0);
-}
-
-TEST_F(PlannerNodeTest, AnObjectiveWithALostRefugeUsesAValidatedDepartureFirst) {
-  MolaFloorProduct entry(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("lost_refuge_departure");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  // The old refuge at x=0 lost turn room, but new observations show an
-  // opening ahead of x=3.4. The ordinary terrain-validated departure fits.
-  MolaFloorProduct changed(-2, 7, -2, 2,
-      {{{-0.8, 3.4, 0.4, 0.6}}, {{-0.8, 3.4, -0.6, -0.4}}});
-  PlannerNodeTestPeer::useMolaMap(*node, changed.serve());
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 2);
-  const auto root = PlannerNodeTestPeer::drivingState(*node, 3, 0, 0);
-  std::vector<mgg::StateVec> departure;
-  bool reverse = false;
-  ASSERT_TRUE(PlannerNodeTestPeer::straightDeparture(*node, root, departure, reverse));
-  ASSERT_FALSE(reverse);
-  using Service = mgg_msgs::srv::PlanObjective;
-  auto request = std::make_shared<Service::Request>();
-  request->component_id = "component:test";
-  request->map_epoch = 1;
-  request->objective = Service::Request::RETURN_HOME;
-  request->goal.position.x = std::nan("");
-  request->goal.position.y = std::nan("");
-  request->goal.orientation.w = 1;
-  auto objective = std::make_shared<Service::Response>();
-  PlannerNodeTestPeer::objective(*node, request, objective);
-  ASSERT_EQ(objective->status, Service::Response::DEPARTURE_FIRST) << objective->reason;
-  ASSERT_GE(objective->path.size(), 2u);
-  EXPECT_GE(objective->path.back().position.x, 3.8 - 1e-9);
-  EXPECT_NE(objective->reason.find("validated departure"), std::string::npos);
-  for (double short_by : {0.0, 0.1, 0.225, 0.35}) {
-    const auto& end = objective->path.back().position;
-    EXPECT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-        mgg::StateVec(end.x - short_by, end.y, end.z, 0)));
-  }
-}
-
-TEST_F(PlannerNodeTest, ObjectiveDepartureRefusalPreservesExplorationState) {
-  MolaFloorProduct entry(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("lost_refuge_departure");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  // The old refuge at x=0 lost turn room, but new observations show an
-  // opening ahead of x=3.4. The ordinary terrain-validated departure fits.
-  MolaFloorProduct changed(-2, 7, -2, 2,
-      {{{-0.8, 7, 0.4, 0.6}}, {{-0.8, 7, -0.6, -0.4}}});
-  PlannerNodeTestPeer::useMolaMap(*node, changed.serve());
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 2);
-  using Service = mgg_msgs::srv::PlanObjective;
-  auto request = std::make_shared<Service::Request>();
-  request->component_id = "component:test";
-  request->map_epoch = 1;
-  request->objective = Service::Request::RETURN_HOME;
-  request->goal.position.x = std::nan("");
-  request->goal.position.y = std::nan("");
-  request->goal.orientation.w = 1;
-  auto objective = std::make_shared<Service::Response>();
-  const auto before = PlannerNodeTestPeer::bestPath(*node);
-  const int departures = PlannerNodeTestPeer::boxedInDepartures(*node);
-  const int refusals = PlannerNodeTestPeer::boxedInWithoutDeparture(*node);
-  PlannerNodeTestPeer::objective(*node, request, objective);
-  ASSERT_EQ(objective->status, Service::Response::BLOCKED) << objective->reason;
-  EXPECT_TRUE(objective->path.empty());
-  EXPECT_NE(objective->reason.find("stored reverse exit refused"), std::string::npos);
-  EXPECT_NE(objective->reason.find("validated departure refused"), std::string::npos);
-  EXPECT_EQ(PlannerNodeTestPeer::bestPath(*node), before);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInDepartures(*node), departures);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), refusals);
-}
-
-TEST_F(PlannerNodeTest, ANewForwardPathInsideTheCorridorKeepsItsBoundedReverseExit) {
-  for (const bool over_bound : {false, true}) {
-    MolaFloorProduct entry(-2, 10, -2, 2,
-        {{{0.8, 9, 0.4, 0.6}}, {{0.8, 9, -0.6, -0.4}}});
-    auto node = makeNode("continued_corridor_entry");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    ASSERT_LT(response->path.back().position.x, 5.2);
-    // The initial entry starts before the chosen refuge. Its first odometry
-    // update must not be mistaken for leaving the stored entry route.
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0.01, 0, 0, 2);
-    EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    const double mouth = over_bound ? 7.2 : 5.2;
-    MolaFloorProduct open_ahead(-2, 10, -2, 2,
-        {{{0.8, mouth, 0.4, 0.6}}, {{0.8, mouth, -0.6, -0.4}}});
-    PlannerNodeTestPeer::useMolaMap(*node, open_ahead.serve());
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 2);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {over_bound ? 5.5 : 3.5, 0});
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    if (over_bound) {
-      // The over-bound continuation is refused; the same request reverses
-      // to the old refuge instead of returning no path (mgg-run14 (a)).
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_NEAR(response->path.front().position.x, 3, 0.1);
-      EXPECT_LT(response->path.back().position.x, 0.8);
-      PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
-    } else {
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_GT(response->path.back().position.x, 5.7);
-      // Cancel beyond the first entry's endpoint, still before turn room.
-      PlannerNodeTestPeer::acceptOdometryFacing(*node, 5.5, 0, 0, 3);
-      ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-          PlannerNodeTestPeer::drivingState(*node, 5.5, 0, 0)));
-      PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
-    }
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_LT(response->path.back().position.x, 0.8);
-  }
-}
-
-TEST_F(PlannerNodeTest, ForwardObjectivesKeepOptionalBoundedEscapeWithoutVetoingTheGoal) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  for (const bool over_bound : {false, true}) {
-    MolaFloorProduct entry(-2, 10, -2, 2,
-        {{{0.8, 9, 0.4, 0.6}}, {{0.8, 9, -0.6, -0.4}}});
-    auto node = makeNode("objective_corridor_memory");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto exploration = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, exploration);
-    ASSERT_GE(exploration->path.size(), 2u);
-    const double mouth = over_bound ? 7.2 : 5.2;
-    MolaFloorProduct open_ahead(-2, 10, -2, 2,
-        {{{0.8, mouth, 0.4, 0.6}}, {{0.8, mouth, -0.6, -0.4}}});
-    PlannerNodeTestPeer::useMolaMap(*node, open_ahead.serve());
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 2);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {6, 0});
-    auto request = std::make_shared<Service::Request>();
-    request->component_id = "component:test";
-    request->map_epoch = 1;
-    request->objective = Service::Request::NAVIGATE;
-    request->goal.position.x = mouth + 0.8;
-    request->goal.position.z = exploration->path.front().position.z;
-    request->goal.orientation.w = 1;
-    const auto before = PlannerNodeTestPeer::bestPath(*node);
-    auto response = std::make_shared<Service::Response>();
-    PlannerNodeTestPeer::objective(*node, request, response);
-    ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
-    ASSERT_FALSE(response->path.empty());
-    EXPECT_NEAR(response->path.back().position.x, request->goal.position.x, 0.001);
-    EXPECT_EQ(PlannerNodeTestPeer::bestPath(*node), before);
-    EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    if (over_bound) {
-      EXPECT_NE(response->reason.find("escape corridor not retained"), std::string::npos);
-      PlannerNodeTestPeer::acceptOdometryFacing(*node, 7.5, 0, 0, 3);
-      EXPECT_EQ(PlannerNodeTestPeer::storedReversePoses(*node), 0u);
-    } else {
-      PlannerNodeTestPeer::acceptOdometryFacing(*node, 5.5, 0, 0, 3);
-      response = std::make_shared<Service::Response>();
-      PlannerNodeTestPeer::objective(*node, request, response);
-      ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
-      EXPECT_NEAR(response->path.back().position.x, request->goal.position.x, 0.001);
-      request->objective = Service::Request::RETURN_HOME;
-      request->goal.position.x = -0.8;
-      response = std::make_shared<Service::Response>();
-      PlannerNodeTestPeer::objective(*node, request, response);
-      ASSERT_EQ(response->status, Service::Response::DEPARTURE_FIRST) << response->reason;
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_LT(response->path.back().position.x, 0.8);
-      for (const auto& pose : response->path) EXPECT_NEAR(pose.orientation.z, 0, 1e-6);
-      EXPECT_EQ(PlannerNodeTestPeer::bestPath(*node), before);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, OptionalObjectiveEscapeMemoryUsesTheProjectedBodyNotRoadmapHeight) {
-  using Service = mgg_msgs::srv::PlanObjective;
-  auto node = makeNode("objective_memory_projected_body");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setTour(*node, false, 0.0);  // retain the full local entry
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::observeFloor(*node, -2, 8, -2, 2);
-  PlannerNodeTestPeer::observeLowCorridorWalls(*node);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto entry = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, entry);
-  ASSERT_GE(entry->path.size(), 2u);
-  ASSERT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 2);
-  const auto projected = PlannerNodeTestPeer::drivingState(*node, 3, 0, 0);
-  auto roadmap_start = projected;
-  roadmap_start.z() += 0.09;  // reused roadmap vertex within its 0.1 m link tolerance
-  auto goal = projected;
-  goal.x() = 6;
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node, projected));
-  ASSERT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node, roadmap_start));
-  PlannerNodeTestPeer::replaceGlobalRoute(*node, roadmap_start, goal);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});  // objective uses the roadmap
-  auto request = std::make_shared<Service::Request>();
-  request->objective = Service::Request::NAVIGATE;
-  request->goal.position.x = goal.x();
-  request->goal.position.z = goal.z();
-  request->goal.orientation.w = 1;
-  auto response = std::make_shared<Service::Response>();
-  PlannerNodeTestPeer::objective(*node, request, response);
-  ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_NEAR(response->path.front().position.z, roadmap_start.z(), 1e-6);
-  EXPECT_NEAR(response->path.back().position.x, goal.x(), 0.001);
-  // Whether extension validates or merely preserves the old corridor, a
-  // stale high start must not erase escape memory at this room-less body.
-  EXPECT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-}
-
-TEST_F(PlannerNodeTest, RouteAndStoredExitRoomGatesUseTheProjectedCurrentPose) {
-  MolaFloorProduct floor(-2, 2, -2, 2);
-  auto node = makeNode("projected_room_gate");
-  PlannerNodeTestPeer::useMolaMap(*node, floor.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  const auto start = PlannerNodeTestPeer::drivingState(*node, 0, 0, 0);
-  ASSERT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node, start));
-  // The roadmap's old height has no observed ground below it, while the
-  // projected actual body does have room. Both decisions must use the latter.
-  EXPECT_FALSE(PlannerNodeTestPeer::routeStartsWithTurnWithoutRoom(*node,
-      {{0, 0, 3}, {-1, 0, 3}}));
-  const auto note = PlannerNodeTestPeer::storedRoomGateNote(*node, start);
-  EXPECT_NE(note.find("turn room"), std::string::npos) << note;
-}
-
-TEST_F(PlannerNodeTest, AnEmptySelectionWithNewTurningRoomDoesNotTryItsStoredExit) {
-  MolaFloorProduct narrow(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("new_root_turning_room");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, narrow.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  const double endpoint = response->path.back().position.x;
-  MolaFloorProduct open(-2, 7, -2, 2);
-  PlannerNodeTestPeer::useMolaMap(*node, open.serve());
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, endpoint, 0, 0, 2);
-  const auto summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-  EXPECT_EQ(summary.find("stored reverse exit"), std::string::npos) << summary;
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), 0);
-}
-
-TEST_F(PlannerNodeTest, AFailedRetentionExcludesTheEndpointOnTheNextSelection) {
-  MolaFloorProduct clear(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-  auto node = makeNode("retention_exclusion");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto first = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_GE(first.size(), 2u);
-  const auto failed_endpoint = first.back().head<3>().eval();
-  MolaFloorProduct blocked(-2, 7, -2, 2,
-      {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}, {{2.8, 3, -2, 2}}});
-  PlannerNodeTestPeer::useMolaMap(*node, blocked.serve());
-  PlannerNodeTestPeer::unrelatedTourTarget(*node);
-  const auto refusal = PlannerNodeTestPeer::retainBestPath(*node);
-  EXPECT_NE(refusal.find("reverse exit retention refused"), std::string::npos);
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), 42u);
-  ASSERT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  // A request rejected before selection must not consume the queued retry
-  // exclusion; it belongs to the next actual endpoint selection.
-  auto request = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
-  auto response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
-  PlannerNodeTestPeer::objective(*node, request, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlanObjective::Response::STALE_REVISION);
-  PlannerNodeTestPeer::buildWithoutOdometry(*node);
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto next = PlannerNodeTestPeer::bestPath(*node);
-  EXPECT_TRUE(next.empty() || (next.back().head<3>() - failed_endpoint).norm() > 0.35);
-}
-
-// diag-run14 §1, §5 item 1: a Bunker stopped where it cannot turn, inside
-// its retained corridor. Its stored exit is refused (entry heading
-// mismatch), and the forward candidates end beyond the 6 m reverse bound.
-// Run 14 refused A, then B, then A again, each time with NO_PATH, until the
-// trial ended. Now each plan sends a path, departs, or reports boxed in, and
-// a path follows.
-TEST_F(PlannerNodeTest, Run14RoomlessCorridorEndWithARefusedExitDoesNotLivelock) {
-  // 1.2 m wide: still no room to turn the 1.2 x 0.3 m body.
-  MolaFloorProduct entry(-2, 10, -2, 2,
-      {{{1.0, 9, 0.6, 0.8}}, {{1.0, 9, -0.8, -0.6}}});
-  auto node = makeNode("run14_retention_livelock");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.2, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0.01, 0, 0, 2);
-  ASSERT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-  MolaFloorProduct open_ahead(-2, 10, -2, 2,
-      {{{1.0, 7.2, 0.6, 0.8}}, {{1.0, 7.2, -0.8, -0.6}}});
-  PlannerNodeTestPeer::useMolaMap(*node, open_ahead.serve());
-  // Stopped 0.3 m to the side of the entry line, facing along it: joining
-  // the corridor 0.5 m back needs a 37-degree heading, beyond the
-  // 30-degree departure envelope (entry heading mismatch).
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0.3, 0, 3);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-      PlannerNodeTestPeer::drivingState(*node, 3, 0.3, 0)));
-  bool sent = false;
-  for (int plan = 0; plan < 4 && !sent; ++plan) {
-    SCOPED_TRACE(plan);
-    const int boxed = PlannerNodeTestPeer::boxedInWithoutDeparture(*node);
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    sent = !response->path.empty();
-    EXPECT_TRUE(sent || PlannerNodeTestPeer::boxedInWithoutDeparture(*node) > boxed);
-  }
-  EXPECT_TRUE(sent);
-}
-
-// mgg-run14 (a): a refused retention falls back in the same request, as the
-// boxed-in branch does: the stored exit first, then a validated departure.
-TEST_F(PlannerNodeTest, ARefusedRetentionFallsBackToTheStoredExitThenADeparture) {
-  for (const bool refuge_lost : {false, true}) {
-    SCOPED_TRACE(refuge_lost);
-    MolaFloorProduct entry(-2, 10, -2, 2,
-        {{{0.8, 9, 0.4, 0.6}}, {{0.8, 9, -0.6, -0.4}}});
-    auto node = makeNode("retention_fallback");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0.01, 0, 0, 2);
-    ASSERT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    // Open ahead: the forward candidates end beyond the 6 m bound from the
-    // refuge behind. With the refuge lost, the corridor runs back past the
-    // old refuge instead, and opens 0.4 m ahead of the robot.
-    MolaFloorProduct changed(-2, 10, -2, 2, refuge_lost
-        ? std::vector<std::array<double, 4>>{{-0.8, 3.4, 0.4, 0.6}, {-0.8, 3.4, -0.6, -0.4}}
-        : std::vector<std::array<double, 4>>{{0.8, 7.2, 0.4, 0.6}, {0.8, 7.2, -0.6, -0.4}});
-    PlannerNodeTestPeer::useMolaMap(*node, changed.serve());
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 3);
-    ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-        PlannerNodeTestPeer::drivingState(*node, 3, 0, 0)));
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_NEAR(response->path.front().position.x, 3, 0.1);
-    if (refuge_lost) {
-      // A validated straight departure ahead to the opening.
-      EXPECT_GE(response->path.back().position.x, 3.8 - 1e-9);
-      EXPECT_LE(pathLength(response->path), mgg::kDepartureMaxM + 1e-6);
-    } else {
-      // The stored exit, reversing to the refuge with the entry heading.
-      EXPECT_LT(response->path.back().position.x, 0.8);
-      for (const auto& pose : response->path) EXPECT_NEAR(pose.orientation.z, 0, 1e-6);
-    }
-  }
-}
-
-// mgg-run14 (b): refused endpoints accumulate while the robot stays within
-// 0.5 m of where the first was refused, so selection cannot alternate
-// between two refused candidates.
-TEST_F(PlannerNodeTest, RetentionRefusalsAccumulateUntilTheRobotMoves) {
-  const std::vector<std::array<double, 4>> corridor{{0.8, 7, 0.4, 0.6}, {0.8, 7, -0.6, -0.4}};
-  auto blocked_walls = corridor;
-  blocked_walls.push_back({1.0, 1.2, -2, 2});
-  MolaFloorProduct clear(-2, 7, -2, 2, corridor);
-  MolaFloorProduct blocked(-2, 7, -2, 2, blocked_walls);
-  auto node = makeNode("retention_exclusions_accumulate");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  std::vector<Eigen::Vector3d> refused;
-  for (int i = 0; i < 3; ++i) {
-    SCOPED_TRACE(i);
-    PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-    PlannerNodeTestPeer::buildLocalGraph(*node);
-    const auto path = PlannerNodeTestPeer::bestPath(*node);
-    // Neither A nor B again: another end, or none left.
-    for (const auto& earlier : refused) {
-      EXPECT_TRUE(path.empty() || (path.back().head<3>() - earlier).norm() > 0.35);
-    }
-    if (i == 2) break;
-    ASSERT_GE(path.size(), 2u);
-    PlannerNodeTestPeer::useMolaMap(*node, blocked.serve());
-    const auto note = PlannerNodeTestPeer::retainBestPath(*node);
-    ASSERT_NE(note.find("reverse exit retention refused"), std::string::npos) << note;
-    refused.push_back(path.back().head<3>());
-  }
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusions(*node), 2u);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0.4, 0, 0, 2);
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusions(*node), 2u);
-  // More than 0.5 m from where the first was refused: forgotten.
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, -0.6, 0, 0, 3);
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusions(*node), 0u);
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  ASSERT_GE(PlannerNodeTestPeer::bestPath(*node).size(), 2u);
-  PlannerNodeTestPeer::useMolaMap(*node, blocked.serve());
-  PlannerNodeTestPeer::retainBestPath(*node);
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusions(*node), 1u);
-  // A new map epoch re-anchors the coordinates: forgotten too.
-  MolaFloorProduct next_epoch(-2, 7, -2, 2, {}, {}, 2);
-  PlannerNodeTestPeer::useMolaMap(*node, next_epoch.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, -0.6, 0, 0, 4);
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusions(*node), 0u);
-}
-
-// mgg-run14 (b): when the exclusions leave selection no candidate, a robot
-// with no room to turn gets the boxed-in handling, not a bare no path.
-TEST_F(PlannerNodeTest, RetentionExclusionsThatExhaustSelectionAreBoxedIn) {
-  MolaFloorProduct opening(-2, 7, -2, 2,
-      {{{-0.8, 3.4, 0.4, 0.6}}, {{-0.8, 3.4, -0.6, -0.4}}});
-  auto node = makeNode("retention_exclusions_boxed_in");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, opening.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {2, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0, 0, 1);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-      PlannerNodeTestPeer::drivingState(*node, 3, 0, 0)));
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  ASSERT_GE(PlannerNodeTestPeer::bestPath(*node).size(), 2u);
-  const auto root = PlannerNodeTestPeer::drivingState(*node, 3, 0, 0);
-  for (double x = 3.5; x <= 5.0; x += 0.5) {
-    PlannerNodeTestPeer::excludeReverseExitEndpoint(*node, {x, 0, root.z()});
-  }
-  const int departures = PlannerNodeTestPeer::boxedInDepartures(*node);
-  const auto summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_NE(summary.find("boxed in"), std::string::npos) << summary;
-  // The straight departure ahead to the opening at x = 3.4.
-  const auto path = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_GE(path.size(), 2u) << summary;
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInDepartures(*node), departures + 1);
-  EXPECT_GE(path.back().x(), 3.8 - 1e-9);
-}
-
-// mgg-run14 (c): a stored exit refused at the current pose for a static
-// reason is dropped; it cannot be driven from here and would only force the
-// extension veto on every new path. A peer on an edge is transient: kept.
-
-// mgg-run14 review r0, issue 1: the only forward candidate fails
-// extension-mode retention; the stored exit is refused for heading and
-// dropped, and no departure exists. Its exclusion was judged against the
-// dropped corridor, so it goes too: judged fresh, the path is sent.
-TEST_F(PlannerNodeTest, AStoredExitRefusedForAStaticReasonIsDropped) {
-  for (const int refusal : {0, 1}) {  // heading mismatch, mapped wall
-    SCOPED_TRACE(refusal);
-    MolaFloorProduct entry(-2, 7, -2, 2,
-        {{{0.8, 7, 0.4, 0.6}}, {{0.8, 7, -0.6, -0.4}}});
-    auto node = makeNode("stored_exit_dropped");
-    PlannerNodeTestPeer::seeGroundContinuation(*node);
-    PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-    PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_GE(response->path.size(), 2u);
-    const double endpoint = response->path.back().position.x;
-    ASSERT_GT(endpoint, 4.0);
-    std::vector<std::array<double, 4>> walls = {
-        {0.8, 7, 0.4, 0.6}, {0.8, 7, -0.6, -0.4}, {endpoint + 0.6, endpoint + 0.8, -2, 2}};
-    if (refusal == 1) walls.push_back({2.8, 3.0, -2, 2});
-    MolaFloorProduct arrived(-2, 7, -2, 2, walls);
-    PlannerNodeTestPeer::useMolaMap(*node, arrived.serve());
-    PlannerNodeTestPeer::setLattice(*node, {0, 0}, {0, 0});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, endpoint - 0.2, 0,
-                                              refusal == 0 ? 0.7 : 0.0, 2);
-    ASSERT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-    const auto summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-    EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-    EXPECT_NE(summary.find("stored reverse exit refused"), std::string::npos) << summary;
-    EXPECT_EQ(PlannerNodeTestPeer::storedReversePoses(*node), 0u);
-    EXPECT_NE(summary.find("stored reverse exit dropped: "), std::string::npos) << summary;
-  }
-}
-
-TEST_F(PlannerNodeTest, ADroppedCorridorClearsTheExclusionsJudgedAgainstIt) {
-  MolaFloorProduct entry(-2, 10, -2, 2,
-      {{{1.0, 9, 0.6, 0.8}}, {{1.0, 9, -0.8, -0.6}}});
-  auto node = makeNode("dropped_corridor_exclusions");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::useMolaMap(*node, entry.serve());
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.2, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0.01, 0, 0, 2);
-  ASSERT_GT(PlannerNodeTestPeer::storedReversePoses(*node), 1u);
-  MolaFloorProduct open_ahead(-2, 10, -2, 2,
-      {{{1.0, 7.2, 0.6, 0.8}}, {{1.0, 7.2, -0.8, -0.6}}});
-  PlannerNodeTestPeer::useMolaMap(*node, open_ahead.serve());
-  // As in the run-14 regression: entry heading mismatch at (3, 0.3). The
-  // lattice reaches x = 8, so one end beyond the corridor mouth has room.
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 3, 0.3, 0, 3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5, 0});
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_TRUE(response->path.empty());
-  EXPECT_EQ(PlannerNodeTestPeer::storedReversePoses(*node), 0u);
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusions(*node), 0u);
-  bool sent = false;
-  for (int plan = 0; plan < 3 && !sent; ++plan) {
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    sent = !response->path.empty();
-  }
-  ASSERT_TRUE(sent);
-  EXPECT_GT(response->path.back().position.x, 7.2);
-}
-
-// mgg-run14 review r1, issue 1: a global-only exclusion. The route to a
-// remote frontier fails retention after a compatible map update; the next
-// update restores its escape. Its exclusion lasts 10 plan requests; then the
-// frontier is judged again by normal routing and retention, and sent.
-TEST_F(PlannerNodeTest, AGlobalOnlyExcludedFrontierIsRoutedAgainAfterItsTtl) {
-  auto node = makeNode("global_exclusion_ttl");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::observeFloor(*node, -2, 5.55, -2, 2);
-  PlannerNodeTestPeer::observeWall(*node, 0.8, 5.55, 0.25);
-  PlannerNodeTestPeer::observeWall(*node, 0.8, 5.55, -0.25);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0}, {1, 0}, {1.5, 0}, {2, 0}, {2.5, 0}, {3, 0},
-              {3.5, 0}, {4, 0}, {4.5, 0}, {5, 0}}, 0);
-  // A lattice with nothing to gain: the frontier is the robot's only goal.
-  PlannerNodeTestPeer::setLattice(*node, {-0.5, -0.5}, {0.5, 0.5});
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  std::string reason;
-  ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason, frontier)) << reason;
-  // Seen blocked between the route's checks and retention ...
-  PlannerNodeTestPeer::observeWallAlongY(*node, -0.25, 0.25, 1.5);
-  const auto note = PlannerNodeTestPeer::retainBestPath(*node);
-  ASSERT_NE(note.find("reverse exit retention refused"), std::string::npos) << note;
-  // ... and seen free again: the escape is restored; the frontier keeps
-  // its gain, beyond the floor's end.
-  PlannerNodeTestPeer::observeFreeBox(*node, {1.5, 0, 0.35}, {0.2, 0.38, 0.6});
-  int sent_at = 0;
-  for (int request = 1; request <= 12 && sent_at == 0; ++request) {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    if (!response->path.empty()) {
-      sent_at = request;
-      EXPECT_GT(response->path.back().position.x, 4.0);
-    } else {
-      EXPECT_EQ(response->status, PlannerNode::kStatusNoPath) << request;
-    }
-  }
-  EXPECT_EQ(sent_at, 11);
-}
-
-// mgg-run14 review r1, issue 2: selection may cut a route to gain back to
-// an end with no gain of its own. Its refusal must hold for the
-// exclusion's lifetime, not lapse at the next plan for want of gain there.
-TEST_F(PlannerNodeTest, AGainlessCutBackEndpointIsNotReRefusedEveryPlan) {
-  auto node = makeNode("gainless_cut_back");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  // Only the far end sees past the floor: the vertices short of it see
-  // nothing unknown.
-  PlannerNodeTestPeer::setSensorRange(*node, 1.2);
-  PlannerNodeTestPeer::setReverseExitMaxLength(*node, 3.0);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::observeFloor(*node, -2, 4.55, -2, 2);
-  PlannerNodeTestPeer::observeWall(*node, 0.8, 4.55, 0.25);
-  PlannerNodeTestPeer::observeWall(*node, 0.8, 4.55, -0.25);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {4.5, 0});
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto first = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_GE(first.size(), 2u);
-  // Cut back from the gain-bearing end to within the 3 m reverse bound:
-  // the end chosen has no gain of its own.
-  ASSERT_LT(first.back().x(), 4.0);
-  EXPECT_FALSE(PlannerNodeTestPeer::gainNear(*node, first.back().head<3>()));
-  // Seen blocked between selection and retention, then free again.
-  PlannerNodeTestPeer::observeWallAlongY(*node, -0.25, 0.25, 1.5);
-  ASSERT_NE(PlannerNodeTestPeer::retainBestPath(*node).find("retention refused"),
-            std::string::npos);
-  PlannerNodeTestPeer::observeFreeBox(*node, {1.5, 0, 0.35}, {0.2, 0.38, 0.6});
-  for (int plan = 0; plan < 3; ++plan) {
-    SCOPED_TRACE(plan);
-    PlannerNodeTestPeer::buildLocalGraph(*node);
-    const auto next = PlannerNodeTestPeer::bestPath(*node);
-    EXPECT_TRUE(next.empty() || (next.back().head<3>() - first.back().head<3>()).norm() > 0.35);
-  }
-}
-
-// mgg-run14 round 3: a local exclusion lasts 10 plan requests. Then its end
-// is judged again by normal selection and retention: sent when retention now
-// passes.
-TEST_F(PlannerNodeTest, ALocalExclusionIsJudgedAgainAfterTenPlanRequests) {
-  const std::vector<std::array<double, 4>> corridor{{0.8, 7, 0.4, 0.6}, {0.8, 7, -0.6, -0.4}};
-  auto blocked_walls = corridor;
-  blocked_walls.push_back({1.0, 1.2, -2, 2});
-  MolaFloorProduct clear(-2, 7, -2, 2, corridor);
-  MolaFloorProduct blocked(-2, 7, -2, 2, blocked_walls);
-  auto node = makeNode("local_exclusion_ttl");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto refused = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_GE(refused.size(), 2u);
-  const Eigen::Vector3d end = refused.back().head<3>();
-  // Seen blocked between selection and retention, then free again.
-  PlannerNodeTestPeer::useMolaMap(*node, blocked.serve());
-  ASSERT_NE(PlannerNodeTestPeer::retainBestPath(*node).find("retention refused"),
-            std::string::npos);
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  for (int request = 1; request <= 12; ++request) {
-    SCOPED_TRACE(request);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_FALSE(response->path.empty());
-    const auto& last = response->path.back().position;
-    const bool at_end = (Eigen::Vector3d(last.x, last.y, last.z) - end).norm() <= 0.35;
-    // Another end while excluded; then judged again, valid, and sent.
-    EXPECT_EQ(at_end, request >= 11);
-  }
-}
-
-// mgg-run14 round 3: judged again and refused again, an end is excluded
-// again with a fresh TTL and one more refusal counted; the third refusal
-// from here gives it up: no more TTL lifts until the robot moves.
-TEST_F(PlannerNodeTest, ARefusedAgainExclusionCountsUpAndIsGivenUpAtThree) {
-  const std::vector<std::array<double, 4>> corridor{{0.8, 7, 0.4, 0.6}, {0.8, 7, -0.6, -0.4}};
-  auto blocked_walls = corridor;
-  blocked_walls.push_back({1.0, 1.2, -2, 2});
-  MolaFloorProduct clear(-2, 7, -2, 2, corridor);
-  MolaFloorProduct blocked(-2, 7, -2, 2, blocked_walls);
-  auto node = makeNode("local_exclusion_refused_again");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto initial_path = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_FALSE(initial_path.empty());
-  const Eigen::Vector3d end = initial_path.back().head<3>();
-  const auto selects_end = [&]() {
-    PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-    PlannerNodeTestPeer::buildLocalGraph(*node);
-    const auto path = PlannerNodeTestPeer::bestPath(*node);
-    return !path.empty() && (path.back().head<3>() - end).norm() <= 0.35;
-  };
-  for (int refusal = 1; refusal <= 3; ++refusal) {
-    SCOPED_TRACE(refusal);
-    ASSERT_TRUE(selects_end());
-    PlannerNodeTestPeer::useMolaMap(*node, blocked.serve());
-    const auto note = PlannerNodeTestPeer::retainBestPath(*node);
-    ASSERT_NE(note.find("retention refused"), std::string::npos) << note;
-    EXPECT_EQ(note.find("given up: unreachable from here") != std::string::npos, refusal == 3);
-    EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusionAt(*node, end),
-              std::make_pair(refusal, refusal == 3));
-    PlannerNodeTestPeer::advancePlanRequests(*node, 10);
-    EXPECT_FALSE(selects_end());  // excluded through the 10th request
-    PlannerNodeTestPeer::advancePlanRequests(*node, 1);
-  }
-  EXPECT_FALSE(selects_end());  // given up: no lift
-  PlannerNodeTestPeer::advancePlanRequests(*node, 25);
-  EXPECT_FALSE(selects_end());
-}
-
-// mgg-run14 review r0, issue 2 (under the round-3 TTL): an exclusion
-// withholds completion only while it lasts; its frontier explored elsewhere,
-// exploration completes once it lapses.
-TEST_F(PlannerNodeTest, AnExclusionWhoseFrontierWasExploredElsewhereLapsesAfterItsTtl) {
-  auto node = makeNode("exclusion_lapses");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 5.55, -2.55, 2.55);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{-0.5, 0.0}});
-  PlannerNodeTestPeer::excludeReverseExitEndpoint(*node,
-      PlannerNodeTestPeer::globalVertexState(*node, frontier).head<3>());
-  PlannerNodeTestPeer::demoteGlobalFrontier(*node, frontier);
-  const auto plan = [&node]() {
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    return response->status;
-  };
-  for (int request = 1; request <= 10; ++request) {
-    EXPECT_EQ(plan(), PlannerNode::kStatusNoPath) << request;
-  }
-  EXPECT_EQ(plan(), PlannerNode::kStatusComplete);
-}
-
-// mgg-run14 round 3: refused three times from the same place, an end is
-// given up: excluded until the robot moves, and no longer withholding
-// completion, though its frontier stands.
-TEST_F(PlannerNodeTest, AnExclusionGivenUpAfterThreeRefusalsNoLongerWithholdsCompletion) {
-  auto node = makeNode("exclusion_given_up");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 5.55, -2.55, 2.55);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  // Beyond the lattice, facing unknown space past the floor's end: it stays
-  // a frontier throughout.
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}});
-  const Eigen::Vector3d target = PlannerNodeTestPeer::globalVertexState(*node, frontier).head<3>();
-  const auto plan = [&node]() {
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty());
-    return response->status;
-  };
-  for (int refusal = 1; refusal <= 3; ++refusal) {
-    SCOPED_TRACE(refusal);
-    PlannerNodeTestPeer::excludeReverseExitEndpoint(*node, target);
-    EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusionAt(*node, target),
-              std::make_pair(refusal, refusal == 3));
-    EXPECT_EQ(plan(), refusal < 3 ? PlannerNode::kStatusNoPath : PlannerNode::kStatusComplete);
-  }
-  // Given up, it stays excluded (no TTL lift) until the robot moves.
-  for (int request = 0; request < 11; ++request) plan();
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusionAt(*node, target), std::make_pair(3, true));
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.6, 0.0, 2.0);
-  EXPECT_EQ(PlannerNodeTestPeer::reverseExitExclusions(*node), 0u);
-  EXPECT_TRUE(PlannerNodeTestPeer::isGlobalFrontier(*node, frontier));
-}
-
-// mgg-run14 review r2: a robot with room whose only local frontier
-// candidates are given up, with no other target, completes: given-up
-// frontiers are not local gain remaining. One candidate left un-excluded
-// still gets a path or no path, never COMPLETE.
-TEST_F(PlannerNodeTest, GivenUpLocalFrontiersAreNotLocalGainRemaining) {
-  for (const bool one_left : {false, true}) {
-    SCOPED_TRACE(one_left);
-    auto node = makeNode("given_up_local_frontiers");
-    PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-    // The floor ends 2 m ahead: lattice vertices near its end see unknown
-    // space beyond it and are frontiers.
-    PlannerNodeTestPeer::observeFloor(*node, -3.55, 2.05, -2.55, 2.55);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    ASSERT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node,
-        PlannerNodeTestPeer::drivingState(*node, 0, 0, 0)));
-    PlannerNodeTestPeer::buildLocalGraph(*node);
-    auto candidates = PlannerNodeTestPeer::localGainVertices(*node);
-    ASSERT_GE(candidates.size(), 2u);
-    std::sort(candidates.begin(), candidates.end(),
-              [](const auto& a, const auto& b) { return a.x() < b.x(); });
-    if (one_left) candidates.erase(candidates.begin());  // the nearest stays open
-    for (const auto& candidate : candidates) {
-      for (int refusal = 0; refusal < 3; ++refusal) {
-        PlannerNodeTestPeer::excludeReverseExitEndpoint(*node, candidate);
-      }
-      ASSERT_TRUE(PlannerNodeTestPeer::reverseExitExclusionAt(*node, candidate).second);
-    }
-    int status = 0;
-    bool sent = false;
-    for (int request = 0; request < 3 && status != PlannerNode::kStatusComplete; ++request) {
-      auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-      PlannerNodeTestPeer::plan(*node, response);
-      status = response->status;
-      sent = sent || !response->path.empty();
-    }
-    if (one_left) {
-      EXPECT_NE(status, PlannerNode::kStatusComplete);
-      EXPECT_TRUE(sent || status == PlannerNode::kStatusNoPath);
-    } else {
-      EXPECT_EQ(status, PlannerNode::kStatusComplete);
-      EXPECT_FALSE(sent);
-    }
-  }
-}
-
-/// An answered, empty fleet award for `node`, which heard robot 2 and is
-/// the auctioneer: settleIdleRobot's completion branch is reached.
-void awardNothing(PlannerNode& node) {
-  PlannerNodeTestPeer::hearPeer(node, 2);
-  bool complete = false;
-  std::string note;
-  ASSERT_TRUE(PlannerNodeTestPeer::settleIdle(node, note, complete));
-  const double now = node.now().seconds();
-  PlannerNodeTestPeer::fleetTick(node, now);
-  PlannerNodeTestPeer::fleetTick(node, now + 1.1);
-  ASSERT_TRUE(PlannerNodeTestPeer::fleetHasAward(node));
-}
-
-/// The fleet's award leaves the robot nothing: complete, after the plan
-/// request's final safety guard?
-bool fleetCompletes(PlannerNode& node, std::string& note) {
-  PlannerNodeTestPeer::localGainRemains(node, false);  // held apart (round 4)
-  bool complete = false;
-  note.clear();
-  EXPECT_TRUE(PlannerNodeTestPeer::settleIdle(node, note, complete));
-  PlannerNodeTestPeer::enforceSafeCompletion(node, complete);
-  return complete;
-}
-
-// mgg-run14 review r3: a refused local path is no global routing failure.
-// Real retention refusals of a local end, given up at the third, must let
-// an answered empty fleet award complete the robot.
-TEST_F(PlannerNodeTest, AFleetRobotCompletesOnceItsRefusedLocalEndIsGivenUp) {
-  const std::vector<std::array<double, 4>> corridor{{0.8, 7, 0.4, 0.6}, {0.8, 7, -0.6, -0.4}};
-  auto blocked_walls = corridor;
-  blocked_walls.push_back({1.0, 1.2, -2, 2});
-  MolaFloorProduct clear(-2, 7, -2, 2, corridor);
-  MolaFloorProduct blocked(-2, 7, -2, 2, blocked_walls);
-  auto node = makeNode("fleet_local_given_up");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  awardNothing(*node);
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto initial_path = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_FALSE(initial_path.empty());
-  const Eigen::Vector3d end = initial_path.back().head<3>();
-  for (int refusal = 1; refusal <= 3; ++refusal) {
-    SCOPED_TRACE(refusal);
-    PlannerNodeTestPeer::useMolaMap(*node, clear.serve());
-    PlannerNodeTestPeer::buildLocalGraph(*node);
-    const auto path = PlannerNodeTestPeer::bestPath(*node);
-    ASSERT_FALSE(path.empty());
-    ASSERT_LE((path.back().head<3>() - end).norm(), 0.35);
-    PlannerNodeTestPeer::useMolaMap(*node, blocked.serve());
-    ASSERT_NE(PlannerNodeTestPeer::retainBestPath(*node).find("retention refused"),
-              std::string::npos);
-    ASSERT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-    EXPECT_FALSE(PlannerNodeTestPeer::globalFrontierNotRouted(*node));
-    std::string note;
-    // A live exclusion withholds completion; a given-up one does not.
-    EXPECT_EQ(fleetCompletes(*node, note), refusal == 3) << note;
-    PlannerNodeTestPeer::advancePlanRequests(*node, 11);
-  }
-}
-
-// mgg-run14 review r3: a refused global route withholds completion while
-// its target's exclusion lives, and no longer once it is given up; in the
-// fleet's settling and for a single robot alike.
-TEST_F(PlannerNodeTest, AGivenUpGlobalRouteNoLongerWithholdsCompletion) {
-  for (const bool fleet : {true, false}) {
-    SCOPED_TRACE(fleet);
-    auto node = makeNode(fleet ? "fleet_global_given_up" : "solo_global_given_up");
-    PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-    PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-    PlannerNodeTestPeer::observeFloor(*node, -2, 5.55, -2, 2);
-    PlannerNodeTestPeer::observeWall(*node, 0.8, 5.55, 0.25);
-    PlannerNodeTestPeer::observeWall(*node, 0.8, 5.55, -0.25);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{0.5, 0}, {1, 0}, {1.5, 0}, {2, 0}, {2.5, 0}, {3, 0},
-                {3.5, 0}, {4, 0}, {4.5, 0}, {5, 0}}, 0);
-    PlannerNodeTestPeer::setLattice(*node, {-0.5, -0.5}, {0.5, 0.5});
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    if (fleet) awardNothing(*node);
-    for (int refusal = 1; refusal <= 3; ++refusal) {
-      SCOPED_TRACE(refusal);
-      std::string reason;
-      ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason, frontier)) << reason;
-      // Seen blocked between the route's checks and retention, then free.
-      PlannerNodeTestPeer::observeWallAlongY(*node, -0.25, 0.25, 1.5);
-      ASSERT_NE(PlannerNodeTestPeer::retainBestPath(*node).find("retention refused"),
-                std::string::npos);
-      PlannerNodeTestPeer::observeFreeBox(*node, {1.5, 0, 0.35}, {0.2, 0.38, 0.6});
-      if (fleet) {
-        std::string note;
-        EXPECT_EQ(fleetCompletes(*node, note), refusal == 3) << note;
-        if (refusal < 3) {
-          EXPECT_NE(note.find("reverse exit"), std::string::npos) << note;
-        }
-      }
-      PlannerNodeTestPeer::advancePlanRequests(*node, 11);
-    }
-    if (!fleet) {
-      int status = 0;
-      for (int request = 0; request < 3 && status != PlannerNode::kStatusComplete; ++request) {
-        auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-        PlannerNodeTestPeer::plan(*node, response);
-        EXPECT_TRUE(response->path.empty());
-        status = response->status;
-      }
-      EXPECT_EQ(status, PlannerNode::kStatusComplete);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, NearEightDegreeRefugeUsesTheSameSlopeForCutbackAndRetention) {
-  auto node = makeNode("one_refuge_predicate");
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.0, 0.3);
-  PlannerNodeTestPeer::trackMeasuredGround(*node);
-  const double map_grade = std::tan(8.3 * M_PI / 180);
-  PlannerNodeTestPeer::observeSparseSlope(*node, -2, 3, -2, 2, map_grade, false);
-  PlannerNodeTestPeer::observeWall(*node, 0.5, 3, 0.25);
-  PlannerNodeTestPeer::observeWall(*node, 0.5, 3, -0.25);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1);
-  const auto root = PlannerNodeTestPeer::drivingState(*node, 0, 0, 0);
-  std::vector<mgg::StateVec> lattice;
-  for (double x : {-0.6, 0.0, 0.6}) {
-    for (double y : {-0.6, 0.0, 0.6}) {
-      lattice.emplace_back(x, y, root.z() + std::tan(7.7 * M_PI / 180) * x, 0);
-    }
-  }
-  PlannerNodeTestPeer::setSeenLattice(*node, lattice);
-  const auto slopes = PlannerNodeTestPeer::refugeSlopes(*node, root);
-  ASSERT_GT(slopes.first, mgg::kLevelGroundSlopeRad);
-  ASSERT_LT(slopes.second, mgg::kLevelGroundSlopeRad);
-  int target = 0;
-  for (double x : {0.5, 1.0, 1.5}) {
-    target = PlannerNodeTestPeer::addGlobalVertex(*node, 1, x, 0,
-        root.z() + map_grade * x, {target});
-  }
-  PlannerNodeTestPeer::markGlobalFrontier(*node, target);
-  std::string reason;
-  // Map-only refuge certification must reject before a tour decision is
-  // committed, not admit with the lattice then drop during retention.
-  EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason, target));
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-}
-
-TEST_F(PlannerNodeTest, LongNarrowCorridorAdmitsAnEndpointWithAValidatedReverseExit) {
-  auto node = makeNode("long_reverse_exit");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::observeFloor(*node, -2, 7, -2, 2);
-  PlannerNodeTestPeer::observeWall(*node, 0.8, 7, 0.25);
-  PlannerNodeTestPeer::observeWall(*node, 0.8, 7, -0.25);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0}, {1, 0}, {1.5, 0}, {2, 0}, {2.5, 0}, {3, 0},
-              {3.5, 0}, {4, 0}, {4.5, 0}, {5, 0}, {5.5, 0}}, 0);
-  std::string reason;
-  ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason, frontier)) << reason;
-  const auto path = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_GE(path.size(), 2u);
-  EXPECT_NEAR(path.back().x(), 5.5, 0.1);
-  // The local selector and its shortcut/resampling guard use the same
-  // reverse validation, not just the global cutback path above.
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {5.5, 0});
-  // A shorter sensor range favours the far endpoint under native-grid
-  // scan traversal, independently of the long reverse-exit certification.
-  PlannerNodeTestPeer::seeGroundContinuation(*node, 4.0);
-  const auto summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto local = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_GE(local.size(), 2u) << summary;
-  EXPECT_NEAR(local.back().x(), 5.5, 0.1) << summary;
-}
-
-TEST_F(PlannerNodeTest, ABunkerAtAnExploredRoomEntersACorridorTooNarrowToEndIn) {
-  // Review r0, I-3: a Bunker (1.023 x 0.778 m) in an explored room, 1 m from
-  // the mouth of a corridor 1.3 m wide and 6 m long (walls at y = +-0.65
-  // from x = 0.5, the room's end wall across x = 0.5 either side of it).
-  // The corridor is mapped to x = 3 and unknown beyond, so the gain lies in
-  // it; no pose in it has viewpoint clearance (0.79 m). The room's clear
-  // ends lead to no gain and go nowhere, so no path ends clear, and the
-  // path into the corridor is sent, unclear, rather than no path.
-  auto node = makeNode("narrow_corridor");
-  PlannerNodeTestPeer::setRobotFootprint(*node, 1.023, 0.778);
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -3.05, 3.05, -2.55, 2.55);
-  PlannerNodeTestPeer::observeWall(*node, 0.5, 6.5, 0.65);
-  PlannerNodeTestPeer::observeWall(*node, 0.5, 6.5, -0.65);
-  PlannerNodeTestPeer::observeWallAlongY(*node, 0.7, 2.5, 0.5);
-  PlannerNodeTestPeer::observeWallAlongY(*node, -2.5, -0.7, 0.5);
-  // Within 1 m of the corridor's axis: from there the sensor, reaching
-  // 2 m within 45 degrees of +x, sees only mapped floor across the room.
-  PlannerNodeTestPeer::setLattice(*node, Eigen::Vector2d(-2.0, -1.0),
-                                  Eigen::Vector2d(3.5, 1.0));
-  PlannerNodeTestPeer::acceptOdometry(*node, -0.5, 0.0, 1.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_GT(response->path.back().position.x, 1.0);
-  EXPECT_NEAR(response->path.back().position.y, 0.0, 0.3);
-  std::printf("corridor path: %zu poses to (%.2f, %.2f)\n",
-              response->path.size(), response->path.back().position.x,
-              response->path.back().position.y);
-}
-
-TEST_F(PlannerNodeTest, AClearTwoPosePathToNoGainLosesToThePathToGain) {
-  // Review r0, M-5, robot_3's 2-pose, gain-0 path. The robot, 0.2 m
-  // square, faces +x on mapped floor that ends at x = 0.75. To its right a
-  // slot 0.5 m wide along y = -1 (walls at y = -0.75 up to x = 0.3, and at
-  // y = -1.25) runs on into unmapped space, the only place gain counts
-  // (x > 0.8, y < -0.8). The lattice is the robot's 0.5 m cells from
-  // (0, -1) to (0.5, 0). Vertices in and at the slot see its unmapped part
-  // but lack viewpoint clearance (0.29 m); the one at (0.5, 0) is clear and
-  // sees none of it (the sensor reaches 1 m, 45 degrees either side of +x).
-  // Clearance used to pick the one-edge path there: two poses, 0.5 m long,
-  // leading to no gain, which went nowhere, and there was no path. That
-  // clear end goes nowhere and is no clear end (review r0, I-3): no path
-  // ends clear, and the path into the slot is sent, unclear.
-  auto node = makeNode("gainless_two_pose");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::setSensorRange(*node, 1.0);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 0.75, -1.5, 1.5);
-  PlannerNodeTestPeer::observeWall(*node, -1.5, 0.3, -0.75);
-  PlannerNodeTestPeer::observeWall(*node, -1.5, 0.75, -1.25);
-  PlannerNodeTestPeer::setGainSpace(*node, Eigen::Vector3d(0.8, -4.0, -1.0),
-                                    Eigen::Vector3d(8.0, -0.8, 2.0));
-  PlannerNodeTestPeer::setLattice(*node, Eigen::Vector2d(0.0, -1.0),
-                                  Eigen::Vector2d(0.5, 0.0));
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_LE(response->path.back().position.y, -0.5 + 1e-6);
-  EXPECT_EQ(PlannerNodeTestPeer::pathsGoingNowhere(*node), 0);
-}
-
-TEST_F(PlannerNodeTest, AFailedGlobalSearchWithLocalGainLeftIsNotExplorationComplete) {
-  // Review r0, I-2: every path goes nowhere (the goal tolerance the planner
-  // is told reaches past the lattice), the round counts towards global
-  // repositioning, and the global graph has no frontier. The lattice still
-  // sees frontiers: no path, and PCI retries, not exploration complete.
-  auto node = makeNode("nowhere_not_complete");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::setReachDistance(*node, 10.0);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses";
-  EXPECT_EQ(PlannerNodeTestPeer::pathsGoingNowhere(*node), 1);
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-}
-
-TEST_F(PlannerNodeTest, ARobotInAnExploredDeadEndReversesOutForTheGlobalRoute) {
-  // Review r1: a robot that drove into a corridor too narrow to turn in and
-  // explored it has no local frontier, so the global planner is consulted.
-  // Its route to the frontier behind starts with a 180-degree turn the
-  // robot has no room for, and is withheld; the robot backs out straight
-  // instead, as a boxed-in robot does, rather than getting no path.
-  int frontier = -1;
-  auto node = exploredDeadEnd("dead_end_low_gain", frontier);
-  const mgg::StateVec start =
-      PlannerNodeTestPeer::drivingState(*node, 0.0, 0.0, 0.0);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurn(*node, start));
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 1);
-  expectReverseDepartureFromDeadEnd(*node, *response);
-}
-
-TEST_F(PlannerNodeTest, AResumedRepositioningFromADeadEndReversesOutFirst) {
-  // The same dead end with a global repositioning to the frontier behind
-  // under way: the resumed route starts with the turn the robot has no room
-  // for, and the robot backs out straight instead.
-  int frontier = -1;
-  auto node = exploredDeadEnd("dead_end_resume", frontier);
-  PlannerNodeTestPeer::repositionTowards(*node, frontier);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 1);
-  expectReverseDepartureFromDeadEnd(*node, *response);
-}
-
-TEST_F(PlannerNodeTest, AResumedRouteWithheldWithNoWayOutIsNotExplorationComplete) {
-  // Review r2: the robot, 0.6 m long, faces +x in an explored corridor
-  // 0.5 m wide that runs 2.5 m on either side of it, too far for a
-  // straight departure to reach room to turn. A repositioning to a
-  // frontier behind it is under way; the resumed route starts with a
-  // 180-degree turn, and is withheld with no departure. The lattice has no
-  // gain and the global planner is due, but the robot is boxed in with no
-  // way out: no second global search, whose frontier has meanwhile seen
-  // everything and would make exploration complete, and no second
-  // boxed-in count. No path, and the robot's own recovery runs.
-  auto node = makeNode("withheld_no_way_out");
-  PlannerNodeTestPeer::setRobotFootprint(*node, 0.6, 0.2);
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  // At voxel centres, and far enough that no lattice viewpoint, facing +x,
-  // sees unknown space.
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 5.55, -2.55, 2.55);
-  PlannerNodeTestPeer::observeWall(*node, -2.5, 2.5, 0.25);
-  PlannerNodeTestPeer::observeWall(*node, -2.5, 2.5, -0.25);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  // Facing +x, back up the corridor it has mapped: no gain on a re-check.
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}, {-2.0, 0.0}, {-2.5, 0.0}});
-  PlannerNodeTestPeer::repositionTowards(*node, frontier);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses";
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 1);
-}
 
 /// A keyframe trajectory held in memory; `trajectory` may change between
 /// reads.
@@ -7861,176 +3801,12 @@ std::shared_ptr<mgg_msgs::srv::PlanObjective::Response> returnHome(
   return response;
 }
 
-TEST_F(PlannerNodeTest, DeployedStandingStartAllowsObservedArrivalDisksInsideItsBand) {
-  for (const bool bunker : {true, false}) {
-    auto node = makeNode(bunker ? "bunker_observed_departure" : "spot_observed_start");
-    PlannerNodeTestPeer::setRobotFootprint(*node, bunker ? 1.023 : 1.10,
-                                          bunker ? 0.778 : 0.50);
-    PlannerNodeTestPeer::setHangingRootReach(*node, bunker ? 2.0 : 2.5);
-    PlannerNodeTestPeer::setReachDistance(*node, 0.3);
-    PlannerNodeTestPeer::observeFloor(*node, -3.05, 3.05, -2.05, 2.05);
-    if (bunker) {
-      PlannerNodeTestPeer::observeWall(*node, -0.2, 3, 0.5);
-      PlannerNodeTestPeer::observeWall(*node, -0.2, 3, -0.5);
-    }
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-    auto source = std::make_unique<TrajectoryInMemory>();
-    source->trajectory = keyframesAlong({{0, 0}});
-    PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-    PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-    ASSERT_TRUE(PlannerNodeTestPeer::standingStart(*node));
-    if (bunker) {
-      const auto start = PlannerNodeTestPeer::drivingState(*node, 0, 0, 0);
-      ASSERT_FALSE(PlannerNodeTestPeer::roomToTurnObserved(*node, start));
-      std::vector<mgg::StateVec> path;
-      bool reverse = false;
-      ASSERT_TRUE(PlannerNodeTestPeer::straightDeparture(*node, start, path, reverse));
-      ASSERT_TRUE(reverse);
-      EXPECT_LT(path.back().x(), -1.0);
-      EXPECT_GE(path.back().x(), -1.3);
-      EXPECT_TRUE(PlannerNodeTestPeer::roomToTurnObserved(*node, path.back()));
-    } else {
-      PlannerNodeTestPeer::setLattice(*node, {0, 0}, {1.5, 0});
-      auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-      PlannerNodeTestPeer::plan(*node, response);
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_LE(response->path.back().position.x, 1.5);
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, ATrulyBlindStandingStartExplainsTheRefusalAndNeverCompletes) {
-  auto node = makeNode("blind_start_diagnostic");
-  PlannerNodeTestPeer::setHangingRootReach(*node, 2.5);
-  PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 0.4}, {6, 6, 0.5});
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-  auto source = std::make_unique<TrajectoryInMemory>();
-  source->trajectory = keyframesAlong({{0, 0}});
-  PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  const auto summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_NE(summary.find("no admissible observed-arrival goal"), std::string::npos) << summary;
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  EXPECT_NE(response->status, PlannerNode::kStatusComplete);
-  // Defence in depth: local_gain_remains_now_ currently prevents the
-  // service from reaching this guard with complete=true. Seed that input
-  // explicitly so removing the final guard is still a regression.
-  bool complete = true;
-  PlannerNodeTestPeer::enforceSafeCompletion(*node, complete);
-  EXPECT_FALSE(complete);
-}
-
-TEST_F(PlannerNodeTest, StandingStartIsReadOncePerDeparturePlanNotPerEndpoint) {
-  auto node = makeNode("standing_start_once");
-  PlannerNodeTestPeer::observeFloor(*node, -4.05, 4.05, -2.05, 2.05);
-  PlannerNodeTestPeer::setHangingRootReach(*node, 1.2);
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-  auto source = std::make_unique<TrajectoryInMemory>();
-  auto* observed = source.get();
-  source->trajectory = keyframesAlong({{0, 0}});
-  PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
-  observed->reads = 0;
-  const auto start = PlannerNodeTestPeer::drivingState(*node, 0, 0, 0);
-  for (int plan = 1; plan <= 2; ++plan) {
-    std::vector<mgg::StateVec> path;
-    bool reverse = false;
-    ASSERT_TRUE(PlannerNodeTestPeer::straightDeparture(*node, start, path, reverse));
-    EXPECT_EQ(observed->reads, plan);
-  }
-}
-
-TEST_F(PlannerNodeTest, AStandingStartInItsLidarsBlindDiskIsNotBoxedIn) {
-  // Run 6: robot_3 stood where it was placed for the whole run, robot_1
-  // for 18 minutes. Their lidars never saw the ground within about 2 m of
-  // them, and a wall (for robot_3, a peer's shadow) stood ahead: every way
-  // out turned where they stood, over ground not observed, so each was
-  // boxed in with no departure. Here the floor is observed from 0.6 m out,
-  // and a wall 0.8 m ahead of the robot, which faces +y. Standing at its
-  // start, as its keyframes show, it has room to turn and gets a path, on
-  // this side of the wall. Side walls 0.4 m either side close the lattice's
-  // diagonals: from the robot they are 45-degree turns, which the turn rule
-  // allows anywhere.
-  const auto scene = [](const std::string& name,
-                        const KeyframeTrajectory& keyframes) {
-    auto node = makeNode(name);
-    // Leave room for one complete first departure beyond the prior + arrival
-    // band; a short intermediate stop in that disk is no longer admissible.
-    PlannerNodeTestPeer::setLattice(*node, {-3, -1}, {3, 1});
-    PlannerNodeTestPeer::observeRaisedRing(*node, 0.6, 3.5, 0.0);
-    // Fully observed refuge beyond the blind patch, including its body
-    // columns; the old float-stepped ring leaves gaps in those columns.
-    PlannerNodeTestPeer::observeFloor(*node, -1.55, 1.55, -3.55, -0.65);
-    PlannerNodeTestPeer::observeWall(*node, -1.0, 1.0, 0.8);
-    PlannerNodeTestPeer::observeWallAlongY(*node, 0.2, 0.8, 0.4);
-    PlannerNodeTestPeer::observeWallAlongY(*node, 0.2, 0.8, -0.4);
-    PlannerNodeTestPeer::setHangingRootReach(*node, 1.2);
-    PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-    auto source = std::make_unique<TrajectoryInMemory>();
-    source->trajectory = keyframes;
-    PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-    return node;
-  };
-  const auto facing_north = [](double x, int stamp) {
-    auto msg = std::make_shared<nav_msgs::msg::Odometry>();
-    msg->header.stamp.sec = stamp;
-    msg->pose.pose.position.x = x;
-    msg->pose.pose.position.z = 0.075;
-    msg->pose.pose.orientation.z = std::sin(M_PI / 4.0);
-    msg->pose.pose.orientation.w = std::cos(M_PI / 4.0);
-    return msg;
-  };
-
-  auto standing = scene("standing_start", keyframesAlong({{0.0, 0.0}}));
-  PlannerNodeTestPeer::acceptOdometry(*standing, facing_north(0.0, 1));
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*standing, response);
-  EXPECT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  const geometry_msgs::msg::Point& end = response->path.back().position;
-  EXPECT_TRUE(std::hypot(end.x, end.y) > 1.2 + 0.3 ||
-      PlannerNodeTestPeer::observedArrivalDisk(*standing,
-          mgg::StateVec(end.x, end.y, end.z, 0))) << end.x << ", " << end.y;
-  EXPECT_LT(end.y, 0.8);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*standing), 0);
-
-  // The same place, reached from 0.6 m west: the robot has left its start,
-  // and the ground it never saw is unobserved. Boxed in, with no way out.
-  auto moved =
-      scene("moved_from_start", keyframesAlong({{-0.6, 0.0}, {0.0, 0.0}}));
-  PlannerNodeTestPeer::acceptOdometry(*moved, facing_north(-0.6, 1));
-  PlannerNodeTestPeer::acceptOdometry(*moved, facing_north(0.0, 2));
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*moved, response);
-  EXPECT_TRUE(response->path.empty())
-      << "path of " << response->path.size() << " poses";
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*moved), 1);
-}
-
-TEST_F(PlannerNodeTest, SparseLatticeReportsRejectionsAndExpiredStandingStart) {
-  auto node = makeNode("sparse_rejection_report");
-  PlannerNodeTestPeer::observeFloor(*node, -2, 4, -2, 2);
-  PlannerNodeTestPeer::setLattice(*node, {0, 0}, {1.5, 0});
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.6, 0.0, 2.0);
-  const auto summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_NE(summary.find("3 vertices"), std::string::npos) << summary;
-  EXPECT_NE(summary.find("(rejected:"), std::string::npos) << summary;
-  EXPECT_NE(summary.find("standing start: expired"), std::string::npos) << summary;
-  EXPECT_NE(summary.find("room refusals:"), std::string::npos) << summary;
-}
-
 TEST_F(PlannerNodeTest, KeyframesItCannotReadAreAnErrorAndLeaveNoStandingStart) {
   // Runs 9 and 10: the planner looked for its keyframes where the bridge
   // never writes them. Every robot stood blind at its start without a
   // standing start and was boxed in, and the only trace was a warning every
   // 30 s that the global graph was not rebuilt. An unreadable keyframe
-  // source is an ERROR, logged at once and then at most once a minute, and
-  // each plan says the standing start is inactive and where it looked.
+  // source is an ERROR, logged at once and then at most once a minute.
   const std::filesystem::path peer =
       std::filesystem::temp_directory_path() / "mgg_keyframes_unreadable";
   std::filesystem::remove_all(peer);
@@ -8044,17 +3820,13 @@ TEST_F(PlannerNodeTest, KeyframesItCannotReadAreAnErrorAndLeaveNoStandingStart) 
       *node, std::make_unique<GraphSolutionFile>(file, "robot_1", 1 << 20));
   PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
 
-  const std::string inactive =
-      "standing start: inactive (no keyframes at " + file + ")";
-  std::string summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_NE(summary.find(inactive), std::string::npos) << summary;
+  PlannerNodeTestPeer::buildLocalGraph(*node);
+  EXPECT_FALSE(PlannerNodeTestPeer::standingStart(*node).has_value());
   EXPECT_EQ(PlannerNodeTestPeer::keyframeReadErrorsLogged(*node), 1);
-  summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_NE(summary.find(inactive), std::string::npos) << summary;
+  PlannerNodeTestPeer::buildLocalGraph(*node);
   EXPECT_EQ(PlannerNodeTestPeer::keyframeReadErrorsLogged(*node), 1);
 
-  // Once the bridge writes it, the robot stands at its start, and the plan
-  // reports the active allowance.
+  // Once the bridge writes it, the robot stands at its start.
   std::ofstream(file)
       << R"({"schema": "swarmdeck.pose-snapshot.v1", "solution": {
         "revision": {"component_id": "component:test", "epoch": 0,
@@ -8064,8 +3836,7 @@ TEST_F(PlannerNodeTest, KeyframesItCannotReadAreAnErrorAndLeaveNoStandingStart) 
                    "T_component_keyframe": [[1, 0, 0, 0], [0, 1, 0, 0],
                                             [0, 0, 1, 0.075],
                                             [0, 0, 0, 1]]}]}})";
-  summary = PlannerNodeTestPeer::buildLocalGraph(*node);
-  EXPECT_NE(summary.find("standing start: active"), std::string::npos) << summary;
+  PlannerNodeTestPeer::buildLocalGraph(*node);
   EXPECT_TRUE(PlannerNodeTestPeer::standingStart(*node).has_value());
   EXPECT_EQ(PlannerNodeTestPeer::keyframeReadErrorsLogged(*node), 1);
   std::filesystem::remove_all(peer);
@@ -8206,34 +3977,6 @@ TEST_F(PlannerNodeTest, APoseTheGraphCannotReachRebuildsItAndRoutesHome) {
   EXPECT_NEAR(response->path.back().position.x, 0.0, 1e-3);
 }
 
-TEST_F(PlannerNodeTest, ARebuildWhileResumingARepositioningGivesItUp) {
-  // Review r0, C-1: a global repositioning is under way when the robot is
-  // driven round a wall, off its graph. The resumed route cannot link the
-  // robot's pose, which rebuilds the graph and frees the frontier the
-  // route was going to. The repositioning is given up; nothing reads the
-  // old graph afterwards (run under ASan), and no id of it is kept.
-  auto node = makeNode("rebuild_while_resuming");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 6.0, -1.5, 1.5);
-  PlannerNodeTestPeer::observeWallAlongY(*node, -1.5, 0.6, 1.35);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0.0}, {1.0, 0.0}});
-  PlannerNodeTestPeer::repositionTowards(*node, frontier);
-  PlannerNodeTestPeer::acceptOdometry(*node, 4.5, 0.0, 2.0);
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-  auto source = std::make_unique<TrajectoryInMemory>();
-  source->trajectory = keyframesAlong(
-      {{0.0, 0.0}, {0.8, 0.0}, {0.8, 1.1}, {2.0, 1.1}, {4.5, 0.0}});
-  PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::roadmapRebuilds(*node), 1);
-  EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
-  EXPECT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), -1);
-  EXPECT_NE(response->status, PlannerNode::kStatusComplete);
-}
-
 /// The robot 3.5 m off its graph behind a wall (as in
 /// APoseTheGraphCannotReachRebuildsItAndRoutesHome), its keyframes
 /// running from home along `corners`.
@@ -8319,22 +4062,6 @@ TEST_F(PlannerNodeTest, ReturnHomeWithNoGoalRoutesToTheRebuiltHome) {
   EXPECT_NEAR(response->path.back().position.y, 0.0, 1e-3);
 }
 
-TEST_F(PlannerNodeTest, AnExplorationPathThatCannotBeLinkedRebuildsTheGraph) {
-  auto node = makeNode("rebuild_path_unlinked");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 6.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{0.5, 0.0}, {1.0, 0.0}});
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-  auto source = std::make_unique<TrajectoryInMemory>();
-  source->trajectory = keyframesAlongX(0.0, 4.0);
-  PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-  const mgg::StateVec start = PlannerNodeTestPeer::drivingState(*node, 4.0, 0.0, 0.0);
-  const mgg::StateVec end = PlannerNodeTestPeer::drivingState(*node, 5.5, 0.0, 0.0);
-  PlannerNodeTestPeer::addExplorationPath(*node, {start, end});
-  EXPECT_EQ(PlannerNodeTestPeer::roadmapRebuilds(*node), 1);
-  EXPECT_TRUE(PlannerNodeTestPeer::hasGlobalVertexNear(*node, 5.5, 0.0, 1e-6));
-}
-
 TEST_F(PlannerNodeTest, RebuildsAreRateLimitedAndSkipUnchangedKeyframes) {
   auto node = makeNode("rebuild_rate_limit");
   PlannerNodeTestPeer::observeFloor(*node, -1.5, 6.0, -1.5, 1.5);
@@ -8376,36 +4103,6 @@ TEST_F(PlannerNodeTest, EachRebuildTriggerHasItsOwnRateLimit) {
   EXPECT_EQ(PlannerNodeTestPeer::roadmapRebuilds(*node), 2);
 }
 
-TEST_F(PlannerNodeTest, TheFirstFailedSearchAfterARebuildDroppedFrontiersIsNotComplete) {
-  // Review r0, I-2: a rebuild replaces the global graph, and this robot's
-  // frontiers go with it. The next low-gain round, in a room explored end
-  // to end, found no frontier and made exploration complete. The first
-  // failed global search after a rebuild that dropped any is no path; the
-  // next one, with nothing found since, is exploration complete.
-  auto node = makeNode("rebuild_dropped_frontiers");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 5.55, -2.55, 2.55);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{-0.5, 0.0}, {-1.0, 0.0}});
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-  auto source = std::make_unique<TrajectoryInMemory>();
-  source->trajectory = keyframesAlongX(0.0, 1.0);
-  PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-  ASSERT_TRUE(PlannerNodeTestPeer::rebuildRoadmap(
-      *node, PlannerNode::RoadmapRebuildTrigger::kPoseUnlinkable));
-
-  const auto plan = [&node]() {
-    PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty())
-        << "path of " << response->path.size() << " poses";
-    return response->status;
-  };
-  EXPECT_EQ(plan(), PlannerNode::kStatusNoPath);
-  EXPECT_EQ(plan(), PlannerNode::kStatusComplete);
-}
-
 TEST_F(PlannerNodeTest, AQuarantinedRoadmapSurvivesARebuildAndReturnsWithItsTransform) {
   // Review r0, I-7: a roadmap rebuild replaced the global graph and with it
   // the quarantine, so neither the completion guard nor the re-admission on
@@ -8418,8 +4115,7 @@ TEST_F(PlannerNodeTest, AQuarantinedRoadmapSurvivesARebuildAndReturnsWithItsTran
   ASSERT_GT(PlannerNodeTestPeer::neighbourEdges(*fleet.a, 2), 0u);
   PlannerNodeTestPeer::setCommunicationRange(*fleet.a, 1.0);
   std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*fleet.a, response);
+  PlannerNodeTestPeer::withdrawUnplacedNeighbours(*fleet.a);
   ASSERT_TRUE(PlannerNodeTestPeer::isQuarantined(*fleet.a, 2));
 
   PlannerNodeTestPeer::serveMap(*fleet.a, "component:test", 0);
@@ -8440,666 +4136,6 @@ TEST_F(PlannerNodeTest, AQuarantinedRoadmapSurvivesARebuildAndReturnsWithItsTran
   EXPECT_GT(PlannerNodeTestPeer::neighbourEdges(*fleet.a, 2), 0u);
   EXPECT_TRUE(PlannerNodeTestPeer::completionWithheld(*fleet.a).empty())
       << PlannerNodeTestPeer::completionWithheld(*fleet.a);
-}
-
-TEST_F(PlannerNodeTest, TheTourHeadsForItsTargetWithoutWaitingForLowGainRounds) {
-  // exploredDeadEnd: the lattice has no gain, and the tour's only cluster
-  // is the frontier 2.5 m behind the robot. The low-gain rule waits
-  // auto_global_planner_low_gain_rounds (15) cycles and sends nothing; the
-  // tour routes to the frontier at once (tour-exploration design §2.4).
-  // That route starts with a turn the robot has no room for, so it backs
-  // out toward the frontier first, as any withheld route does.
-  for (const bool tour : {false, true}) {
-    SCOPED_TRACE(tour ? "tour on" : "tour off");
-    int frontier = -1;
-    auto node =
-        exploredDeadEnd(tour ? "tour_at_once" : "tour_off_waits", frontier);
-    PlannerNodeTestPeer::setTour(*node, tour, 0.0);
-
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    if (!tour) {
-      EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-      EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 0);
-      EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-      continue;
-    }
-    EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-    EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 1);
-    expectReverseDepartureFromDeadEnd(*node, *response);
-  }
-}
-
-TEST_F(PlannerNodeTest, AnUndrivableRouteToTheTourTargetKeepsTheLocalPathAndSetsTheTargetAside) {
-  // Run 10b, robot_0 at 467.8 s: a lattice path with gain runs ahead, the
-  // tour's target lies behind the robot outside the lattice, the route to
-  // it starts with a turn the robot has no room for, and no straight
-  // departure leads out. The tour sent nothing, 69 times, until the trial
-  // ended. Here the robot faces +x in a corridor too narrow to turn in,
-  // walls from x = -2.5 to 2.5: no departure within 2 m either way, while
-  // the lattice reaches the open floor beyond the corridor, unmapped past
-  // x = 4. The target is a frontier 2 m behind, the only one worth a tour
-  // cluster: the frontiers the lattice path leaves in the roadmap have
-  // less gain than the least a cluster takes.
-  auto node = boxedIn("tour_undrivable_route", -2.5, 2.5);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);  // non-low gain case
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, 1.0);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int behind = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}, {-2.0, 0.0}}, M_PI);
-  PlannerNodeTestPeer::setVertexGain(*node, behind, 1e6);
-  PlannerNodeTestPeer::setTour(*node, true, 1e5);
-  const mgg::StateVec start =
-      PlannerNodeTestPeer::drivingState(*node, 0.0, 0.0, 0.0);
-  ASSERT_FALSE(PlannerNodeTestPeer::roomToTurn(*node, start));
-  std::vector<mgg::StateVec> departure;
-  bool reverse = false;
-  ASSERT_FALSE(PlannerNodeTestPeer::straightDeparture(*node, start, departure,
-                                                      reverse));
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 1);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_GT(response->path.back().position.x, 2.5);
-  for (const geometry_msgs::msg::Pose& pose : response->path) {
-    EXPECT_GE(pose.position.x, -1e-6);
-  }
-  // The target is set aside as a target no route reaches would be.
-  EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  PlannerNodeTestPeer::refreshTour(*node);
-  EXPECT_FALSE(PlannerNodeTestPeer::tourTargetPosition(*node).x() < -1.5);
-}
-
-TEST_F(PlannerNodeTest, ANoProgressTourDepartureKeepsTheMovingLocalPath) {
-  // The global route ends beyond the configured tolerance, but its first
-  // turn needs a straight departure instead. That departure ends within
-  // the tolerance and must not displace the useful local path ahead.
-  auto node = boxedIn("tour_departure_no_progress", -0.4, 2.5);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);
-  PlannerNodeTestPeer::setReachDistance(*node, 1.2);
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, 1.0);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int behind = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}, {-2.0, 0.0}}, M_PI);
-  PlannerNodeTestPeer::setVertexGain(*node, behind, 1e6);
-  PlannerNodeTestPeer::setTour(*node, true, 1e5);
-  const auto target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 1);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_GT(response->path.back().position.x, 2.5);
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  EXPECT_GT(PlannerNodeTestPeer::tourAsideRetry(*node, target), 0.0);
-  EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 1);
-}
-
-TEST_F(PlannerNodeTest, AnUndrivableTourRouteWithNoLocalPathLeavesTheChoiceToTheGreedyPlanner) {
-  // exploredDeadEnd with no reversing: the lattice has no path, and the
-  // route to the tour's only target, behind, starts with a turn the robot
-  // has no room for, with no departure. The target is set aside and the
-  // choice falls to what the robot does without the tour: here the greedy
-  // global planner, whose own route is judged, and withheld, in turn.
-  // Review r0, I1: with a threshold production allows (at least one) and
-  // the rounds already due, the failed tour must not reset them.
-  int frontier = -1;
-  auto node = exploredDeadEnd("tour_undrivable_no_local", frontier);
-  PlannerNodeTestPeer::setDepartureReverseAllowed(*node, false);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  PlannerNodeTestPeer::lowGainRoundsDue(*node, 3, 3);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  // The tour's route, then the greedy planner's to the same frontier.
-  EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 2);
-  EXPECT_EQ(PlannerNodeTestPeer::boxedInWithoutDeparture(*node), 2);
-}
-
-TEST_F(PlannerNodeTest, AnUndrivableTourRouteWithNoLocalPathLetsTheFleetSettle) {
-  // Review r0, I1: as above, with a silent robot's claim far off. The tour
-  // failed, so its target is no target this cycle: the idle robot settles
-  // with the fleet, taking the silent robot's claim over, before the greedy
-  // planner is consulted.
-  int frontier = -1;
-  auto node = exploredDeadEnd("tour_undrivable_fleet", frontier);
-  PlannerNodeTestPeer::setDepartureReverseAllowed(*node, false);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  PlannerNodeTestPeer::lowGainRoundsDue(*node, 3, 3);
-  const double now = node->now().seconds();
-  PlannerNodeTestPeer::claim(*node, 2, {21, 2, {20.0, 0.0, 0.0}, 1000.0},
-                             now - 30.0);
-  ASSERT_EQ(PlannerNodeTestPeer::fleetExclusions(*node).size(), 1u);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(response->status, PlannerNode::kStatusNoPath);
-  EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 1);
-  EXPECT_TRUE(PlannerNodeTestPeer::fleetExclusions(*node).empty());
-  // The fleet decided: no greedy route after the tour's.
-  EXPECT_EQ(PlannerNodeTestPeer::routeSharpTurnFallbacks(*node), 1);
-}
-
-TEST_F(PlannerNodeTest, LocalExplorationTowardTheTourTargetIsKept) {
-  // Floor mapped to x = 4 and unknown beyond: the lattice has gain ahead,
-  // and so does the tour: a global frontier 3.5 m ahead, and the frontier
-  // the accepted lattice path leaves in the global graph. The robot
-  // explores locally toward its target rather than taking the global
-  // route.
-  auto node = makeNode("tour_local_toward");
-  PlannerNodeTestPeer::seeGroundContinuation(*node);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);  // non-low gain case
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0.0}, {1.0, 0.0}, {1.5, 0.0}, {2.0, 0.0}, {2.5, 0.0},
-              {3.0, 0.0}, {3.5, 0.0}});
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  EXPECT_GT(response->path.back().position.x, 0.0);
-}
-
-TEST_F(PlannerNodeTest, TheTourTargetIsJudgedInTheLatticeFrameAtTheRobotsHeading) {
-  // Review r0, I-1: the lattice spans x in [-1, 3] and y in [-1, 1] along
-  // the robot's heading (buildGridGraph turns it by the heading). Facing
-  // +y, its box covers world x in [-1, 1] and y in [-1, 3].
-  auto node = makeNode("tour_lattice_frame");
-  PlannerNodeTestPeer::setLattice(*node, {-1.0, -1.0}, {3.0, 1.0});
-  const double north = M_PI / 2.0;
-  // A path ending at (0.41, 1.13) gets a little closer to (2, 0), heading
-  // 70 degrees from it. Facing north, (2, 0) is 2 m to the robot's right,
-  // outside the box: the path does not head its way.
-  const Eigen::Vector3d off_bearing(0.41, 1.13, 0.0);
-  EXPECT_FALSE(PlannerNodeTestPeer::localPathServesTour(
-      *node, north, off_bearing, {2.0, 0.0, 0.0}));
-  // Facing +x, (2, 0) is inside the box, and the path gets closer.
-  EXPECT_TRUE(PlannerNodeTestPeer::localPathServesTour(
-      *node, 0.0, off_bearing, {2.0, 0.0, 0.0}));
-  // (0, 2) is 2 m ahead, inside the box: a path moving away from it does
-  // not serve it (run 10b, robot_3).
-  EXPECT_FALSE(PlannerNodeTestPeer::localPathServesTour(
-      *node, north, {-1.0, 0.0, 0.0}, {0.0, 2.0, 0.0}));
-  // Far ahead, served by a path heading its way.
-  EXPECT_TRUE(PlannerNodeTestPeer::localPathServesTour(
-      *node, north, {0.3, 2.0, 0.0}, {0.0, 20.0, 0.0}));
-}
-
-TEST_F(PlannerNodeTest, TheTourNoLongerExploresAwayFromANearTargetAndRoutesBack) {
-  // Run 10b, robot_3 from 155 s to 402 s: its target 2 m off, inside the
-  // lattice, counted as served by a local path that drove 5 m away; from
-  // there it routed back to it over the global graph, and again, four
-  // times. Here the target is a frontier 1 m behind the robot, inside the
-  // lattice, and the lattice's path runs ahead into the unmapped floor.
-  // Each cycle the robot is taken to the end of the path it was sent: no
-  // path sent for the target (its cluster's representative as it is then)
-  // ends farther from it than the robot stood.
-  auto node = makeNode("tour_sawtooth");
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);  // non-low gain case
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, 0.5);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{-0.5, 0.0}, {-1.0, 0.0}},
-                                                M_PI);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  const mgg::ClusterId target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-  Eigen::Vector2d robot(0.0, 0.0);
-  for (int cycle = 0; cycle < 3; ++cycle) {
-    SCOPED_TRACE("cycle " + std::to_string(cycle + 1));
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    if (response->path.empty() ||
-        PlannerNodeTestPeer::tourTarget(*node) != target) {
-      break;
-    }
-    const Eigen::Vector3d at =
-        PlannerNodeTestPeer::tourTargetClusterPosition(*node);
-    const Eigen::Vector2d end(response->path.back().position.x,
-                              response->path.back().position.y);
-    EXPECT_LE((end - at.head<2>()).norm(), (robot - at.head<2>()).norm() + 1e-6)
-        << "path to (" << end.x() << ", " << end.y() << ")";
-    robot = end;
-    PlannerNodeTestPeer::acceptOdometry(*node, robot.x(), robot.y(),
-                                        2.0 + cycle);
-  }
-}
-
-TEST_F(PlannerNodeTest, Run12ShortFirstTourGoalDoesNotStopInsideTheBlindArrivalBand) {
-  auto node = makeNode("run12_short_first_goal");
-  PlannerNodeTestPeer::allowUnknownLatticeBody(*node);
-  PlannerNodeTestPeer::observeRaisedRing(*node, 1.0, 4.0, 0.0);
-  PlannerNodeTestPeer::observeFloor(*node, 1.05, 4.05, -2.05, 2.05);
-  PlannerNodeTestPeer::setHangingRootReach(*node, 1.2);
-  PlannerNodeTestPeer::setReachDistance(*node, 0.25);
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-  auto source = std::make_unique<TrajectoryInMemory>();
-  source->trajectory = keyframesAlong({{0.0, 0.0}});
-  PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  ASSERT_TRUE(PlannerNodeTestPeer::standingStart(*node));
-  // Run 12 target (0.80, 0.80), arrival 0.25 m early: already beyond
-  // the 0.5 m lifetime, but still inside the unobserved disk.
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.8, 0.8}}, M_PI / 4);
-  PlannerNodeTestPeer::setVertexGain(*node, frontier, 1e6);
-  PlannerNodeTestPeer::setTour(*node, true, 1e5);
-  std::string reason;
-  EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason, frontier));
-  EXPECT_NE(reason.find("standing-start arrival band"), std::string::npos) << reason;
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_GE(response->path.size(), 2u);
-  const auto& end = response->path.back().position;
-  EXPECT_GT(std::hypot(end.x, end.y) - 0.25, 1.2);
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-}
-
-TEST_F(PlannerNodeTest, AFreshInReachAerialTourTargetRoutesWithoutALocalPath) {
-  auto node = makeNode("fresh_in_reach_aerial");
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::setLattice(*node, {-1.0, 0.0}, {0.5, 0.0});
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 4.05, -3.05, 3.05);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1.0, 0.4);
-  // The observed lattice has no useful exploration path. Its empty path
-  // must not delay the first route to a fresh target inside the 5 m reach.
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  ASSERT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}, {-2.0, 0.0}, {-2.5, 0.0}},
-      M_PI);
-  PlannerNodeTestPeer::setFrontierOwner(*node, frontier, 2);
-  PlannerNodeTestPeer::setReportedUnknown(*node, frontier, 100000);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  ASSERT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  ASSERT_EQ(PlannerNodeTestPeer::reachedTourCluster(*node), mgg::kNoCluster);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_TRUE(PlannerNodeTestPeer::repositioningOngoing(*node));
-  EXPECT_NEAR(response->path.back().position.x, -2.5, 1e-6);
-  EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  EXPECT_EQ(PlannerNodeTestPeer::reachedTourCluster(*node), mgg::kNoCluster);
-  const auto status = nlohmann::json::parse(
-      PlannerNodeTestPeer::aerialStatusJson(*node));
-  EXPECT_EQ(status["tour"]["in_reach_set_aside"], 0);
-}
-
-TEST_F(PlannerNodeTest, AReselectedInReachGroundTourTargetStillRoutesOutsideDefaultTolerance) {
-  auto node = makeNode("reselected_ground_default_tolerance");
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.479, 0.0}}, M_PI);
-  PlannerNodeTestPeer::setSensorRange(*node, 4.0);
-  PlannerNodeTestPeer::setFrontierOwner(*node, frontier, 2);
-  PlannerNodeTestPeer::setReportedUnknown(*node, frontier, 100000);
-  PlannerNodeTestPeer::setTour(*node, true, 1e5);
-  const auto target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-  ASSERT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-  ASSERT_EQ(PlannerNodeTestPeer::reachedTourCluster(*node), target);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_TRUE(PlannerNodeTestPeer::repositioningOngoing(*node));
-  EXPECT_NEAR(response->path.back().position.x, -0.479, 1e-6);
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), target);
-  EXPECT_TRUE(std::isnan(PlannerNodeTestPeer::tourAsideAt(*node, target)));
-  const auto status = nlohmann::json::parse(
-      PlannerNodeTestPeer::aerialStatusJson(*node));
-  EXPECT_EQ(status["tour"]["in_reach_set_aside"], 0);
-}
-
-TEST_F(PlannerNodeTest, AReselectedInReachTourTargetDoesNotReplaceHighGainLocalExploration) {
-  // drone-r4: EGO has arrived at 0.479 m, outside MGG's default 0.3 m
-  // tolerance but inside the tour's 5 m reach. The one-time reached release
-  // reselects the still valuable frontier behind the useful local path.
-  for (bool aerial : {true, false}) {
-    SCOPED_TRACE(aerial ? "aerial" : "ground");
-    auto node = makeNode(aerial ? "reselected_aerial" : "reselected_ground");
-    PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);
-    PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-    if (aerial) {
-      PlannerNodeTestPeer::setAerialRobot(*node);
-    } else {
-      // Ground keeps its tour approach outside the configured controller
-      // tolerance; inside it, the existing no-progress guard sets it aside.
-      PlannerNodeTestPeer::setReachDistance(*node, 0.5);
-    }
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1.0,
-                                              aerial ? 0.4 : 0.075);
-    const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-0.479, 0.0}}, M_PI);
-    // Preserve a reported frontier across local rescoring, as the stale
-    // but still valuable cluster in the run survived every plan.
-    PlannerNodeTestPeer::setSensorRange(*node, 4.0);
-    PlannerNodeTestPeer::setFrontierOwner(*node, frontier, 2);
-    PlannerNodeTestPeer::setReportedUnknown(*node, frontier, 100000);
-    PlannerNodeTestPeer::setTour(*node, true, 1e5);
-    PlannerNodeTestPeer::setTourRetry(*node, 60.0);
-    PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-    const auto target = PlannerNodeTestPeer::refreshTour(*node);
-    ASSERT_NE(target, mgg::kNoCluster);
-    ASSERT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-    ASSERT_EQ(PlannerNodeTestPeer::reachedTourCluster(*node), target);
-
-    int asides = 0;
-    for (const double retry : {60.0, 120.0, 240.0, 240.0}) {
-      SCOPED_TRACE(retry);
-      if (asides > 0) {
-        // The real request does its own refresh. Preselecting here would
-        // hide a lapse that offers the target as fresh after the reached
-        // marker was cleared by the intervening no-target solve.
-        ASSERT_EQ(PlannerNodeTestPeer::reachedTourCluster(*node), mgg::kNoCluster);
-        PlannerNodeTestPeer::expireTourAside(*node, target);
-      }
-      ++asides;
-      double aside_at = 0;
-      for (int cycle = 0; cycle < 3; ++cycle) {
-        SCOPED_TRACE(cycle);
-        auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-        PlannerNodeTestPeer::plan(*node, response);
-        ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-        ASSERT_GE(response->path.size(), 2u);
-        ASSERT_FALSE(PlannerNodeTestPeer::lowGainPathNow(*node));
-        EXPECT_GT(response->path.back().position.x, 0.5);
-        EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-        EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
-        EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), target);
-        EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), retry);
-        if (cycle == 0) aside_at = PlannerNodeTestPeer::tourAsideAt(*node, target);
-        EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideAt(*node, target), aside_at);
-        const auto status = nlohmann::json::parse(
-            PlannerNodeTestPeer::aerialStatusJson(*node));
-        EXPECT_EQ(status["tour"]["in_reach_set_aside"], aerial ? asides : 0);
-      }
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, ANearHighGainTourTargetKeepsTheMovingLocalPathAndStaysAside) {
-  // Run 11: the target is inside PCI's 0.3 m goal tolerance, but is
-  // still a high-gain frontier. The useful local path heads away from it.
-  // Routing back must not replace that path with a goal PCI rejects.
-  auto node = makeNode("tour_no_progress");
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.25, 0.0}}, M_PI);
-  PlannerNodeTestPeer::setVertexGain(*node, frontier, 1e6);
-  PlannerNodeTestPeer::setTour(*node, true, 1e5);
-  PlannerNodeTestPeer::setTourRetry(*node, 60.0);
-  const auto target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-
-  double aside_at = 0.0;
-  for (int cycle = 0; cycle < 3; ++cycle) {
-    SCOPED_TRACE(cycle);
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_GT(response->path.back().position.x, 0.3);
-    EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-    EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
-    EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), target);
-    EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), 60.0);
-    if (cycle == 0) aside_at = PlannerNodeTestPeer::tourAsideAt(*node, target);
-    EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideAt(*node, target), aside_at);
-    EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), target);
-  }
-}
-
-namespace {
-
-std::shared_ptr<PlannerNode> atTargetTour(const std::string& name, int& frontier) {
-  auto node = makeNode(name);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);
-  PlannerNodeTestPeer::observeFloor(*node, -3.0, 5.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.25, 0.0}}, M_PI);
-  // The owner's high gain survives local rescoring; the floor behind the
-  // frontier remains unknown to the local sensor too.
-  PlannerNodeTestPeer::setSensorRange(*node, 4.0);
-  PlannerNodeTestPeer::setFrontierOwner(*node, frontier, 2);
-  PlannerNodeTestPeer::setReportedUnknown(*node, frontier, 100000);
-  PlannerNodeTestPeer::setTour(*node, true, 1e5);
-  PlannerNodeTestPeer::setTourRetry(*node, 30.0);
-  PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-  return node;
-}
-
-}  // namespace
-
-TEST_F(PlannerNodeTest, AnAtTargetTourAsideSurvivesMovement) {
-  int frontier;
-  auto node = atTargetTour("at_target_move", frontier);
-  const auto target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_FALSE(response->path.empty());
-  ASSERT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), 30.0);
-  const double aside_at = PlannerNodeTestPeer::tourAsideAt(*node, target);
-  PlannerNodeTestPeer::acceptOdometry(*node, 2.1, 0.0, 2.0);
-  // Odometry marks the nearby roadmap visited; the owner still reports
-  // this frontier, just as a fresh peer graph would.
-  PlannerNodeTestPeer::markGlobalFrontier(*node, frontier);
-  EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), target);
-  EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideAt(*node, target), aside_at);
-  PlannerNodeTestPeer::setReportedUnknown(*node, frontier, 200000);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-}
-
-TEST_F(PlannerNodeTest, AProgressingTourDecisionResetsAtTargetBackoff) {
-  int frontier;
-  auto node = atTargetTour("at_target_progress", frontier);
-  const auto target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), 30.0);
-  PlannerNodeTestPeer::expireTourAside(*node, target);
-  PlannerNodeTestPeer::acceptOdometry(*node, 2.1, 0.0, 2.0);
-  PlannerNodeTestPeer::markGlobalFrontier(*node, frontier);
-  ASSERT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(PlannerNodeTestPeer::tourTarget(*node), target);
-  ASSERT_FALSE(response->path.empty());
-  EXPECT_GT(std::hypot(response->path.back().position.x - 2.1,
-                        response->path.back().position.y), 0.3);
-  // Back at the same still-unexplored frontier, the next failure starts
-  // again at the base retry, rather than carrying its earlier backoff.
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 3.0);
-  PlannerNodeTestPeer::markGlobalFrontier(*node, frontier);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), 30.0);
-}
-
-TEST_F(PlannerNodeTest, RepeatedAtTargetFailuresBackOffUntilNewGainOrClusterRemoval) {
-  int frontier;
-  auto node = atTargetTour("at_target_backoff", frontier);
-  const auto target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-  const auto fail = [&]() {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_FALSE(response->path.empty());
-    EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), target);
-  };
-  for (const double retry : {30.0, 60.0, 120.0, 120.0}) {
-    fail();
-    ASSERT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), retry);
-    PlannerNodeTestPeer::expireTourAside(*node, target);
-    ASSERT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-  }
-  // New evidence resets the failure sequence, even after the aside lapsed.
-  PlannerNodeTestPeer::setReportedUnknown(*node, frontier, 200000);
-  ASSERT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-  fail();
-  EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), 30.0);
-  PlannerNodeTestPeer::expireTourAside(*node, target);
-  // A removed cluster must not leave an unbounded failure-history entry.
-  PlannerNodeTestPeer::setGlobalVertexType(*node, frontier, mgg::VertexType::kUnvisited);
-  EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), target);
-  PlannerNodeTestPeer::markGlobalFrontier(*node, frontier);
-  ASSERT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-  fail();
-  EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideRetry(*node, target), 30.0);
-}
-
-TEST_F(PlannerNodeTest, LocalTourDecisionsNeedProgressBeyondTheConfiguredPciTolerance) {
-  auto node = makeNode("local_tour_no_progress", "world",
-                       {rclcpp::Parameter("reach_distance", 0.8)});
-  // Moving toward the target is not enough: PCI judges planar distance
-  // from the robot, inclusively, regardless of the path's driving height.
-  EXPECT_FALSE(PlannerNodeTestPeer::localPathServesTour(
-      *node, 0.0, {0.8, 0.0, 1.0}, {2.0, 0.0, 1.0}));
-  EXPECT_TRUE(PlannerNodeTestPeer::localPathServesTour(
-      *node, 0.0, {0.81, 0.0, 1.0}, {2.0, 0.0, 1.0}));
-}
-
-TEST_F(PlannerNodeTest, GlobalRepositioningRejectsAnEndInsideTheConfiguredPciTolerance) {
-  // Non-tour routing must use the configured planar tolerance, not a
-  // hard-coded 0.3 m or the route's length (or its driving-height offset).
-  for (const double reach : {0.3, 0.8}) {
-    SCOPED_TRACE(reach);
-    auto node = makeNode("global_no_progress", "world",
-                         {rclcpp::Parameter("reach_distance", reach)});
-    PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-reach, 0.0}}, M_PI);
-    PlannerNodeTestPeer::setVertexGain(*node, frontier, 1e6);
-    PlannerNodeTestPeer::setTour(*node, false, 0.0);
-    std::string reason;
-    EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason));
-    EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
-    EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-    EXPECT_FALSE(PlannerNodeTestPeer::completionWithheld(*node).empty());
-    // The frontier remains unexplored; a smaller tolerance admits it.
-    PlannerNodeTestPeer::setReachDistance(*node, reach - 0.05);
-    EXPECT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason)) << reason;
-  }
-}
-
-TEST_F(PlannerNodeTest, GreedyRepositioningSkipsTheNearbyFrontierForTheNextReachableOne) {
-  auto node = makeNode("greedy_skip_near");
-  PlannerNodeTestPeer::observeFloor(*node, -3.0, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int near = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.25, 0.0}}, M_PI);
-  const int far = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}}, M_PI);
-  // Owner-reported gain makes the near frontier the greedy favourite,
-  // independently of the local sensor's view of the two endpoints.
-  for (int id : {near, far}) PlannerNodeTestPeer::setFrontierOwner(*node, id, 2);
-  PlannerNodeTestPeer::setReportedUnknown(*node, near, 100000);
-  PlannerNodeTestPeer::setReportedUnknown(*node, far, 1000);
-  PlannerNodeTestPeer::setTour(*node, false, 0.0);
-  std::string reason;
-  ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason)) << reason;
-  EXPECT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), far);
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  const auto path = PlannerNodeTestPeer::bestPath(*node);
-  ASSERT_FALSE(path.empty());
-  EXPECT_NEAR(path.back().x(), -1.5, 1e-6);
-  // The near frontier is still unexplored, but must not be sent alone or
-  // mistaken for exploration complete once the other frontier is gone.
-  PlannerNodeTestPeer::setGlobalVertexType(*node, far, mgg::VertexType::kUnvisited);
-  EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason));
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-  EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
-  EXPECT_FALSE(PlannerNodeTestPeer::completionWithheld(*node).empty());
-}
-
-TEST_F(PlannerNodeTest, ANearFrontierHoldsBackCompletionOnlyInsideTheRegion) {
-  // Run 11's reach skip with the drone's exploration region. A frontier
-  // 0.25 m from the robot is within PCI's goal tolerance: the greedy search
-  // skips it, and while it is inside the operator's region the search is
-  // retried rather than complete, without routing to the reachable
-  // frontier outside the region. Outside the region it is left alone as
-  // any other outside frontier is: the region's exploration may complete.
-  for (const bool near_inside : {true, false}) {
-    SCOPED_TRACE(near_inside ? "near frontier inside the region"
-                             : "near frontier outside the region");
-    auto node = makeNode(near_inside ? "region_reach_near_inside"
-                                     : "region_reach_near_outside");
-    PlannerNodeTestPeer::observeFloor(*node, -3.0, 4.0, -1.5, 1.5);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    const int near = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-0.25, 0.0}}, M_PI);
-    const int far = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}}, M_PI);
-    for (int id : {near, far}) {
-      PlannerNodeTestPeer::setFrontierOwner(*node, id, 2);
-    }
-    PlannerNodeTestPeer::setReportedUnknown(*node, near, 100000);
-    PlannerNodeTestPeer::setReportedUnknown(*node, far, 1000);
-    PlannerNodeTestPeer::setTour(*node, false, 0.0);
-    const Eigen::Vector3d low = near_inside ? Eigen::Vector3d(-0.4, -1.0, -2.0)
-                                            : Eigen::Vector3d(-2.0, -1.0, -2.0);
-    const Eigen::Vector3d high = near_inside ? Eigen::Vector3d(0.4, 1.0, 2.0)
-                                             : Eigen::Vector3d(-1.0, 1.0, 2.0);
-    ASSERT_TRUE(
-        PlannerNodeTestPeer::setExplorationRegion(*node, true, low, high)
-            ->success);
-    std::string reason;
-    if (near_inside) {
-      EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason));
-      EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*node).empty());
-      EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
-      EXPECT_NE(reason.find("1 frontier(s) within the controller goal "
-                            "tolerance"),
-                std::string::npos)
-          << reason;
-      EXPECT_FALSE(PlannerNodeTestPeer::completionWithheld(*node).empty());
-      EXPECT_TRUE(PlannerNodeTestPeer::isGlobalFrontier(*node, far));
-      continue;
-    }
-    // The far frontier, inside, is taken; once it is explored nothing in
-    // the region is left, and the near one outside holds nothing back.
-    ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason)) << reason;
-    EXPECT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), far);
-    PlannerNodeTestPeer::setGlobalVertexType(*node, far,
-                                             mgg::VertexType::kUnvisited);
-    EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason));
-    EXPECT_EQ(reason.find("within the controller goal tolerance"),
-              std::string::npos)
-        << reason;
-    EXPECT_TRUE(PlannerNodeTestPeer::completionWithheld(*node).empty())
-        << PlannerNodeTestPeer::completionWithheld(*node);
-    EXPECT_TRUE(PlannerNodeTestPeer::isGlobalFrontier(*node, near));
-  }
 }
 
 TEST_F(PlannerNodeTest, AnEdgeAloneThatConnectsAClusterReachesTheTour) {
@@ -9124,131 +4160,6 @@ TEST_F(PlannerNodeTest, AnEdgeAloneThatConnectsAClusterReachesTheTour) {
   EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
   PlannerNodeTestPeer::addGlobalEdgeOnly(*node, a, b);
   EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-}
-
-TEST_F(PlannerNodeTest, ATourTargetThatCannotBeRoutedToIsSetAside) {
-  // Review r0, I-2: exploredDeadEnd, and a second frontier at (-0.5, 1.5)
-  // beyond the corridor's wall, the tour's first choice. A vertex of no
-  // edge was left at that very spot before it, and a route to a position
-  // ends at the vertex found there first: the tour costs the frontier's
-  // own vertex, the route cannot reach the one it finds. The failed target
-  // is set aside, the tour takes the frontier behind instead, and nothing
-  // changed that could make the first reachable: it is not tried again.
-  int behind = -1;
-  auto node = exploredDeadEnd("tour_route_fails", behind);
-  PlannerNodeTestPeer::addIsolatedGlobalVertex(*node, -0.5, 1.5);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.75}, {-0.5, 1.5}}, M_PI / 2.0);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 1);
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  for (int cycle = 0; cycle < 3; ++cycle) {
-    SCOPED_TRACE("cycle " + std::to_string(cycle + 2));
-    response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 1);
-    const Eigen::Vector3d target =
-        PlannerNodeTestPeer::tourTargetPosition(*node);
-    EXPECT_NEAR(target.x(), -2.5, 1e-6);
-    EXPECT_NEAR(target.y(), 0.0, 1e-6);
-  }
-}
-
-TEST_F(PlannerNodeTest, ATourTargetTheRobotStandsOnIsReachedNotAFailedRoute) {
-  // Review r0, I-2: exploredDeadEnd with the root, where the robot stands,
-  // a frontier too. The tour costs that cluster zero, and a route from the
-  // robot's vertex to itself is "already at the goal". It counts as
-  // reached: set aside with no route tried, and the tour takes the
-  // frontier behind next.
-  int behind = -1;
-  auto node = exploredDeadEnd("tour_stands_on_target", behind);
-  PlannerNodeTestPeer::markGlobalFrontier(*node, 0);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 0);
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_EQ(PlannerNodeTestPeer::tourRoutesFailed(*node), 0);
-  EXPECT_NEAR(PlannerNodeTestPeer::tourTargetPosition(*node).x(), -2.5, 1e-6);
-}
-
-TEST_F(PlannerNodeTest, AResumedTourRouteIsGivenUpWhenAPeerReservesItsTarget) {
-  // Review r0, I-3: the lattice (x in [-1, 3]) explores ahead, and the
-  // tour's target is a frontier 8 m behind, outside the lattice, taken
-  // before the lattice's own frontier ahead joined the graph (the next
-  // solve is a recompute interval away): the robot routes to it over the
-  // global graph and resumes that route. A peer then reserves the
-  // frontier; the next request gives the route up rather than resume it,
-  // although refreshTour does not run while a route is resumed.
-  auto node = makeNode("tour_resume_reserved");
-  PlannerNodeTestPeer::setLattice(*node, {-1.0, -1.5}, {3.0, 1.5});
-  PlannerNodeTestPeer::observeFloor(*node, -9.0, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-1.0, 0.0}, {-2.0, 0.0}, {-3.0, 0.0}, {-4.0, 0.0},
-              {-5.0, 0.0}, {-6.0, 0.0}, {-7.0, 0.0}, {-8.0, 0.0}},
-      M_PI);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-
-  const auto plan = [&node]() {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    return response;
-  };
-  auto response = plan();
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  ASSERT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), frontier);
-  response = plan();  // resumed
-  ASSERT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  ASSERT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), frontier);
-
-  PlannerNodeTestPeer::receiveReservation(*node, -8.0, 0.0);
-  response = plan();
-  EXPECT_FALSE(PlannerNodeTestPeer::repositioningOngoing(*node));
-  EXPECT_FALSE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_FALSE(PlannerNodeTestPeer::tourTargetPosition(*node).x() < -7.0);
-}
-
-TEST_F(PlannerNodeTest, AReachedTourTargetThatIsStillAFrontierIsReleasedOnce) {
-  // The robot stands within global_frontier_reach_m of the frontier 3.5 m
-  // ahead, which stays a frontier: it is released once, when first found
-  // reached, and the free solve may take it again. After that it is kept
-  // until it is explored, reassigned or cannot be routed to: releasing it
-  // every cycle would solve every cycle and restamp the target's claim
-  // (targetSince) each time.
-  auto node = makeNode("tour_reached_once");
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 0.0);  // non-low gain case
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0.0}, {1.0, 0.0}, {1.5, 0.0}, {2.0, 0.0}, {2.5, 0.0},
-              {3.0, 0.0}, {3.5, 0.0}});
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-
-  const auto plan = [&node]() {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  };
-  plan();  // the first solve: the target is taken
-  ASSERT_NE(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  plan();  // found reached: released, and taken again
-  const mgg::ClusterId target = PlannerNodeTestPeer::tourTarget(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-  const double since = PlannerNodeTestPeer::tourTargetSince(*node);
-  for (int cycle = 0; cycle < 3; ++cycle) {
-    plan();
-    EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), target);
-    EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourTargetSince(*node), since);
-  }
 }
 
 TEST_F(PlannerNodeTest, APeersBidJoinsTheGroupOnlyWithATransformToIt) {
@@ -9279,33 +4190,6 @@ TEST_F(PlannerNodeTest, TheDroneLeavesAndRejoinsTheFleetOnRequest) {
   const auto rejoined = PlannerNodeTestPeer::fleetStep(*node, 1.1);
   ASSERT_TRUE(rejoined.bid);
   EXPECT_FALSE(rejoined.bid->leaving);
-}
-
-TEST_F(PlannerNodeTest, ALeavingIdleRobotFallsBackInsteadOfWaitingForAnAuction) {
-  auto node = makeNode("leaving_idle_fallback");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-1.5, 0.0}}, M_PI);
-  // No tour target, but the greedy fallback can still reach the frontier.
-  PlannerNodeTestPeer::setTour(*node, true, 1e9);
-  PlannerNodeTestPeer::lowGainRoundsDueAtOnce(*node);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 100.0);
-  ASSERT_TRUE(PlannerNodeTestPeer::leaveFleet(*node, true)->success);
-  PlannerNodeTestPeer::hearPeer(*node, 2);
-  ASSERT_EQ(PlannerNodeTestPeer::fleetGroup(*node), (std::vector<int>{1, 2}));
-  bool complete = false;
-  std::string note;
-  EXPECT_FALSE(PlannerNodeTestPeer::settleIdle(*node, note, complete));
-  EXPECT_FALSE(complete);
-  EXPECT_TRUE(note.empty());
-
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainHandoffs(*node), 1);
 }
 
 TEST_F(PlannerNodeTest, LeaveFleetIsRefusedWhenFleetAssignmentIsOff) {
@@ -9425,42 +4309,6 @@ TEST_F(PlannerNodeTest, TheAuctioneerCallsAndAwardsOnItsFleetTimer) {
   EXPECT_FALSE(PlannerNodeTestPeer::fleetHasAward(*fleet.a));  // call out
   PlannerNodeTestPeer::fleetTick(*fleet.a, t0 + 1.1);  // past the deadline
   EXPECT_TRUE(PlannerNodeTestPeer::fleetHasAward(*fleet.a));
-}
-
-TEST_F(PlannerNodeTest, AnEmptyAwardAfterARebuildDroppedFrontiersIsNotYetComplete) {
-  // TheFirstFailedSearchAfterARebuildDroppedFrontiersIsNotComplete, in a
-  // group: the award answering this robot's request is its failed search.
-  // The first one after the rebuild is no path; the next is exploration
-  // complete.
-  auto node = makeNode("fleet_rebuild_dropped");
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -3.55, 5.55, -2.55, 2.55);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(*node, {{-0.5, 0.0}, {-1.0, 0.0}});
-  PlannerNodeTestPeer::serveMap(*node, "component:test", 0);
-  auto source = std::make_unique<TrajectoryInMemory>();
-  source->trajectory = keyframesAlongX(0.0, 1.0);
-  PlannerNodeTestPeer::setKeyframeSource(*node, std::move(source));
-  ASSERT_TRUE(PlannerNodeTestPeer::rebuildRoadmap(
-      *node, PlannerNode::RoadmapRebuildTrigger::kPoseUnlinkable));
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  PlannerNodeTestPeer::hearPeer(*node, 2);
-
-  const auto plan = [&node]() {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    EXPECT_TRUE(response->path.empty())
-        << "path of " << response->path.size() << " poses";
-    return response->status;
-  };
-  // Nothing on its tour and no local path: it asks for an auction.
-  EXPECT_EQ(plan(), PlannerNode::kStatusNoPath);
-  const double t0 = node->now().seconds();
-  PlannerNodeTestPeer::fleetTick(*node, t0);        // the call
-  PlannerNodeTestPeer::fleetTick(*node, t0 + 1.1);  // the award: nothing
-  ASSERT_TRUE(PlannerNodeTestPeer::fleetHasAward(*node));
-  EXPECT_EQ(plan(), PlannerNode::kStatusNoPath);
-  EXPECT_EQ(plan(), PlannerNode::kStatusComplete);
 }
 
 TEST_F(PlannerNodeTest, InAPersistentChainOthersClaimsOverrideOurAwardedTour) {
@@ -9711,60 +4559,6 @@ TEST_F(PlannerNodeTest, ImportedFrontierCountsNeedNoScanningBudget) {
   EXPECT_TRUE(slow->scanned_x.empty());
 }
 
-TEST_F(PlannerNodeTest, AMissedCallAwardDoesNotCompleteAnUnconsideredRobot) {
-  TwoPlanners fleet("missed_call");
-  PlannerNodeTestPeer::receiveTransform(*fleet.b, "robot_1/odom", "robot_0/odom", -5.0, 0.0);
-  mgg::FleetCoordinator leader(1, mgg::FleetParams{}, 0.2);
-  // The leader knows no cluster; its bids carry a speed, as every bid does.
-  const mgg::OwnBidFn leader_bid = [] {
-    mgg::TourBidData bid;
-    bid.speed_mps = 1.0;
-    return bid;
-  };
-  const double t = fleet.b->now().seconds();
-  leader.onBid(fromTourBidMsg(PlannerNodeTestPeer::ownTourBidMsg(*fleet.b),
-                             Eigen::Isometry3d::Identity()), t);
-  auto out = leader.tick(t, leader_bid, nullptr, nullptr);
-  ASSERT_TRUE(out.bid && out.award && out.award->call);
-  PlannerNodeTestPeer::receiveTourBid(*fleet.b, toTourBidMsg(*out.bid, "robot_0/odom"));
-  // The call is lost. This idle robot requests after collection started.
-  bool complete = false;
-  std::string note;
-  ASSERT_TRUE(PlannerNodeTestPeer::settleIdle(*fleet.b, note, complete));
-  ASSERT_FALSE(complete);
-  auto reply = PlannerNodeTestPeer::fleetStep(*fleet.b, t + 0.1);
-  ASSERT_TRUE(reply.bid);
-  ASSERT_EQ(reply.bid->auction_id, 0u);
-  ASSERT_TRUE(reply.bid->request_auction);
-  leader.onBid(*reply.bid, t + 0.1);
-  out = leader.tick(t + 1.1, leader_bid, nullptr, nullptr);
-  ASSERT_TRUE(out.award && !out.award->call);
-  ASSERT_EQ(out.award->bundleOf(2), nullptr);
-  PlannerNodeTestPeer::receiveTourAward(*fleet.b, toTourAwardMsg(*out.award, "robot_0/odom"));
-  ASSERT_TRUE(PlannerNodeTestPeer::settleIdle(*fleet.b, note, complete));
-  EXPECT_FALSE(complete) << "an award that omitted this robot cannot finish it";
-  // Its periodic bid keeps requesting; the next round collects it.
-  reply = PlannerNodeTestPeer::fleetStep(*fleet.b, t + 3.2);
-  ASSERT_TRUE(reply.bid);
-  EXPECT_TRUE(reply.bid->request_auction);
-  leader.onBid(*reply.bid, t + 3.2);
-  out = leader.tick(t + 3.2, leader_bid, nullptr, nullptr);
-  ASSERT_TRUE(out.award && out.award->call);
-  PlannerNodeTestPeer::receiveTourAward(*fleet.b, toTourAwardMsg(*out.award, "robot_0/odom"));
-  reply = PlannerNodeTestPeer::fleetStep(*fleet.b, t + 3.3);
-  ASSERT_TRUE(reply.bid);
-  leader.onBid(*reply.bid, t + 3.3);
-  out = leader.tick(t + 4.3, leader_bid, nullptr, nullptr);
-  ASSERT_TRUE(out.award && !out.award->call);
-  ASSERT_NE(out.award->bundleOf(1), nullptr);
-  ASSERT_NE(out.award->bundleOf(2), nullptr);
-  EXPECT_TRUE(out.award->bundleOf(2)->clusters.empty());
-  PlannerNodeTestPeer::receiveTourAward(*fleet.b, toTourAwardMsg(*out.award, "robot_0/odom"));
-  complete = false;
-  ASSERT_TRUE(PlannerNodeTestPeer::settleIdle(*fleet.b, note, complete));
-  EXPECT_TRUE(complete);
-}
-
 TEST_F(PlannerNodeTest, AnOutOfRangeBidDoesNotJoinTheFleet) {
   TwoPlanners fleet("bid_range");
   PlannerNodeTestPeer::receiveTransform(*fleet.a, "robot_0/odom", "robot_1/odom", 100.0, 0.0);
@@ -9811,43 +4605,6 @@ TEST_F(PlannerNodeTest, GreedyFallbackExcludesHeldAndPeerExploredClusters) {
   }
 }
 
-TEST_F(PlannerNodeTest, ASoloIdleRobotTakesOverTheOldestSilentClaimFirst) {
-  auto node = makeNode("solo_takeover");
-  const double now = node->now().seconds();
-  PlannerNodeTestPeer::claim(*node, 2, {21, 2, {3.0, 0.0, 0.0}, 1000.0}, now - 30.0);
-  PlannerNodeTestPeer::claim(*node, 3, {31, 3, {8.0, 0.0, 0.0}, 1000.0}, now - 20.0);
-  ASSERT_EQ(PlannerNodeTestPeer::fleetGroup(*node), std::vector<int>{1});
-  bool complete = false;
-  std::string note;
-  EXPECT_TRUE(PlannerNodeTestPeer::settleIdle(*node, note, complete));
-  EXPECT_FALSE(complete);
-  const auto excluded = PlannerNodeTestPeer::fleetExclusions(*node);
-  ASSERT_EQ(excluded.size(), 1u);
-  EXPECT_DOUBLE_EQ(excluded.front().x(), 8.0);
-  EXPECT_TRUE(PlannerNodeTestPeer::settleIdle(*node, note, complete));
-  EXPECT_TRUE(PlannerNodeTestPeer::fleetExclusions(*node).empty());
-  EXPECT_FALSE(PlannerNodeTestPeer::settleIdle(*node, note, complete));
-}
-
-TEST_F(PlannerNodeTest, AnEmptyFleetAwardIsNotCompleteWhileLocalGainRemains) {
-  auto node = makeNode("fleet_local_gain");
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::hearPeer(*node, 2);
-  bool complete = false;
-  std::string note;
-  ASSERT_TRUE(PlannerNodeTestPeer::settleIdle(*node, note, complete));
-  const double now = node->now().seconds();
-  PlannerNodeTestPeer::fleetTick(*node, now);
-  PlannerNodeTestPeer::fleetTick(*node, now + 1.1);
-  ASSERT_TRUE(PlannerNodeTestPeer::fleetHasAward(*node));
-  PlannerNodeTestPeer::localGainRemains(*node, true);
-  ASSERT_TRUE(PlannerNodeTestPeer::settleIdle(*node, note, complete));
-  EXPECT_FALSE(complete);
-  PlannerNodeTestPeer::localGainRemains(*node, false);
-  ASSERT_TRUE(PlannerNodeTestPeer::settleIdle(*node, note, complete));
-  EXPECT_TRUE(complete);
-}
-
 TEST_F(PlannerNodeTest, ReleaseClaimsRejectsUnknownAndOwnRobotIds) {
   auto node = makeNode("invalid_release");
   const double now = node->now().seconds();
@@ -9867,45 +4624,6 @@ TEST_F(PlannerNodeTest, ASoloReleaseReportsThatItAppliedLocally) {
   EXPECT_TRUE(PlannerNodeTestPeer::fleetExclusions(*node).empty());
   EXPECT_NE(response->message.find("locally"), std::string::npos);
   EXPECT_NE(response->message.find("nothing forwarded"), std::string::npos);
-}
-
-TEST_F(PlannerNodeTest, TheRun10bLowGainReleaseIsNotReofferedAsTheRoadmapGrows) {
-  // Run 10b, robot_1: a nearby target with low local gain was released at
-  // 103.5 s and released again at 106.2 s. Its set-aside lapsed on the
-  // next graph revision, which ordinary roadmap growth makes every cycle.
-  // Here the nearby frontier is released with low local gain, the roadmap
-  // then grows beside the robot, which moves 0.5 m: the frontier is not
-  // offered again, and is not released again. Its gain may rise with the
-  // robot's move, by less than tour.min_cluster_gain: 400 at this scene's
-  // scale, where the frontier scores about 430 (deployed: 9000).
-  auto node = makeNode("low_gain_release_stays");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0.0}, {1.0, 0.0}, {1.5, 0.0}, {2.0, 0.0}, {2.5, 0.0},
-              {3.0, 0.0}, {3.5, 0.0}});
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, 5.0);
-  PlannerNodeTestPeer::setTour(*node, true, 400.0);
-  PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 1e9);
-  PlannerNodeTestPeer::setVertexGain(*node, frontier, 450.0);
-  const mgg::ClusterId target = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(target, mgg::kNoCluster);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  const double released = PlannerNodeTestPeer::tourAsideAt(*node, target);
-  ASSERT_FALSE(std::isnan(released));
-
-  const std::uint64_t revision = PlannerNodeTestPeer::graphRevision(*node);
-  const int side = PlannerNodeTestPeer::addIsolatedGlobalVertex(*node, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, 0, side);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.5, 0.0, 2.0);
-  ASSERT_GT(PlannerNodeTestPeer::graphRevision(*node), revision);
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::tourAsideAt(*node, target), released);
-  EXPECT_NE(PlannerNodeTestPeer::tourTarget(*node), target);
 }
 
 TEST_F(PlannerNodeTest, ASetAsideTourTargetReturnsOnTheRetryMovementOrNewGain) {
@@ -9950,29 +4668,6 @@ TEST_F(PlannerNodeTest, ASetAsideTourTargetReturnsOnTheRetryMovementOrNewGain) {
   EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), target);
-}
-
-TEST_F(PlannerNodeTest, ANearTourTargetDoesNotStarveTheLowGainHandoff) {
-  // A distant target still decides; a reached target with little local
-  // gain must release the same path to the low-gain handoff.
-  auto node = makeNode("near_low_gain_tour");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.5, 0.0}, {1.0, 0.0}, {1.5, 0.0}, {2.0, 0.0}, {2.5, 0.0},
-              {3.0, 0.0}, {3.5, 0.0}});
-  PlannerNodeTestPeer::setGlobalFrontierReach(*node, 5.0);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  PlannerNodeTestPeer::lowGainRoundsDueAtOnce(*node);
-  PlannerNodeTestPeer::setLowGainVoxels(*node, 1e9);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-  ASSERT_GE(response->path.size(), 2u);
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPathFromGlobalGraph(*node));
-  EXPECT_EQ(PlannerNodeTestPeer::tourTarget(*node), mgg::kNoCluster);
-  EXPECT_EQ(PlannerNodeTestPeer::lowGainHandoffs(*node), 1);
-  EXPECT_GT(response->path.back().position.x, 0.0);
 }
 
 TEST_F(PlannerNodeTest, AnExplorationRegionKeepsTheTourInsideIt) {
@@ -10053,11 +4748,8 @@ TEST_F(PlannerNodeTest, RegionPlansPreserveOutsideFrontiersAndTheirBroadcast) {
   PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
   const int outside = PlannerNodeTestPeer::addGlobalChainToFrontier(
       *node, {{-0.5, 0.0}, {-1.0, 0.0}, {-2.0, 0.0}}, M_PI);
-  const auto plan = [&]() {
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-  };
-  // The second plan re-checks persistent frontiers before replacing the
+  const auto plan = [&]() { PlannerNodeTestPeer::buildLocalGraph(*node); };
+  // The second cycle re-checks persistent frontiers before replacing the
   // previous local graph, as each subsequent exploration cycle does.
   plan();
   plan();
@@ -10183,33 +4875,6 @@ TEST_F(PlannerNodeTest, AFlightReachLeavesOutClustersItCouldNotReturnFrom) {
   EXPECT_GT(finite_costs(), 0);
 }
 
-TEST_F(PlannerNodeTest, ARegionsLatticeDoesNotDemoteAnOutsideFrontierItPasses) {
-  // Task 16 review r1, m1: a path chosen on a lattice computed inside the
-  // region runs through this robot's frontier outside it. Joining the
-  // roadmap, it must not carry its region-limited gain onto that frontier.
-  // Without a region the lattice's gain is the truth and does.
-  for (const bool region : {true, false}) {
-    SCOPED_TRACE(region ? "region" : "no region");
-    auto node = makeNode(region ? "region_ref_path" : "no_region_ref_path");
-    PlannerNodeTestPeer::observeFloor(*node, -3.55, 4.55, -1.55, 1.55);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-1.0, 0.0}, {-2.0, 0.0}}, M_PI);
-    const mgg::StateVec root = PlannerNodeTestPeer::globalVertexState(*node, 0);
-    const mgg::StateVec outside =
-        PlannerNodeTestPeer::globalVertexState(*node, frontier);
-    if (region) {
-      ASSERT_TRUE(PlannerNodeTestPeer::setExplorationRegion(
-                      *node, true, {-0.5, -1.5, -5.0}, {4.0, 1.5, 5.0})
-                      ->success);
-    }
-    const mgg::StateVec middle(-1.0, 0.0, root.z(), M_PI);
-    PlannerNodeTestPeer::setSeenLattice(*node, {root, middle, outside});
-    PlannerNodeTestPeer::addExplorationPath(*node, {root, middle, outside});
-    EXPECT_EQ(PlannerNodeTestPeer::isGlobalFrontier(*node, frontier), region);
-  }
-}
-
 /// Odometry at (x, y, z), facing +x, moving along x at `speed`.
 nav_msgs::msg::Odometry::SharedPtr odometryAt(double x, double y, double z,
                                               int stamp, double speed = 0.0) {
@@ -10276,16 +4941,6 @@ TEST_F(PlannerNodeTest, ADronesRebuildThatWouldCutOffHomeOrSplitItsGraphIsRefuse
                 aerial ? 1 : 0);
     }
   }
-  // An exploration path the drone's graph cannot link, from (4, 0), with a
-  // second wall at x = 3: the rebuilt graph links the path where home
-  // cannot be reached from.
-  auto cut_off = connectedGraphAndAWallAcrossTheTrack(
-      "drone_rebuild_links_path_away_from_home", 3.0, true, 1.0);
-  PlannerNodeTestPeer::addExplorationPath(
-      *cut_off, {mgg::StateVec(4.0, 0.0, 0.4, 0.0),
-                 mgg::StateVec(5.5, 0.0, 0.4, 0.0)});
-  EXPECT_EQ(PlannerNodeTestPeer::roadmapRebuilds(*cut_off), 0);
-  EXPECT_EQ(PlannerNodeTestPeer::roadmapRebuildsRefused(*cut_off), 1);
   // With the track clear, the drone's rebuild replaces the graph as before.
   auto clear = connectedGraphAndAWallAcrossTheTrack("drone_rebuild_clear",
                                                     std::nan(""), true);
@@ -10309,39 +4964,6 @@ TEST_F(PlannerNodeTest, AnAerialPoseTheGraphCannotReachDoesNotRebuildIt) {
                   *node, PlannerNode::RoadmapRebuildTrigger::kPoseUnlinkable),
               !aerial);
     EXPECT_EQ(PlannerNodeTestPeer::roadmapRebuilds(*node), aerial ? 0 : 1);
-  }
-}
-
-TEST_F(PlannerNodeTest, ARegionsLatticeUpdatesAnInsideFrontierByItsWholeView) {
-  // Review r0, P1: a viewpoint inside the region whose unknown space lies
-  // outside it has no gain in the region's lattice. Joining the roadmap on
-  // this robot's frontier, that gain must not demote it: the frontier
-  // takes the gain of all it sees. Where it sees nothing unknown at all
-  // (gain counted only within 0.3 m of it, all observed), it is explored,
-  // and the update demotes it as without a region.
-  for (const bool explored : {false, true}) {
-    SCOPED_TRACE(explored ? "explored" : "looking outside the region");
-    auto node = makeNode(explored ? "region_inside_explored"
-                                  : "region_inside_looks_out");
-    PlannerNodeTestPeer::observeFloor(*node, -3.55, 4.55, -1.55, 1.55);
-    PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-    const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{-1.0, 0.0}, {-2.0, 0.0}}, M_PI);
-    if (explored) {
-      PlannerNodeTestPeer::setGainSpace(*node, {-0.3, -0.3, -0.25},
-                                        {0.3, 0.3, 0.25});
-    }
-    const mgg::StateVec root = PlannerNodeTestPeer::globalVertexState(*node, 0);
-    const mgg::StateVec inside =
-        PlannerNodeTestPeer::globalVertexState(*node, frontier);
-    ASSERT_TRUE(PlannerNodeTestPeer::setExplorationRegion(
-                    *node, true, {-2.5, -0.5, -1.0}, {-1.5, 0.5, 1.5})
-                    ->success);
-    const mgg::StateVec middle(-1.0, 0.0, root.z(), M_PI);
-    PlannerNodeTestPeer::setSeenLattice(*node, {root, middle, inside});
-    PlannerNodeTestPeer::addExplorationPath(*node, {root, middle, inside});
-    EXPECT_EQ(PlannerNodeTestPeer::isGlobalFrontier(*node, frontier),
-              !explored);
   }
 }
 
@@ -10375,10 +4997,8 @@ void setHomeWaitNodeTime(PlannerNode& node, double seconds) {
 
 TEST_F(PlannerNodeTest, V2AerialHomeOffersObservedGuidanceAfterRootLinkRefusal) {
   using Service = mgg_msgs::srv::PlanObjective;
-  for (bool v2 : {false, true}) {
-    SCOPED_TRACE(v2);
-    auto node = makeNode(v2 ? "v2_home_retreat" : "legacy_home_retreat", "world",
-        {rclcpp::Parameter("exploration_architecture", v2 ? "v2" : "legacy")});
+  {
+    auto node = makeNode("v2_home_retreat");
     PlannerNodeTestPeer::setAerialRobot(*node);
     PlannerNodeTestPeer::setAerialBodySize(*node, {.2, .2, .2});
     PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 1}, {3, 4, 2});
@@ -10395,16 +5015,11 @@ TEST_F(PlannerNodeTest, V2AerialHomeOffersObservedGuidanceAfterRootLinkRefusal) 
     request->goal.orientation.w = 1;
     auto response = std::make_shared<Service::Response>();
     PlannerNodeTestPeer::objective(*node, request, response);
-    if (!v2) {
-      EXPECT_EQ(response->status, Service::Response::UNREACHABLE);
-      EXPECT_NE(response->reason.find("current pose cannot be linked"), std::string::npos);
-    } else {
-      ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_NEAR(response->path.front().position.y, .9, 1e-6);
-      EXPECT_NEAR(response->path.back().position.y, 0, 1e-6);
-      EXPECT_NEAR(response->path.back().position.z, 1, 1e-6);
-    }
+    ASSERT_EQ(response->status, Service::Response::SUCCEEDED) << response->reason;
+    ASSERT_GE(response->path.size(), 2u);
+    EXPECT_NEAR(response->path.front().position.y, .9, 1e-6);
+    EXPECT_NEAR(response->path.back().position.y, 0, 1e-6);
+    EXPECT_NEAR(response->path.back().position.z, 1, 1e-6);
     EXPECT_EQ(PlannerNodeTestPeer::globalVertices(*node), before);
   }
 }
@@ -10774,65 +5389,6 @@ TEST_F(PlannerNodeTest, ALateLandedStateReRootsTheTimedOutHomeSoTheTourSelects) 
   PlannerNodeTestPeer::setFlightReach(*node, 20.0);
   EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
   EXPECT_EQ(PlannerNodeTestPeer::homeLinkStatus(*node), "connected");
-}
-
-TEST_F(PlannerNodeTest, AnAerialHomeCutOffBeforeItsAirWasSeenRelinksForTheReachCap) {
-  // A home linked before its body's air was observed (a pad's take-off
-  // column often is not, drone-r3 M:132 to 467) stays cut off once the
-  // flight's roadmap grows elsewhere: every return is infinite. Return Home
-  // to the same endpoint links it with checked edges once observed; the
-  // reach cap's home does likewise.
-  auto node = droneOverAFloor("drone_home_relink", 1.0, false);
-  // The pad's column is not observed yet: the floor's rays carve the air
-  // over it.
-  PlannerNodeTestPeer::observeFloor(*node, 0.6, 6.0, -1.5, 1.5);
-  PlannerNodeTestPeer::observeFreeBox(*node, {3.3, 0.0, 1.2}, {5.4, 3.0, 1.6});
-  PlannerNodeTestPeer::setFlightState(*node, "landed");
-  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(0.0, 0.0, 0.075, 1));
-  ASSERT_NEAR(PlannerNodeTestPeer::globalVertexState(*node, 0).z(), 1.075, 1e-9);
-  PlannerNodeTestPeer::setFlightState(*node, "flying");
-  int previous = -1;
-  for (double x = 0.5; x <= 4.0 + 1e-9; x += 0.5) {
-    previous = PlannerNodeTestPeer::addGlobalVertex(
-        *node, 1, x, 0.0, 1.075,
-        previous < 0 ? std::vector<int>{} : std::vector<int>{previous});
-  }
-  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(3.0, 0.0, 1.075, 2));
-  ASSERT_EQ(PlannerNodeTestPeer::homeEdges(*node), 0);
-  PlannerNodeTestPeer::markGlobalFrontier(*node, previous);
-  PlannerNodeTestPeer::setTour(*node, true, 0.0);
-  PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-  PlannerNodeTestPeer::setFlightReach(*node, 20.0);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  EXPECT_EQ(PlannerNodeTestPeer::homeLinkStatus(*node),
-            "unreachable: home body not observed free");
-  EXPECT_EQ(PlannerNodeTestPeer::homeRelinks(*node), 0);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 0.6, -1.5, 1.5);
-  PlannerNodeTestPeer::observeFreeBox(*node, {0.0, 0.0, 1.2}, {1.6, 3.0, 1.6});
-  EXPECT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  // Relinked, then costed connected under the new revision.
-  EXPECT_EQ(PlannerNodeTestPeer::homeLinkStatus(*node), "connected");
-  EXPECT_EQ(PlannerNodeTestPeer::homeRelinks(*node), 1);
-  EXPECT_GT(PlannerNodeTestPeer::homeEdges(*node), 0);
-  // Occupied evidence in the home body is never linked through.
-  auto walled = droneOverAFloor("drone_home_relink_occupied", 1.0, true);
-  PlannerNodeTestPeer::setFlightState(*walled, "landed");
-  PlannerNodeTestPeer::acceptOdometry(*walled, odometryAt(0.0, 0.0, 0.075, 1));
-  PlannerNodeTestPeer::setFlightState(*walled, "flying");
-  previous = -1;
-  for (double x = 0.5; x <= 4.0 + 1e-9; x += 0.5) {
-    previous = PlannerNodeTestPeer::addGlobalVertex(
-        *walled, 1, x, 0.0, 1.075,
-        previous < 0 ? std::vector<int>{} : std::vector<int>{previous});
-  }
-  PlannerNodeTestPeer::observeOccupied(*walled, {0.0, 0.0, 1.075});
-  PlannerNodeTestPeer::acceptOdometry(*walled, odometryAt(3.0, 0.0, 1.075, 2));
-  PlannerNodeTestPeer::markGlobalFrontier(*walled, previous);
-  PlannerNodeTestPeer::setTour(*walled, true, 0.0);
-  PlannerNodeTestPeer::solveTourOnEveryChange(*walled);
-  PlannerNodeTestPeer::setFlightReach(*walled, 20.0);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*walled), mgg::kNoCluster);
-  EXPECT_EQ(PlannerNodeTestPeer::homeEdges(*walled), 0);
 }
 
 TEST_F(PlannerNodeTest, ADronesRebuiltHomeIsLiftedAsItsSeedWas) {
@@ -11235,8 +5791,6 @@ TEST_F(PlannerNodeTest, ADronesHomeStaysLiftedWhenAnEpochChangeResetsItsGraphInF
   const mgg::StateVec home = PlannerNodeTestPeer::globalVertexState(*node, 0);
   EXPECT_NEAR(home.x(), 0.0, 1e-9);
   EXPECT_NEAR(home.z(), 0.475, 1e-9);
-  EXPECT_NE(PlannerNodeTestPeer::aerialStatusJson(*node).find("\"lifted\":true"),
-            std::string::npos);
 }
 
 TEST_F(PlannerNodeTest, AGroundRobotsGraphKeepsTheTrackItWasDrivenAlong) {
@@ -11315,10 +5869,9 @@ TEST_F(PlannerNodeTest, AClusterBehindTheRobotWithinReachStaysInTheTour) {
 /// its own chain of the roadmap from home. `fleet` sets fleet assignment.
 std::shared_ptr<PlannerNode> nearAndFarFrontiers(const std::string& name,
                                                  bool fleet, int& near,
-                                                 int& far, bool guidance = false) {
+                                                 int& far) {
   auto node = makeNode(name, "world",
-                       {rclcpp::Parameter("fleet.enabled", fleet),
-                        rclcpp::Parameter("exploration_architecture", guidance ? "v2" : "legacy")});
+                       {rclcpp::Parameter("fleet.enabled", fleet)});
   PlannerNodeTestPeer::observeFloor(*node, -1.5, 12.0, -1.5, 2.0);
   PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
   near = PlannerNodeTestPeer::addGlobalChainToFrontier(
@@ -11331,51 +5884,9 @@ std::shared_ptr<PlannerNode> nearAndFarFrontiers(const std::string& name,
   return node;
 }
 
-TEST_F(PlannerNodeTest, AFarSmallClusterIsNotToured) {
-  // Operator, run 12: a missing voxel is not worth backtracking to the
-  // beginning; MGG valued a frontier at gain * exp(-0.05 * distance)
-  // (rrg.cpp:5798). With gain 15000 each, the near cluster is worth 12593
-  // at 3.5 m, the far one 7300 at 14.4 m, under the 9000 floor: the tour
-  // is the near one alone. A far cluster with the gain to pay for its
-  // distance stays in it.
-  int near = -1;
-  int far = -1;
-  auto node = nearAndFarFrontiers("tour_far_small", false, near, far);
-  PlannerNodeTestPeer::setVertexGain(*node, near, 15000.0);
-  PlannerNodeTestPeer::setVertexGain(*node, far, 15000.0);
-  ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  const auto positions = PlannerNodeTestPeer::tourPlanPositions(*node);
-  ASSERT_EQ(positions.size(), 1u);
-  EXPECT_NEAR(positions.front().x(), 3.5, 1e-6);
-
-  PlannerNodeTestPeer::setVertexGain(*node, far, 1e6);
-  ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  EXPECT_EQ(PlannerNodeTestPeer::tourPlanPositions(*node).size(), 2u);
-}
-
-TEST_F(PlannerNodeTest, AFarSmallClusterAloneLeavesTheChoiceToTheGreedySearch) {
-  // Only the far small cluster is left: the tour has no target and says
-  // why. The greedy search then applies its own discounted ranking, which
-  // still takes the far frontier (no floor there): it is not explored, so
-  // exploration is not complete.
-  int near = -1;
-  int far = -1;
-  auto node = nearAndFarFrontiers("tour_far_small_alone", false, near, far);
-  PlannerNodeTestPeer::setGlobalVertexType(*node, near,
-                                           mgg::VertexType::kUnvisited);
-  PlannerNodeTestPeer::setVertexGain(*node, far, 15000.0);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  EXPECT_NE(PlannerNodeTestPeer::refreshTourNote(*node).find(
-                "worth its distance"),
-            std::string::npos);
-  std::string reason;
-  ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason)) << reason;
-  EXPECT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), far);
-}
-
 TEST_F(PlannerNodeTest, V2GroundTourKeepsReachableWorkBelowLegacyValueFloor) {
   int near = -1, far = -1;
-  auto node = nearAndFarFrontiers("v2_tour_floor", false, near, far, true);
+  auto node = nearAndFarFrontiers("v2_tour_floor", false, near, far);
   PlannerNodeTestPeer::setGlobalVertexType(*node, near, mgg::VertexType::kUnvisited);
   PlannerNodeTestPeer::setVertexGain(*node, far, 15000.0);
   const auto target = PlannerNodeTestPeer::refreshTour(*node);
@@ -11389,8 +5900,7 @@ TEST_F(PlannerNodeTest, V2GroundTourKeepsReachableWorkBelowLegacyValueFloor) {
 }
 
 TEST_F(PlannerNodeTest, V2GroundTourAdmissionPreservesMissingGainAndReachability) {
-  auto node = makeNode("v2_tour_admission", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2")});
+  auto node = makeNode("v2_tour_admission");
   const double inf = std::numeric_limits<double>::infinity();
   const double nan = std::numeric_limits<double>::quiet_NaN();
   std::vector<mgg::FrontierCluster> clusters(6);
@@ -11416,87 +5926,6 @@ TEST_F(PlannerNodeTest, WithFleetAssignmentTheTourTakesAFarSmallCluster) {
   PlannerNodeTestPeer::setVertexGain(*node, far, 15000.0);
   ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
   EXPECT_EQ(PlannerNodeTestPeer::tourPlanPositions(*node).size(), 2u);
-}
-
-TEST_F(PlannerNodeTest, AnOwnClusterDippingUnderTheFloorDoesNotSendTheTourToAPeers) {
-  // Run 12, robot_2 from 186 s: plans alternated "tour: 1 of 1
-  // cluster(s)" (its own, at (-1.95, -5.77)) and "tour: 24 of 24" (all
-  // peers', target (-2.00, -0.80)), 5 m apart, and it drove back and
-  // forth. Without fleet assignment the tour takes its own clusters when
-  // it has any, else all; its own last cluster's gain hovered at the
-  // 9000 floor. MGG valued a peer's frontier at a thousandth (rrg.cpp:
-  // 5804): the peer's cluster, 20000 here, is not worth the tour, and
-  // when the own cluster dips under the floor the tour has no target.
-  // With fleet assignment the tour takes the peer's cluster as before.
-  for (const bool fleet : {false, true}) {
-    SCOPED_TRACE(fleet ? "fleet on" : "fleet off");
-    int own = -1;
-    int far = -1;
-    auto node = nearAndFarFrontiers(
-        fleet ? "tour_flip_flop_fleet" : "tour_flip_flop", fleet, own, far);
-    PlannerNodeTestPeer::setGlobalVertexType(*node, far,
-                                             mgg::VertexType::kUnvisited);
-    PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-    const int peer = PlannerNodeTestPeer::addGlobalChainToFrontier(
-        *node, {{0.0, 1.0}, {-1.0, 1.0}}, M_PI);
-    PlannerNodeTestPeer::setFrontierOwner(*node, peer, 2);
-    PlannerNodeTestPeer::setReportedUnknown(*node, peer, 100000);
-    for (const double own_gain : {15000.0, 8900.0, 15000.0, 8900.0}) {
-      SCOPED_TRACE(own_gain);
-      PlannerNodeTestPeer::setVertexGain(*node, own, own_gain);
-      const mgg::ClusterId target = PlannerNodeTestPeer::refreshTour(*node);
-      const Eigen::Vector3d at =
-          PlannerNodeTestPeer::tourTargetPosition(*node);
-      if (own_gain > 9000.0) {
-        ASSERT_NE(target, mgg::kNoCluster);
-        EXPECT_NEAR(at.x(), 3.5, 1e-6);
-      } else if (!fleet) {
-        EXPECT_EQ(target, mgg::kNoCluster);
-      } else {
-        ASSERT_NE(target, mgg::kNoCluster);
-        EXPECT_NEAR(at.x(), -1.0, 1e-6);
-      }
-    }
-  }
-}
-
-TEST_F(PlannerNodeTest, AGainDropUnderTheDiscountedFloorDropsTheTourTarget) {
-  // Review r0, I-2: the value floor is judged on the gains of every
-  // refresh, not only when the graph changes. The roadmap stays as it is;
-  // the far cluster is alone, 14.4 m off, beyond the reached radius. At
-  // gain 20000 it is worth 9728 at its distance, over the 9000 floor, and
-  // is the target. Rescored to 15000, over the floor undiscounted, it is
-  // worth 7296: not its distance, and no longer the target.
-  int near = -1;
-  int far = -1;
-  auto node = nearAndFarFrontiers("tour_value_gain_drop", false, near, far);
-  PlannerNodeTestPeer::setGlobalVertexType(*node, near,
-                                           mgg::VertexType::kUnvisited);
-  PlannerNodeTestPeer::setVertexGain(*node, far, 20000.0);
-  ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  EXPECT_NEAR(PlannerNodeTestPeer::tourTargetPosition(*node).x(), 14.0, 1e-6);
-
-  PlannerNodeTestPeer::setVertexGain(*node, far, 15000.0);
-  const std::string note = PlannerNodeTestPeer::refreshTourNote(*node);
-  EXPECT_NE(note.find("worth its distance"), std::string::npos) << note;
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-}
-
-TEST_F(PlannerNodeTest, AGainRiseOverTheDiscountedFloorTakesTheCluster) {
-  // The reverse of the drop: at 15000 the far cluster is not worth its
-  // 14.4 m and the tour has none; rescored to 20000, with the roadmap as
-  // it was, it is, and becomes the target.
-  int near = -1;
-  int far = -1;
-  auto node = nearAndFarFrontiers("tour_value_gain_rise", false, near, far);
-  PlannerNodeTestPeer::setGlobalVertexType(*node, near,
-                                           mgg::VertexType::kUnvisited);
-  PlannerNodeTestPeer::setVertexGain(*node, far, 15000.0);
-  EXPECT_EQ(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-
-  PlannerNodeTestPeer::setVertexGain(*node, far, 20000.0);
-  ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  EXPECT_NEAR(PlannerNodeTestPeer::tourTargetPosition(*node).x(), 14.0, 1e-6);
 }
 
 TEST_F(PlannerNodeTest, AnOwnFrontierWhereAPeerDroveIsCoveredByTheFleet) {
@@ -11558,34 +5987,6 @@ TEST_F(PlannerNodeTest, AnOwnFrontierWhereAPeerDroveIsCoveredByTheFleet) {
     EXPECT_EQ(theirs->owner_robot_id, 2);
     EXPECT_DOUBLE_EQ(theirs->gain, 10000.0);
   }
-}
-
-TEST_F(PlannerNodeTest, AFrontierTheFleetCoveredIsNeitherResumedNorHoldsBackCompletion) {
-  // a's only frontier lies where b drove. Before b's roadmap arrives the
-  // greedy search repositions to it. Once b's visited vertices cover it,
-  // the repositioning is not resumed, no frontier is left, and nothing
-  // withholds completion: the fleet explored it. Typed a frontier again
-  // (a lattice path passing it), it is covered again.
-  TwoPlanners fleet("fleet_cover_complete");
-  const int covered = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *fleet.a, {{5.0, 0.5}, {6.0, 0.5}, {6.5, 0.5}});
-  PlannerNodeTestPeer::setVertexGain(*fleet.a, covered, 20000.0);
-  std::string reason;
-  ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*fleet.a, reason))
-      << reason;
-  ASSERT_EQ(PlannerNodeTestPeer::repositioningTarget(*fleet.a), covered);
-
-  fleet.share();
-  EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*fleet.a, reason, covered));
-  EXPECT_FALSE(PlannerNodeTestPeer::isGlobalFrontier(*fleet.a, covered));
-  EXPECT_TRUE(PlannerNodeTestPeer::bestPath(*fleet.a).empty());
-  EXPECT_TRUE(PlannerNodeTestPeer::completionWithheld(*fleet.a).empty())
-      << PlannerNodeTestPeer::completionWithheld(*fleet.a);
-
-  PlannerNodeTestPeer::markGlobalFrontier(*fleet.a, covered);
-  EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*fleet.a, reason));
-  EXPECT_FALSE(PlannerNodeTestPeer::isGlobalFrontier(*fleet.a, covered));
-  EXPECT_TRUE(PlannerNodeTestPeer::completionWithheld(*fleet.a).empty());
 }
 
 TEST_F(PlannerNodeTest, APeerExtensionBesideARemoteFrontierCoversItAfterTheMerge) {
@@ -11770,39 +6171,6 @@ TEST_F(PlannerNodeTest, ALinkBudgetBelowOneFrontiersCandidatesIsRaisedToIt) {
     EXPECT_EQ(PlannerNodeTestPeer::fleetCoverageLinkBudgetRaised(*node),
               c.raised);
   }
-}
-
-TEST_F(PlannerNodeTest, AFrontierAcrossAWallFromWhereAPeerDroveIsNotCovered) {
-  // Review r0, I-1: the peer's vertex at (2.5, 0), which it marked
-  // visited, is 2.5 m from this robot's last frontier at (5, 0), but a
-  // partition at x = 3 stands between them: the roadmap joins them only
-  // round it, through (0, 4) and (5, 4), 15.5 m. It is the nearest peer
-  // vertex, beyond the 1.5 m a query link may span (review r1). The peer
-  // did not see behind the partition, so the frontier stays: the greedy
-  // search repositions to it, and exploration is not complete. Joined
-  // through a doorway (an edge between them), the peer covers it and
-  // nothing is left.
-  auto node = makeNode("fleet_cover_wall");
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 1.5, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-  const int frontier = PlannerNodeTestPeer::addGlobalChainToFrontier(
-      *node, {{0.0, 2.0}, {0.0, 4.0}, {5.0, 4.0}, {5.0, 0.0}});
-  PlannerNodeTestPeer::setVertexGain(*node, frontier, 20000.0);
-  const double z = PlannerNodeTestPeer::globalVertexState(*node, 0).z();
-  const int peer =
-      PlannerNodeTestPeer::addGlobalVertex(*node, 2, 2.5, 0.0, z, {0});
-  PlannerNodeTestPeer::markOwnerVisited(*node, peer);
-
-  std::string reason;
-  ASSERT_TRUE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason)) << reason;
-  EXPECT_EQ(PlannerNodeTestPeer::repositioningTarget(*node), frontier);
-  EXPECT_TRUE(PlannerNodeTestPeer::isGlobalFrontier(*node, frontier));
-
-  PlannerNodeTestPeer::addGlobalEdgeOnly(*node, frontier, peer);
-  EXPECT_FALSE(PlannerNodeTestPeer::runGlobalPlanner(*node, reason));
-  EXPECT_FALSE(PlannerNodeTestPeer::isGlobalFrontier(*node, frontier));
-  EXPECT_TRUE(PlannerNodeTestPeer::completionWithheld(*node).empty())
-      << PlannerNodeTestPeer::completionWithheld(*node);
 }
 
 TEST_F(PlannerNodeTest, APlannerWithoutAPositiveSpeedDoesNotStart) {
@@ -12024,41 +6392,6 @@ TEST_F(PlannerNodeTest, PadDiscsHaveIndependentRadiiAndDoNotReplaceTerrain) {
   EXPECT_FALSE(admits(9, 10));
 }
 
-TEST_F(PlannerNodeTest, PadDiscsStartingInsidePlansOutOnBothBackends) {
-  for (const bool mola : {false, true}) {
-    SCOPED_TRACE(mola);
-    std::unique_ptr<MolaFloorProduct> product;
-    auto node = corridorNode(mola ? "pad_depart_mola" : "pad_depart_cloud", mola, product);
-    PlannerNodeTestPeer::acceptOdometry(*node, 1.1, 0.0, 1.0);
-    PlannerNodeTestPeer::receiveNoGoDiscs(*node, "world", {{0.0, 0.0, 2.4}});
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_GE(response->path.back().position.x, 2.4);
-    for (const auto& p : response->path) EXPECT_GE(p.position.x, 1.1 - 1e-3);
-  }
-}
-
-TEST_F(PlannerNodeTest, AnExplorationPlanStartingInsideAScoutingExclusionLeavesIt) {
-  // A retreat leaves the drone inside a 1.5 m exclusion; its next plan
-  // leads out, and never ends inside.
-  for (const bool mola : {false, true}) {
-    SCOPED_TRACE(mola);
-    std::unique_ptr<MolaFloorProduct> product;
-    auto node = corridorNode(mola ? "scouting_depart_mola" : "scouting_depart_cloud",
-                             mola, product);
-    PlannerNodeTestPeer::acceptOdometry(*node, 1.1, 0.0, 1.0);
-    PlannerNodeTestPeer::receiveScoutingExclusions(*node, "world", {{0.0, 0.0, 2.4}});
-    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-    PlannerNodeTestPeer::plan(*node, response);
-    ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-    ASSERT_GE(response->path.size(), 2u);
-    EXPECT_GE(response->path.back().position.x, 2.4);
-    for (const auto& p : response->path) EXPECT_GE(p.position.x, 1.1 - 1e-3);
-  }
-}
-
 TEST_F(PlannerNodeTest, PadDiscsRejectWithThrottledDiagnostics) {
   auto node = makeNode("pad_diagnostics");
   // Throttle state is shared at the log call site across test nodes. Advance
@@ -12082,300 +6415,17 @@ TEST_F(PlannerNodeTest, PadDiscsRejectWithThrottledDiagnostics) {
   EXPECT_FALSE(PlannerNodeTestPeer::noGoAdmits(*node, {{3, 0, 0, 0}, {0, 0, 0, 0}}));
 }
 
-TEST_F(PlannerNodeTest, PadCentreDepartureClearsFullReachWithAndWithoutFrontWall) {
-  for (const bool mola : {false, true}) {
-    for (const bool wall : {false, true}) {
-      SCOPED_TRACE(std::string(mola ? "mola" : "cloud") + (wall ? " wall" : " open"));
-      auto node = makeNode("pad_centre_departure");
-      PlannerNodeTestPeer::setRobotFootprint(*node, 1.073, 0.828);
-      std::unique_ptr<MolaFloorProduct> product;
-      if (mola) {
-        std::vector<std::array<double, 4>> walls;
-        if (wall) walls.push_back({0.8, 1.0, -1.5, 1.5});
-        product = std::make_unique<MolaFloorProduct>(-5, 5, -1.5, 1.5, walls);
-        PlannerNodeTestPeer::useMolaMap(*node, product->serve());
-        PlannerNodeTestPeer::serveMap(*node, "component:test", 1);
-        PlannerNodeTestPeer::setMinObservedGround(*node, 0.0);
-      } else {
-        PlannerNodeTestPeer::observeFloor(*node, -5, 5, -1.5, 1.5);
-        if (wall) PlannerNodeTestPeer::observeWallAlongY(*node, -1.5, 1.5, 0.8);
-      }
-      PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1.0);
-      PlannerNodeTestPeer::receiveNoGoDiscs(*node, "world", {{0, 0, 2.43}});
-      auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-      PlannerNodeTestPeer::plan(*node, response);
-      ASSERT_EQ(response->status, mgg_msgs::srv::PlannerSrv::Response::FORWARD);
-      ASSERT_GE(response->path.size(), 2u);
-      EXPECT_GE(std::abs(response->path.back().position.x), 2.43);
-      EXPECT_LE(std::abs(response->path.back().position.x), 3.0);
-      double previous = 0.0;
-      for (const auto& pose : response->path) {
-        const double out = std::hypot(pose.position.x, pose.position.y);
-        EXPECT_GE(out + 1e-6, previous);
-        previous = out;
-        if (wall) EXPECT_LE(pose.position.x, 1e-6);
-      }
-      // Also force the bounded fallback, rather than relying on the lattice
-      // selecting it. The full plan may find a non-straight admissible route.
-      std::vector<mgg::StateVec> straight;
-      bool reverse = false;
-      ASSERT_TRUE(PlannerNodeTestPeer::straightDeparture(*node,
-          {0, 0, response->path.front().position.z, 0}, straight, reverse));
-      EXPECT_EQ(reverse, wall);
-      EXPECT_GE(std::abs(straight.back().x()), 2.43);
-      EXPECT_LE(std::abs(straight.back().x()), 3.0);
-      for (const auto& pose : straight) EXPECT_NEAR(pose.y(), 0.0, 1e-6);
-    }
-  }
-}
-
 }  // namespace mgg_ros
 
 namespace mgg_ros {
 namespace {
-TEST_F(PlannerNodeTest, AerialEmptyOwnTourKeepsForwardLocalFrontiersNotRearPeer) {
-  auto node = makeNode("aerial_local_before_peer", "world", {
-      rclcpp::Parameter("fleet.enabled", false)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 15, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  const int rear = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 6.1, .1, .4, {0});
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 10.8, .1, .4, {rear});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 10.8, .1, 0, 1, .4);
-  PlannerNodeTestPeer::setSeenLattice(*node, {{10.8,.1,.4,0}, {13,.1,.4,0}});
-  PlannerNodeTestPeer::markLocalFrontier(*node);
-  mgg::FrontierCluster peer;
-  peer.id = 42; peer.owner_robot_id = 2; peer.representative_vertex_id = rear;
-  peer.position = {6.1,.1,.4}; peer.gain = 1e12;
-  EXPECT_TRUE(PlannerNodeTestPeer::tourCandidates(*node, {peer}).empty());
-  // No own, local or eligible peer frontier is a genuinely empty candidate
-  // set, not a synthetic hold target which could keep PCI retrying forever.
-  PlannerNodeTestPeer::setSeenLattice(*node, {{10.8,.1,.4,0}, {13,.1,.4,0}});
-  EXPECT_TRUE(PlannerNodeTestPeer::tourCandidates(*node, {}).empty());
-}
 }  // namespace
 }  // namespace mgg_ros
 
 namespace mgg_ros {
-TEST_F(PlannerNodeTest, AerialPeerFallbackRequiresProgressPastPeerAndDrone) {
-  auto node = makeNode("aerial_peer_progress", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2, 0, 0, 0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3),
-      rclcpp::Parameter("aerial_max_height_m", .6)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 15, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  const int middle = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 4.1, .1, .4, {0});
-  const int end = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 6.1, .1, .4, {middle});
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  mgg_msgs::msg::Vertex visited;
-  visited.id = 10; visited.robot_id = 2; visited.visited = true;
-  visited.pose.position.x = 4.1; visited.pose.position.y = .1;
-  visited.pose.orientation.w = 1;
-  peer.vertices.push_back(visited);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  mgg::FrontierCluster candidate;
-  candidate.id = 42; candidate.owner_robot_id = 2;
-  candidate.representative_vertex_id = end;
-  candidate.position = {6.1,.1,.4}; candidate.gain = 1e12;
-  ASSERT_EQ(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).size(), 1u);
-  PlannerNodeTestPeer::ageAerialPeer(*node, 2);
-  EXPECT_EQ(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).size(), 1u);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  // Equality is allowed: only known-behind progress is rejected.
-  candidate.representative_vertex_id = middle; candidate.position.x() = 4.1;
-  EXPECT_EQ(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).size(), 1u);
-  candidate.representative_vertex_id = 0; candidate.position.x() = .1;
-  EXPECT_TRUE(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).empty());
-  EXPECT_GT(PlannerNodeTestPeer::aerialCounters(*node).gate_behind_peer, 0u);
-  // Beyond the peer, but behind the drone: still not a scouting target.
-  candidate.representative_vertex_id = end; candidate.position.x() = 6.1;
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 10.8, .1, .4, {end});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 10.8, .1, 0, 1, .4);
-  EXPECT_TRUE(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).empty());
-  EXPECT_GT(PlannerNodeTestPeer::aerialCounters(*node).gate_behind_drone, 0u);
-  // Unknown peer progress cannot override a known-behind-drone comparison.
-  peer.vertices.front().visited = false;
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  EXPECT_TRUE(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).empty());
-}
-
-TEST_F(PlannerNodeTest, AerialUnknownPeerProgressRemainsEligibleBeforeCompletion) {
-  for (const std::string cause : {"stale", "no_link", "off_graph"}) {
-    SCOPED_TRACE(cause);
-    auto node = makeNode("aerial_unknown_progress", "world", {
-        rclcpp::Parameter("fleet.enabled", false),
-        rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0}),
-        rclcpp::Parameter("aerial_frontier_height_m", .4),
-        rclcpp::Parameter("aerial_min_height_m", .3),
-        rclcpp::Parameter("aerial_max_height_m", .6)});
-    PlannerNodeTestPeer::setAerialRobot(*node);
-    MolaFloorProduct product(-1, 15, -1, 4, {{-1,15,1.5,1.7}});
-    PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-    const int end = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 6.1, .1, .4, {0});
-    mgg_msgs::msg::Graph peer;
-    peer.header.frame_id = "world";
-    mgg_msgs::msg::Vertex pose;
-    pose.id = 10; pose.robot_id = 2; pose.visited = true;
-    pose.pose.position.x = cause == "off_graph" ? 30.1 : 2.1;
-    pose.pose.position.y = cause == "no_link" ? 2.1 : .1;
-    pose.pose.orientation.w = 1;
-    peer.vertices.push_back(pose);
-    PlannerNodeTestPeer::receiveGraph(*node, peer);
-    if (cause == "stale") PlannerNodeTestPeer::ageAerialPeer(*node, 2);
-    mgg::FrontierCluster candidate;
-    candidate.id = 42; candidate.owner_robot_id = 2;
-    candidate.representative_vertex_id = end;
-    candidate.position = {6.1,.1,.4}; candidate.gain = 1e12;
-    EXPECT_EQ(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).size(), 1u);
-    EXPECT_FALSE(PlannerNodeTestPeer::completionWithheld(*node).empty());
-    EXPECT_EQ(PlannerNodeTestPeer::aerialCounters(*node).gate_unknown_progress, 1u);
-    const auto status = PlannerNodeTestPeer::aerialStatusJson(*node);
-    EXPECT_NE(status.find("\"unknown_progress\":1"), std::string::npos) << status;
-    EXPECT_TRUE(PlannerNodeTestPeer::tourCandidates(*node, {}).empty());
-    EXPECT_TRUE(PlannerNodeTestPeer::completionWithheld(*node).empty());
-  }
-}
-
-TEST_F(PlannerNodeTest, AerialLocalFrontierAloneSuppressesOtherwiseEligiblePeer) {
-  auto node = makeNode("aerial_local_rule", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3),
-      rclcpp::Parameter("aerial_max_height_m", .6)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 15, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  const int end = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 6.1, .1, .4, {0});
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  mgg_msgs::msg::Vertex pose;
-  pose.id = 10; pose.robot_id = 2; pose.visited = true;
-  pose.pose.position.x = 2.1; pose.pose.position.y = .1; pose.pose.orientation.w = 1;
-  peer.vertices.push_back(pose);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  mgg::FrontierCluster candidate;
-  candidate.id = 42; candidate.owner_robot_id = 2;
-  candidate.representative_vertex_id = end;
-  candidate.position = {6.1,.1,.4}; candidate.gain = 1e12;
-  ASSERT_EQ(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).size(), 1u);
-  PlannerNodeTestPeer::setSeenLattice(*node, {{.1,.1,.4,0}, {3.1,.1,.4,0}});
-  PlannerNodeTestPeer::markLocalFrontier(*node);
-  EXPECT_TRUE(PlannerNodeTestPeer::tourCandidates(*node, {candidate}).empty());
-  EXPECT_EQ(PlannerNodeTestPeer::aerialCounters(*node).gate_own_or_local, 1u);
-}
-
-TEST_F(PlannerNodeTest, AerialKnownForwardTierPrecedesUnknownAndFallsBackWhenSetAside) {
-  auto node = makeNode("aerial_tiers", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("fleet.cluster_merge_radius_m", .5),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0,3,0,0,0}),
-      rclcpp::Parameter("aerial_frontier_height_m", .4),
-      rclcpp::Parameter("aerial_min_height_m", .3),
-      rclcpp::Parameter("aerial_max_height_m", .6)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 20, -1, 1);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  const int middle = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 4.1, .1, .4, {0});
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 8.1, .1, .4, {middle});
-  for (const int sender : {2, 3}) {
-    mgg_msgs::msg::Graph peer;
-    peer.header.frame_id = "world";
-    mgg_msgs::msg::Vertex pose;
-    pose.id = 10; pose.robot_id = sender; pose.visited = true;
-    pose.pose.position.x = sender == 2 ? 2.1 : 30.1;
-    pose.pose.position.y = .1; pose.pose.orientation.w = 1;
-    peer.vertices.push_back(pose);
-    pose.id = 11; pose.visited = false; pose.is_frontier = true;
-    pose.num_unknown_voxels = 1000000;
-    pose.pose.position.x = sender == 2 ? 8.1 : 3.1;
-    peer.vertices.push_back(pose);
-    PlannerNodeTestPeer::receiveGraph(*node, peer);
-  }
-  PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-  PlannerNodeTestPeer::setTourRetry(*node, 60);
-  const auto known = PlannerNodeTestPeer::refreshTour(*node);
-  ASSERT_NE(known, mgg::kNoCluster);
-  EXPECT_NEAR(PlannerNodeTestPeer::tourTargetPosition(*node).x(), 8.1, 1e-6);
-  EXPECT_GT(PlannerNodeTestPeer::aerialCounters(*node).gate_unknown_deferred, 0u);
-  PlannerNodeTestPeer::setTourAside(*node, known);
-  ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-  EXPECT_NEAR(PlannerNodeTestPeer::tourTargetPosition(*node).x(), 3.1, 1e-6);
-  EXPECT_DOUBLE_EQ(PlannerNodeTestPeer::aerialFleetFront(*node), 2.0);
-  const auto status = PlannerNodeTestPeer::aerialStatusJson(*node);
-  EXPECT_NE(status.find("\"front_peer\":2"), std::string::npos) << status;
-  EXPECT_NE(status.find("\"front_is_lower_bound\":true"), std::string::npos) << status;
-}
-
-TEST_F(PlannerNodeTest, AerialOnlyStalePeerFrontierDoesNotComplete) {
-  auto node = makeNode("aerial_stale_not_complete", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0}),
-      rclcpp::Parameter("aerial_frontier_height_m", 1.0)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFreeBox(*node, {0,0,1}, {14,14,8});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1, 1);
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 4, 0, 1, {0});
-  PlannerNodeTestPeer::setGainSpace(*node, {-2,-2,0}, {2,2,2});
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  PlannerNodeTestPeer::setTour(*node, true, 1.0);
-  mgg_msgs::msg::Graph peer;
-  peer.header.frame_id = "world";
-  mgg_msgs::msg::Vertex pose;
-  pose.id = 10; pose.robot_id = 2; pose.visited = true;
-  pose.pose.position.x = 1; pose.pose.orientation.w = 1;
-  peer.vertices.push_back(pose);
-  pose.id = 11; pose.visited = false; pose.is_frontier = true;
-  pose.num_unknown_voxels = 1000000; pose.pose.position.x = 4;
-  peer.vertices.push_back(pose);
-  PlannerNodeTestPeer::receiveGraph(*node, peer);
-  PlannerNodeTestPeer::ageAerialPeer(*node, 2);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_NE(response->status, PlannerNode::kStatusComplete);
-}
-
-TEST_F(PlannerNodeTest, AerialNoFrontiersAnywhereCompletesInsteadOfEmptyPlanLoop) {
-  auto node = makeNode("aerial_no_frontiers", "world", {
-      rclcpp::Parameter("fleet.enabled", false)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  PlannerNodeTestPeer::gainFromUnknownVoxelsOnly(*node);
-  PlannerNodeTestPeer::observeFreeBox(*node, {0,0,1}, {14,14,8});
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1, 1);
-  PlannerNodeTestPeer::setGainSpace(*node, {-2,-2,0}, {2,2,2});
-  PlannerNodeTestPeer::consultGlobalPlannerAtOnce(*node);
-  PlannerNodeTestPeer::setTour(*node, true, 1.0);
-  auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
-  PlannerNodeTestPeer::plan(*node, response);
-  EXPECT_TRUE(response->path.empty());
-  EXPECT_EQ(response->status, PlannerNode::kStatusComplete);
-}
 }  // namespace mgg_ros
 
 namespace mgg_ros {
-TEST_F(PlannerNodeTest, AerialFreshLatticePromotesFrontiersBeforeNextPlan) {
-  auto node = makeNode("aerial_prompt_frontiers", "world", {
-      rclcpp::Parameter("fleet.enabled", false),
-      rclcpp::Parameter("tour.min_cluster_gain", 1.0)});
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  PlannerNodeTestPeer::observeFloor(*node, -1.5, 4.0, -1.5, 1.5);
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, 0, 0, 0, 1, .4);
-  PlannerNodeTestPeer::buildLocalGraph(*node);
-  const auto clusters = PlannerNodeTestPeer::frontierClusters(*node);
-  EXPECT_TRUE(std::any_of(clusters.begin(), clusters.end(), [](const auto& c) {
-    return c.owner_robot_id == 1;
-  }));
-}
 }  // namespace mgg_ros
 
 namespace mgg_ros {
@@ -12397,66 +6447,9 @@ TEST_F(PlannerNodeTest, AerialOverlappingExclusionsPublishChangeAndFinalExpiry) 
 }  // namespace mgg_ros
 
 namespace mgg_ros {
-TEST_F(PlannerNodeTest, AerialGraphFrontBiasPrefersAheadButKeepsNearbyOwnFrontier) {
-  for (const bool distant : {false, true}) {
-    auto node = makeNode("aerial_front_bias", "world", {
-        rclcpp::Parameter("fleet.enabled", false),
-        rclcpp::Parameter("fleet.cluster_merge_radius_m", 0.5),
-        rclcpp::Parameter("tour.heading_weight", 0.0),
-        rclcpp::Parameter("neighbour_offsets", std::vector<double>{2,0,0,0}),
-        rclcpp::Parameter("aerial_frontier_height_m", .4),
-        rclcpp::Parameter("aerial_min_height_m", .3),
-        rclcpp::Parameter("aerial_max_height_m", .6)});
-    PlannerNodeTestPeer::setAerialRobot(*node);
-    MolaFloorProduct product(-1, 20, -1, 1);
-    PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-    const int rear = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 2.1, .1, .4, {0});
-    const int middle = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 3.1, .1, .4, {rear});
-    const double front_x = distant ? 13.1 : 5.1;
-    const int front = PlannerNodeTestPeer::addGlobalVertex(*node, 1, front_x, .1, .4, {middle});
-    PlannerNodeTestPeer::acceptOdometryFacing(*node, 3.1, .1, 0, 2, .4);
-    for (int id : {rear, front}) {
-      PlannerNodeTestPeer::markGlobalFrontier(*node, id);
-      PlannerNodeTestPeer::setVertexGain(*node, id, id == rear ? 1e9 : 1e6);
-    }
-    mgg_msgs::msg::Graph peer;
-    peer.header.frame_id = "world";
-    mgg_msgs::msg::Vertex pose;
-    pose.id = 10; pose.robot_id = 2; pose.visited = true;
-    pose.pose.position.x = 3.1; pose.pose.position.y = .1; pose.pose.orientation.w = 1;
-    peer.vertices.push_back(pose);
-    PlannerNodeTestPeer::receiveGraph(*node, peer);
-    PlannerNodeTestPeer::solveTourOnEveryChange(*node);
-    ASSERT_NE(PlannerNodeTestPeer::refreshTour(*node), mgg::kNoCluster);
-    EXPECT_NEAR(PlannerNodeTestPeer::tourTargetPosition(*node).x(), distant ? 2.1 : front_x, 1e-6);
-  }
-}
 }  // namespace mgg_ros
 
 namespace mgg_ros {
-TEST_F(PlannerNodeTest, AerialGraphProgressUsesDetourNotEuclideanRange) {
-  auto node = makeNode("aerial_graph_detour");
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 8, -1, 8);
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  const int a = PlannerNodeTestPeer::addGlobalVertex(*node, 1, .1, 4.1, .4, {0});
-  const int b = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 4.1, 4.1, .4, {a});
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 4.1, .1, .4, {b});
-  EXPECT_NEAR(PlannerNodeTestPeer::aerialGraphProgress(*node, {4.1,.1,.4}), 12, 1e-6);
-}
-TEST_F(PlannerNodeTest, AerialGraphProgressRejectsWallAndDisconnectedProjection) {
-  auto node = makeNode("aerial_graph_wall");
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  MolaFloorProduct product(-1, 12, -1, 1, {{2,2.2,-1,1}});
-  PlannerNodeTestPeer::useMolaMap(*node, product.serve());
-  PlannerNodeTestPeer::acceptOdometryFacing(*node, .1, .1, 0, 1, .4);
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.1, .1, .4, {0});
-  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 9.1, .1, .4, {});
-  EXPECT_FALSE(std::isfinite(PlannerNodeTestPeer::aerialGraphProgress(*node, {3.1,.1,.4})));
-  EXPECT_FALSE(std::isfinite(PlannerNodeTestPeer::aerialGraphProgress(*node, {9.1,.1,.4})));
-}
 }  // namespace mgg_ros
 
 namespace mgg_ros {
@@ -12688,8 +6681,7 @@ TEST_F(PlannerNodeTest, GuidanceUnavailableInputsNeverFallbackOrComplete) {
   for (const std::string failure : {"no_map", "no_odometry", "stale_odometry",
                                     "interrupted", "expired_authority"}) {
     auto node = makeNode("guidance_" + failure, "world",
-        {rclcpp::Parameter("exploration_architecture", "v2"),
-         rclcpp::Parameter("fleet.enabled", false)});
+        {rclcpp::Parameter("fleet.enabled", false)});
     PlannerNodeTestPeer::observeFloor(*node, -1, 5, -2, 2);
     if (failure != "no_odometry") {
       PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
@@ -12726,8 +6718,7 @@ TEST_F(PlannerNodeTest, V2ShortFrontierLeavesProvideGuidanceWithoutClaimingCompl
   // global path. Once nothing remains unknown, COMPLETE still comes.
   for (const bool explored : {false, true}) {
     auto node = makeNode(explored ? "v2_explored" : "v2_short_leaves", "world",
-        {rclcpp::Parameter("exploration_architecture", "v2"),
-         rclcpp::Parameter("fleet.enabled", false)});
+        {rclcpp::Parameter("fleet.enabled", false)});
     PlannerNodeTestPeer::seeAllRound(*node);
     // The sparse test sensor has far fewer rays than the deployed model;
     // use the same low gain floor as the other guidance fixtures.
@@ -12767,8 +6758,7 @@ TEST_F(PlannerNodeTest, V2ShortFrontierLeavesProvideGuidanceWithoutClaimingCompl
 }
 TEST_F(PlannerNodeTest, V2DisconnectedGlobalFrontierDoesNotHideFreshLocalDiscovery) {
   auto node = makeNode("v2_disconnected_global", "world",
-      {rclcpp::Parameter("exploration_architecture", "v2"),
-       rclcpp::Parameter("fleet.enabled", false)});
+      {rclcpp::Parameter("fleet.enabled", false)});
   PlannerNodeTestPeer::seeAllRound(*node);
   PlannerNodeTestPeer::setTour(*node, true, 1);
   PlannerNodeTestPeer::observeFloor(*node, -1, 1, -1, 1);

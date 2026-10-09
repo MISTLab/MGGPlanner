@@ -85,7 +85,7 @@ struct CoverageAttemptState {
 };
 
 void PlannerNode::setupCoverageAttempts() {
-  if (exploration_architecture_ != "v2" || coverage_attempts_) return;
+  if (coverage_attempts_) return;
   coverage_attempts_ = std::make_shared<CoverageAttemptState>();
   coverage_attempts_pub_ = create_publisher<std_msgs::msg::String>(
       "coverage_attempts",rclcpp::QoS(1).reliable().transient_local());
@@ -297,6 +297,38 @@ bool PlannerNode::recordCoverageAttempt(const mgg::CoverageCellId& cell,
   return true;
 }
 
+namespace { constexpr std::size_t kTrailPoints = 600; }
+
+std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
+  std::vector<geometry_msgs::msg::Point> visited;
+  if (!mola_map_ || !coverage_) return visited;
+  const auto active = mola_map_->activeRequest();
+  if (!active) return visited;
+  const Eigen::Isometry3d navigation_from_deployment =
+      active->component_from_navigation.inverse() * active->deployment_from_component.inverse();
+  const double z = (active->deployment_from_component * active->component_from_navigation *
+      current_state_.head<3>()).z();
+  const auto add = [&](double x, double y) {
+    const Eigen::Vector3d placed = navigation_from_deployment * Eigen::Vector3d(x, y, z);
+    geometry_msgs::msg::Point point;
+    point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
+    visited.push_back(point);
+  };
+  if (!coverage_attempts_) return visited;
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    // Peer input: same deployment only, well-formed pairs only, bounded.
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+        coverage_->revision().deployment_frame) continue;
+    const auto trail = peer.snapshot.find("trail");
+    if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
+    for (const auto& point : *trail)
+      if (point.is_array() && point.size() == 2 && point[0].is_number() && point[1].is_number() &&
+          std::isfinite(point[0].get<double>()) && std::isfinite(point[1].get<double>()))
+        add(point[0].get<double>(), point[1].get<double>());
+  }
+  return visited;
+}
+
 void PlannerNode::publishCoverageAttempts() {
   if (!coverage_attempts_ || !coverage_ || !coverage_ready_ || !mola_map_ ||
       mola_map_->coverageEvidence()!=coverage_evidence_ || robot_params_.coverage_type<0 ||
@@ -382,6 +414,12 @@ void PlannerNode::publishCoverageAttempts() {
   for(const auto& [_,offer]:state.offers) snapshot["offers"].push_back(offer.wire);
   for(const auto& [_,result]:state.results) snapshot["results"].push_back(result.wire);
   auto operator_snapshot=snapshot;
+  // For the other robots only: the most recent kTrailPoints of this robot's trail.
+  snapshot["trail"]=Json::array();
+  for(std::size_t i=coverage_visited_.size()>kTrailPoints ? coverage_visited_.size()-kTrailPoints : 0;
+      i<coverage_visited_.size();++i)
+    snapshot["trail"].push_back({std::round(coverage_visited_[i].x()*10)/10,
+                                 std::round(coverage_visited_[i].y()*10)/10});
   operator_snapshot["offers"]=Json::array();
   operator_snapshot["results"]=Json::array();
   const auto operator_content=operator_snapshot.dump();

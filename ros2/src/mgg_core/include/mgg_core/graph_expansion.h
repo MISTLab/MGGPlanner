@@ -22,7 +22,6 @@
 #include <optional>
 #include <vector>
 
-#include "mgg_core/geofence_manager.h"
 #include "mgg_core/departure.h"
 #include "mgg_core/graph_base.h"
 #include "mgg_core/graph_manager.h"
@@ -95,8 +94,6 @@ struct ExpandContext {
   const RobotParams* robot = nullptr;
   /// Required when robot->type is kGroundRobot.
   const GroundProjection* ground = nullptr;
-  /// May be null when planning->geofence_checking_enable is false.
-  const GeofenceManager* geofence = nullptr;
   /// Optional. Receives the ground-following polyline of each accepted edge,
   /// which the ROS 1 code always built for RViz. Null skips that work
   /// entirely, which is the common case off-robot.
@@ -228,7 +225,7 @@ void expandGraphEdges(GraphManager& graph, Vertex* new_vertex,
                       ExpandGraphReport& rep, const ExpandContext& ctx);
 
 /// The check expandGraphEdges applies to one candidate edge between two
-/// vertices already at driving height: the geofence, then a sweep through
+/// vertices already at driving height: a sweep through
 /// space the map has seen traversable (overshooting both ends, except into
 /// vertex zero). Length bounds and graph-distance rules stay with the caller.
 /// Adds nothing to any graph. `projected_edge`, when given, receives the

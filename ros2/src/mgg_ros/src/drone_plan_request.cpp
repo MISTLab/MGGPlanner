@@ -26,13 +26,12 @@ bool sameGain(const mgg::VolumetricGain& a, const mgg::VolumetricGain& b) {
 }  // namespace
 
 bool PlannerNode::droneExplorationV2() const {
-  return exploration_architecture_ == "v2" &&
-         robot_params_.type == mgg::RobotType::kAerialRobot;
+  return robot_params_.type == mgg::RobotType::kAerialRobot;
 }
 
 bool PlannerNode::explorationEndpointProgress(const Eigen::Vector3d& endpoint) const {
   const Eigen::Vector3d delta = endpoint - current_state_.head<3>();
-  return (droneExplorationV2() ? delta.norm() : delta.head<2>().norm()) > reach_distance_;
+  return delta.norm() > reach_distance_;
 }
 
 bool PlannerNode::answerDronePlanRequest(
@@ -43,7 +42,6 @@ bool PlannerNode::answerDronePlanRequest(
   response->goal_id = 0;
   response->path.clear();
   best_path_.clear();
-  best_path_from_global_graph_ = false;
   refreshNoGoZones();
   const auto stamp = now();
   if (!request->session_id.empty() && !request->request_id.empty()) {
@@ -81,7 +79,6 @@ bool PlannerNode::answerDronePlanRequest(
   if (answer.goal) {
     best_path_ = {current_state_, answer.goal->state};
     response->goal_id = answer.goal_id;
-    global_exploration_ongoing_ = false;
   } else if (coverage_mode && coverage_target && coverageSkeletonReady() && map_->getStatus()) {
     // Skeleton points guide the next endpoint; EGO owns the transfer.
     // Each endpoint still needs current observed-ground band and dwell checks.
@@ -208,8 +205,6 @@ bool PlannerNode::answerDronePlanRequest(
         coverage_target_position_.reset();
       }
     }
-    best_path_from_global_graph_ = false;
-    global_exploration_ongoing_ = false;
     response->status = answer.report.status == mgg::LocalStatus::kWaitingForMap
         ? kStatusNotReady : kStatusNoPath;
     if (coverage_mode && coverageComplete() && answer.report.complete &&
