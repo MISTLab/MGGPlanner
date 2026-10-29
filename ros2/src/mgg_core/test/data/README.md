@@ -1,4 +1,4 @@
-# Terrain fixtures for test_footprint_plane
+# Terrain fixtures for test_footprint_plane and test_ground_layer
 
 Ground surfaces from the SwarmDeck SubT run of 2026-09-24 (diag-run4). They
 were extracted read-only from the robots' MOLA submaps in their C-SLAM
@@ -20,3 +20,10 @@ recorded.
 `make_terrain_fixtures.py <diag-run4 data dir> <output dir>` regenerates the
 files from the extracted point clouds (`r2_rocks_preplan.npy`,
 `r2_rocks.npy`, `r0_ramp.npy`) and the peers' `graph_solution.json`.
+
+`subt_ceiling_ramp.txt` (test_ground_layer) is different: robot_0's live local
+voxel map (MGG's rolling map, 0.2 m) on 2026-10-22, standing 4.6 m before the
+crest of the SubT east ramp, which descends at 16 degrees under a ceiling 3 m
+over it. Known voxels only, as runs per column: `o|f x y z_first z_last`
+(occupied or free, voxel centres, odom frame); every other voxel is unknown.
+It was dumped from the local planner and cropped to x 140..150, y -63.2..-56.8.

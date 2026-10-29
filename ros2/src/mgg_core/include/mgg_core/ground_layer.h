@@ -3,6 +3,7 @@
 #define MGG_CORE_GROUND_LAYER_H_
 
 #include <map>
+#include <set>
 #include <utility>
 #include <chrono>
 #include <cstdint>
@@ -19,7 +20,9 @@ enum class GroundVerdict {
   kPending,
   kAdmitted,
   kRefusedStepGrade,
-  kRefusedOverhang
+  kRefusedOverhang,
+  /// Seen through below the floor beside it: no ground there at all.
+  kRefusedDrop
 };
 
 struct GroundLayerParams {
@@ -61,10 +64,14 @@ class GroundLayer {
   bool pending(const Eigen::AlignedBox3d& region) const;
   GroundVerdict verdict(const Eigen::Vector2d& position) const;
   /// Ground the robot has driven over is traversable from then on, whatever
-  /// the map later says of its terrain: the cells under a footprint of
-  /// `size` centred at `at` (driving height), facing `heading`.
+  /// the map later says of its terrain: the cells round its centre `at`
+  /// (driving height). Under the rest of a footprint of `size`, facing
+  /// `heading`, refused terrain no longer refuses it (swept()).
   void markDriven(const Eigen::Vector3d& at, double heading, const Eigen::Vector2d& size);
   bool driven(const Eigen::Vector2d& position) const;
+  /// Under a footprint the robot has driven: its nose over a lip included,
+  /// so no floor, and a drop stays refused under it.
+  bool swept(const Eigen::Vector2d& position) const;
   /// Every sample of the segment, a cell apart, lies on driven ground.
   bool drivenSegment(const Eigen::Vector2d& from, const Eigen::Vector2d& to) const;
   /// Current-floor support for direct grid search. Pending, refused, unknown
@@ -73,9 +80,10 @@ class GroundLayer {
   std::optional<double> observedGroundHeight(const Eigen::Vector2d& position) const;
   /// Whether a footprint of `size` centred at `at`, facing `heading`,
   /// overlaps a column exported as refused (occupancy 100): Nav2's costmap
-  /// would put that footprint on lethal terrain.
+  /// would put that footprint on lethal terrain. A drop counts within
+  /// `drop_margin` of the footprint too.
   bool refusedUnder(const Eigen::Vector2d& at, double heading,
-                    const Eigen::Vector2d& size) const;
+                    const Eigen::Vector2d& size, double drop_margin = 0) const;
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
   Eigen::Vector2d origin() const { return origin_; }
@@ -119,6 +127,7 @@ class GroundLayer {
   std::vector<Column> columns_;
   // World cell -> the floor height the robot stood on there.
   std::map<std::pair<long, long>, double> driven_;
+  std::set<std::pair<long, long>> swept_;
   std::pair<long, long> drivenKey(const Eigen::Vector2d& p) const {
     return {std::lround(std::floor(p.x() / resolution_)),
             std::lround(std::floor(p.y() / resolution_))};

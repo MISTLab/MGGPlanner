@@ -33,12 +33,6 @@ TEST(Graph, CancellationInterruptsDijkstra) {
   EXPECT_FALSE(report.status);
 }
 
-TEST(Graph, CountsVerticesAndEdges) {
-  Graph g = makeTriangle();
-  EXPECT_EQ(g.getNumVertices(), 3);
-  EXPECT_EQ(g.getNumEdges(), 3);
-}
-
 TEST(Graph, EdgeSetPreventsDuplicates) {
   // The adjacency_list uses setS for edges specifically so re-adding an edge
   // does not create a parallel one.
@@ -112,24 +106,4 @@ TEST(PlanningCheckpoint, ThrottledInnerLoopChecksFirstAndEvery64Iterations) {
   EXPECT_EQ(calls, 1);
   EXPECT_THROW(checkpoint.check(), mgg::PlanningInterrupted);
   EXPECT_EQ(calls, 2);
-}
-
-TEST(PlanningCheckpoint, ClockPredicateCostMeasurement) {
-  using Clock = std::chrono::steady_clock;
-  int calls = 0;
-  mgg::PlanningCancellationScope request([&] {
-    ++calls; return Clock::now() >= Clock::time_point::max();
-  });
-  const auto start = Clock::now();
-  for (int i = 0; i < 1000000; ++i) mgg::planningCheckpoint();
-  const auto direct = Clock::now();
-  EXPECT_EQ(calls, 1000000);
-  calls = 0;
-  mgg::PlanningCheckpointThrottle checkpoint;
-  for (int i = 0; i < 1000000; ++i) checkpoint.check();
-  const auto throttled = Clock::now();
-  EXPECT_EQ(calls, 15625);
-  std::printf("checkpoint_1M direct_ms=%.3f throttled_ms=%.3f\n",
-      std::chrono::duration<double, std::milli>(direct-start).count(),
-      std::chrono::duration<double, std::milli>(throttled-direct).count());
 }

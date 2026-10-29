@@ -133,6 +133,17 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
 }
 
 
+// The body standing at an edge's end, turned along the edge; an unknown
+// voxel is not free. An axis-aligned box laid a north-facing body
+// crosswise and shut a 1.3 m SubT tube (2026-10-25).
+VoxelStatus endpointBodyStatus(const ExpandContext& ctx,
+                               const Eigen::Vector3d& end, double heading) {
+  OrientedBox body;
+  body.heading = heading;
+  body.size = ctx.robot_box_size;
+  const Eigen::Vector3d center = end + ctx.robot->offsetForHeading(heading);
+  return orientedBoxPathStatus(*ctx.map, center, center, body, true, nullptr);
+}
 }  // namespace
 
 void expandGraph(GraphManager& graph, Vertex& new_vertex,
@@ -223,9 +234,8 @@ void expandGraphFrom(GraphManager& graph, Vertex& new_vertex,
     // objectives cannot admit a waypoint that their refiner must immediately
     // reject at the projected driving height.
     if (ctx.strict_projected_endpoint) {
-      rep.projected_endpoint_status = ctx.map->getStrictBoxStatus(
-          new_state.head<3>() + ctx.robot->offsetForHeading(
-              std::atan2(direction.y(), direction.x())), ctx.robot_box_size);
+      rep.projected_endpoint_status = endpointBodyStatus(
+          ctx, new_state.head<3>(), std::atan2(direction.y(), direction.x()));
       if (rep.projected_endpoint_status != VoxelStatus::kFree) {
         rep.status = ExpandGraphStatus::kErrorCollisionEdge;
         return;
@@ -459,7 +469,8 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
   const Eigen::Vector3d start = origin + offset;
   const Eigen::Vector3d finish = end + offset;
   if (ctx.strict_projected_endpoint &&
-      ctx.map->getStrictBoxStatus(finish, ctx.robot_box_size) != VoxelStatus::kFree)
+      endpointBodyStatus(ctx, end, std::atan2(direction.y(), direction.x())) !=
+          VoxelStatus::kFree)
     return false;
   const bool hanging = root_edge && ctx.hanging_root_unknown_body_disk.has_value();
   if (hanging && direction.norm() > ctx.hanging_root_edge_length_max + 1e-9)

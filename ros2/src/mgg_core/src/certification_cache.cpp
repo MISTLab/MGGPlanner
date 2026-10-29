@@ -76,9 +76,6 @@ DependencyHalos dependencyHalos(const RobotParams& robot,
       std::max({projection, 2.0 * ground_height, kStandingTurnGroundDepth}) +
       offset_z + resolution;
   halos.turn_above = box.z() + offset_z + resolution;
-  halos.slope_xy = std::max(robot.size.x(), robot.size.y()) + resolution;
-  halos.slope_below = projection + resolution;
-  halos.slope_above = resolution;
   return halos;
 }
 
@@ -94,11 +91,6 @@ Eigen::AlignedBox3d turnRoomDependency(const Eigen::Vector3d& p,
   return around(p, p, halos.turn_xy, halos.turn_below, halos.turn_above);
 }
 
-Eigen::AlignedBox3d slopeDependency(const Eigen::Vector3d& p,
-                                    const DependencyHalos& halos) {
-  return around(p, p, halos.slope_xy, halos.slope_below, halos.slope_above);
-}
-
 CertificationCache::CertificationCache(const DependencyHalos& halos)
     : halos_(halos), tables_(std::make_shared<Tables>()) {}
 
@@ -111,19 +103,6 @@ TurnRoomFn CertificationCache::turnRoom(TurnRoomFn check) {
     const bool room = check(state);
     tables->turn_room.emplace(key, room);
     return room;
-  };
-}
-
-SlopeFn CertificationCache::slope(SlopeFn measure) {
-  return [tables = tables_,
-          measure = std::move(measure)](const Eigen::Vector3d& position) {
-    const SlopeKey key{exactBits(position.x()), exactBits(position.y()),
-                       exactBits(position.z())};
-    const auto known = tables->slope.find(key);
-    if (known != tables->slope.end()) return known->second;
-    const double value = measure(position);
-    tables->slope.emplace(key, value);
-    return value;
   };
 }
 
@@ -154,21 +133,11 @@ void CertificationCache::withdraw(const MapChange& change) {
       ++it;
     }
   }
-  for (auto it = tables_->slope.begin(); it != tables_->slope.end();) {
-    const Eigen::Vector3d p(fromBits(it->first[0]), fromBits(it->first[1]),
-                            fromBits(it->first[2]));
-    if (reached(slopeDependency(p, halos_))) {
-      it = tables_->slope.erase(it);
-    } else {
-      ++it;
-    }
-  }
 }
 
 void CertificationCache::flushAll() {
   edges_.clear();
   tables_->turn_room.clear();
-  tables_->slope.clear();
 }
 
 }  // namespace mgg

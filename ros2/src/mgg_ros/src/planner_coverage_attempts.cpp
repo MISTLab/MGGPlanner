@@ -348,7 +348,10 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
   const Eigen::Isometry3d deployment_from_navigation =
       active->deployment_from_component * active->component_from_navigation;
   const Eigen::Vector3d robot = deployment_from_navigation * current_state_.head<3>();
-  const Eigen::Vector2d end = (deployment_from_navigation * goal).head<2>();
+  // No goal means home: where this robot's own trail begins.
+  if (!goal.allFinite() && coverage_visited_.empty()) return false;
+  const Eigen::Vector2d end = goal.allFinite()
+      ? (deployment_from_navigation * goal).head<2>().eval() : coverage_visited_.front();
   // Nodes: every trail point. Edges: neighbours along a trail, and any two
   // points close enough that the ground between them was driven or seen.
   std::vector<Eigen::Vector2d> nodes(coverage_visited_.begin(), coverage_visited_.end());
@@ -373,8 +376,12 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
     return best;
   };
   const std::size_t from = nearest(robot.head<2>()), to = nearest(end);
-  if ((nodes[from] - robot.head<2>()).norm() > kTrailReachM ||
-      (nodes[to] - end).norm() > kTrailReachM) return false;
+  // A goal off every trail is still reached over the trail to its nearest
+  // point: a straight line from the robot drove it into a side tunnel's wall
+  // (2026-10-25).
+  // ponytail: nearest by straight line, so across a wall from the goal the
+  // last leg is the local planner's alone; route over seen floor if that bites.
+  if ((nodes[from] - robot.head<2>()).norm() > kTrailReachM) return false;
   constexpr double kAlongM = 2.5 * kVisitedStepM, kAcrossM = 1.25 * kVisitedStepM;
   const auto linked = [&](std::size_t a, std::size_t b) {
     const double gap = (nodes[a] - nodes[b]).norm();
@@ -410,9 +417,11 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
     point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
     route.push_back(point);
   }
-  geometry_msgs::msg::Point last;
-  last.x = goal.x(); last.y = goal.y(); last.z = goal.z();
-  route.push_back(last);
+  if (goal.allFinite()) {
+    geometry_msgs::msg::Point last;
+    last.x = goal.x(); last.y = goal.y(); last.z = goal.z();
+    route.push_back(last);
+  }
   return true;
 }
 
@@ -501,9 +510,12 @@ void PlannerNode::publishCoverageAttempts() {
   for(const auto& [_,offer]:state.offers) snapshot["offers"].push_back(offer.wire);
   for(const auto& [_,result]:state.results) snapshot["results"].push_back(result.wire);
   auto operator_snapshot=snapshot;
-  // For the other robots only: the most recent kTrailPoints of this robot's trail.
+  // For the other robots only: the most recent kTrailPoints of this robot's
+  // trail. A ground robot's only: the drone scouts ahead, and ground the
+  // drone has flown over is still ground to explore.
   snapshot["trail"]=Json::array();
-  for(std::size_t i=coverage_visited_.size()>kTrailPoints ? coverage_visited_.size()-kTrailPoints : 0;
+  for(std::size_t i=!objectiveRouteIsGuidance() ? coverage_visited_.size() :
+      coverage_visited_.size()>kTrailPoints ? coverage_visited_.size()-kTrailPoints : 0;
       i<coverage_visited_.size();++i)
     snapshot["trail"].push_back({std::round(coverage_visited_[i].x()*10)/10,
                                  std::round(coverage_visited_[i].y()*10)/10});

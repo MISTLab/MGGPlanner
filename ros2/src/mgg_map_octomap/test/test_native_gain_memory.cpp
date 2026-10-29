@@ -100,13 +100,4 @@ TEST(NativeGainMemory, ADenseShortRangeScanStaysSmall) {
   EXPECT_LT(dense, std::size_t(8) << 20);
 }
 
-// Not a limit: what the simulated VLP16 (5 degrees, 20 m) takes, for the
-// record. The table grows to 262144 slots, and doubles through a rehash.
-TEST(NativeGainMemory, TheSimulatedLidarsPeakIsReported) {
-  const std::size_t bistro = peakOfGain(M_PI / 4.0, M_PI / 36.0, 20.0);
-  std::printf("VLP16 5 degree, 20 m: peak %.2f MB\n", bistro / 1.0e6);
-  RecordProperty("vlp16_peak_bytes", std::to_string(bistro));
-  EXPECT_LT(bistro, std::size_t(32) << 20);
-}
-
 }  // namespace

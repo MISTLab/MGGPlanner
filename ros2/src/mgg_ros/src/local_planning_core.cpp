@@ -54,9 +54,6 @@ void accumulateProfile(LocalPlanProfile& total, const LocalPlanProfile& first) {
 }
 
 const LocalPlanningParams& validated(const LocalPlanningParams& params) {
-  if (params.robot.type != RobotType::kGroundRobot)
-    throw std::invalid_argument(
-        "LocalPlanningCore plans for ground robots only");
   if (!std::isfinite(params.ground_recheck_s) || params.ground_recheck_s < 0 ||
       !std::isfinite(params.reset_jump_m) || params.reset_jump_m <= 0 ||
       !std::isfinite(params.hanging_root_edge_length_max) ||
@@ -124,9 +121,19 @@ LocalPlanningCore::LocalPlanningCore(const LocalPlanningParams& params)
           GroundProjection(map_, params_.planning).max_projection_length)),
       planner_(map_, layer_, cache_, params_.planning, params_.robot,
                params_.sensor),
-      ground_recheck_s_(params_.ground_recheck_s) {}
+      ground_recheck_s_(params_.ground_recheck_s) {
+  // A drone plans in free space: the ground layer stays empty and unused.
+  if (params_.robot.type == RobotType::kAerialRobot)
+    aerial_.emplace(map_, params_.planning, params_.robot);
+}
+
+LocalPlanResult LocalPlanningCore::planOnce(const LocalPlanInputs& in) {
+  return aerial_ ? aerial_->plan(in)
+                 : planner_.plan(in, MapChange{map_.revision(), {}, false});
+}
 
 StateVec LocalPlanningCore::anchorOf(const StateVec& base) const {
+  if (aerial_) return base;  // a drone plans where it flies
   // The base sits half the body height over its floor; MGG drives at
   // max_ground_height over that floor (PlannerNode does the same).
   StateVec anchor = base;
@@ -140,9 +147,11 @@ double LocalPlanningCore::floorUnder(const StateVec& anchor) const {
 
 void LocalPlanningCore::resetAll(const StateVec& anchor, MapChange& change) {
   merge(change, map_.reset(anchor.head<3>()));
-  layer_.reset(anchor.head<3>(), floorUnder(anchor));
+  if (!aerial_) layer_.reset(anchor.head<3>(), floorUnder(anchor));
   cache_.flushAll();
   planner_.reset();
+  start_.reset();  // blind again: a new standing start
+  departed_ = false;
   // After the reset: the invalidations carry the revision that withdrew them.
   for (auto& entry : retained_)
     invalidate(entry.first, "odometry jump reset the local map");
@@ -167,12 +176,13 @@ MapChange LocalPlanningCore::onOdometry(const StateVec& robot) {
   const StateVec anchor = anchorOf(robot);
   bool reset = false;
   MapChange change = place(anchor, &reset);
-  if (!reset) {
-    merge(change, map_.recenter(anchor.head<3>()));
-    layer_.recenter(anchor.head<3>(), floorUnder(anchor));
+  if (!reset) merge(change, map_.recenter(anchor.head<3>()));
+  if (!aerial_) {
+    if (!reset) layer_.recenter(anchor.head<3>(), floorUnder(anchor));
+    planner_.recordPose(anchor);
+    layer_.markDriven(anchor.head<3>(), anchor[3],
+                      params_.robot.getPlanningSize().head<2>());
   }
-  planner_.recordPose(anchor);
-  layer_.markDriven(anchor.head<3>(), anchor[3], params_.robot.getPlanningSize().head<2>());
   afterChange(change);
   return change;
 }
@@ -195,7 +205,7 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
     ProfileScope timed(profile_grid_ ? &callback_profile_.scan_insertion : nullptr);
     merge(change, map_.insertScan(points, scan.origin, anchor.head<3>()));
   }
-  layer_.recenter(anchor.head<3>(), floorUnder(anchor));
+  if (!aerial_) layer_.recenter(anchor.head<3>(), floorUnder(anchor));
   afterChange(change);
   return change;
 }
@@ -204,7 +214,7 @@ void LocalPlanningCore::afterChange(const MapChange& change) {
   const bool changed = change.everything || !change.boxes.empty();
   if (changed) {
     ProfileScope timed(profile_grid_ ? &callback_profile_.withdrawal : nullptr);
-    layer_.withdraw(change);
+    if (!aerial_) layer_.withdraw(change);
     cache_.withdraw(change);
   }
   // Recheck now, so retained paths are judged on completed certification
@@ -251,10 +261,12 @@ void LocalPlanningCore::afterChange(const MapChange& change) {
     }
     const bool path_certified =
         !retained.suffix_withdrawn &&
-        planner_.pathStillCertified(retained.path, progress);
+        (aerial_ ? aerial_->pathStillCertified(retained.path, progress)
+                 : planner_.pathStillCertified(retained.path, progress));
     const bool commitment_certified =
         path_certified ||
-        planner_.commitmentStillCertified(retained.path, progress);
+        (aerial_ ? aerial_->commitmentStillCertified(retained.path, progress)
+                 : planner_.commitmentStillCertified(retained.path, progress));
     if (other_disk) {
       planner_.setStandingStart(standing_);
       cache_.withdraw(disks);
@@ -273,7 +285,9 @@ void LocalPlanningCore::afterChange(const MapChange& change) {
       retained.suffix_withdrawn = true;
       continue;
     }
-    invalidate(sequence, "map change withdrew the path's certification");
+    // Attribution: the check that no longer passes (LocalPlanner::certify).
+    invalidate(sequence, std::string("map change withdrew the path's certification: ") +
+                             (aerial_ ? aerial_->lastRefusal() : planner_.lastRefusal()));
   }
 }
 
@@ -335,9 +349,16 @@ bool LocalPlanningCore::takeReplanRequest() {
 
 void LocalPlanningCore::applyStandingDisk() {
   const double radius = params_.hanging_root_edge_length_max;
-  if (!have_pose_ || !(radius > 0)) return;
-  const std::optional<StandingStart> disk =
-      StandingStart{anchor_.head<2>(), radius};
+  if (!have_pose_ || !(radius > 0) || aerial_) return;
+  // A standing start only: the disk follows the robot across its departure
+  // and lapses once it has left the disk it started in, for it saw what lies
+  // ahead on the way. Carried along, it made the unseen ground past a pit's
+  // lip floor, for the ground layer and for the planner's ground-ahead
+  // check alike, and robots drove over it (2026-10-21/22 trials).
+  if (!start_) start_ = anchor_.head<2>();
+  departed_ = departed_ || (anchor_.head<2>() - *start_).norm() > radius;
+  const std::optional<StandingStart> disk = departed_
+      ? std::nullopt : std::optional<StandingStart>(StandingStart{anchor_.head<2>(), radius});
   if (sameDisk(disk, standing_)) return;
   const MapChange moved = standingChange(standing_, disk, map_.revision());
   standing_ = disk;
@@ -581,6 +602,10 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   } else if (guided) {
     in.target = *guidance_T * guidance_->target;
     in.coarse_route = transformed(*guidance_T, guidance_->route);
+    // An exploration target is a frontier, seen from as near as the planner
+    // counts it visited (PlannerNode::kTargetArrivedM). Driven onto, a pit's
+    // lip took the robot over it (2026-10-21 trials).
+    in.goal_tolerance_m = 2.0;
   }
 
   // This robot's own trail is kept here, so exploring does not wait on the
@@ -628,7 +653,7 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     ground_ms += std::chrono::duration<double, std::milli>(
         Clock::now() - repair_start).count();
   }
-  result = planner_.plan(in, MapChange{map_.revision(), {}, false});
+  result = planOnce(in);
   if (!result.path && in.target && layer_.pendingCount() > 0 &&
       Clock::now() < in.deadline &&
       (!planning_cancelled || !(*planning_cancelled)())) {
@@ -640,7 +665,7 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
         Clock::now() - repair_start).count();
     if (layer_.pendingCount() < pending_before && Clock::now() < in.deadline) {
       const LocalPlanProfile first_profile = result.profile;
-      result = planner_.plan(in, MapChange{map_.revision(), {}, false});
+      result = planOnce(in);
       accumulateProfile(result.profile, first_profile);
     }
   }

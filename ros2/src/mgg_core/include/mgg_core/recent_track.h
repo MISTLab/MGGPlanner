@@ -12,6 +12,8 @@ class RecentTrack {
   void clear() { poses_.clear(); }
 
  private:
+  /// A pose this near one already on the track closes a loop there.
+  static constexpr double kLoopM = 0.3;
   std::vector<StateVec> poses_;
 };
 }  // namespace mgg

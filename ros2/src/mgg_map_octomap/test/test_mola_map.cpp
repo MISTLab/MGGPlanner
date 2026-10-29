@@ -2727,8 +2727,7 @@ TEST(ObservedGround, ADownRampSeenInRingsPastACrestIsDriven) {
   // ramp is carved over the rings only: every end on it had wholly unknown
   // columns in its turning circle, and was pulled back to the crest. The
   // cells between the rings lie in gaps of observed ground, which are
-  // bridged; an end on a measured slope, where the robot may not turn, does
-  // not need its turn space observed.
+  // bridged.
   const auto map = sparseRampCrest();
   const mgg::RobotParams robot = bunker();
   mgg::PlanningParams planning = bunkerPlanning();
@@ -2754,15 +2753,11 @@ TEST(ObservedGround, ADownRampSeenInRingsPastACrestIsDriven) {
                                           false, edge, false),
             mgg::ProjectedEdgeStatus::kAdmissible);
 
-  // 2 m down: the turning circle holds unknown columns. Measured as a
-  // slope, the end is clear; unmeasured it is not, nor level.
+  // 2 m down: the turning circle holds unknown columns, so no path ends.
   const Eigen::Vector3d end = driving(2.1);
   const mgg::StateVec end_state(end.x(), end.y(), end.z(), 0.0);
   EXPECT_FALSE(mgg::turnSpaceObserved(*map, robot, planning, end_state));
-  EXPECT_TRUE(mgg::viewpointClear(*map, robot, planning, end_state,
-                                  16.0 * M_PI / 180.0));
   EXPECT_FALSE(mgg::viewpointClear(*map, robot, planning, end_state));
-  EXPECT_FALSE(mgg::viewpointClear(*map, robot, planning, end_state, 0.0));
 }
 
 TEST(ObservedGround, AHoleTheLidarLookedIntoIsNotBridged) {

@@ -87,6 +87,26 @@ TEST(GroundGridSearch, EdgePolicyAndUnsettledNodesNeverBecomeRoutes) {
   EXPECT_EQ(calls, 0u);
 }
 
+TEST(GroundGridSearch, CellsStepAcrossIntoALaneNarrowerThanTheGrid) {
+  // Bodies fit only 0.05 to 0.15 m east of x 0: between grid columns.
+  mgg_test::LocalScene scene;
+  GroundGridSearch search(scene.layer, .5);
+  const StateVec root(.1, -1.2, .5, M_PI / 2);
+  const auto result = search.search(window(), root, std::nullopt,
+      [](const StateVec& a, const StateVec& b, bool root_edge) -> std::optional<double> {
+        if (!root_edge && std::abs(b.x() - .1) > .05 + 1e-9) return std::nullopt;
+        return distance(a, b, root_edge);
+      });
+  expectSettledRoutes(result);
+  double north = -2;
+  for (const auto& node : result.nodes)
+    if (node.settled && node.parent > 0) {
+      EXPECT_NEAR(node.state.x(), .1, .05 + 1e-9);
+      north = std::max(north, node.state.y());
+    }
+  EXPECT_GT(north, 1.0);  // Root edges alone end by y -0.6.
+}
+
 TEST(GroundGridSearch, LiveGroundWithdrawalAndRecoveryNeedNoSearchCacheInvalidation) {
   mgg_test::LocalScene scene;
   GroundGridSearch search(scene.layer, .5);

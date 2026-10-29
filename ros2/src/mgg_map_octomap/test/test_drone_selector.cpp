@@ -133,6 +133,27 @@ double distance(const StateVec& a, const StateVec& b) {
   return (a.head<3>() - b.head<3>()).norm();
 }
 
+// A new session drops a commitment the drone never reached (a stop, or a
+// blocked exploration): that target is not offered again at once.
+TEST(DroneSelector, NewSessionRetiresUnreachedCommitment) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const SelectorAnswer first =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(first.goal);
+  const StateVec A = first.goal->state;
+
+  selector.resetSession();
+  selector.cycle(map, none(map), kStart, clock.advance(0.1), unlimited());
+  const SelectorAnswer again =
+      selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(again.goal);
+  EXPECT_GT(distance(again.goal->state, A), 1.0);
+}
+
 TEST(DroneSelector, Retirement) {
   RollingVoxelMap map(selectorWindow());
   observe(map, Room{});
@@ -752,14 +773,7 @@ TEST(DroneSelector, PoseJump) {
   EXPECT_EQ(flown.goal_id, flying_goal.goal_id);
 }
 
-TEST(DroneSelector, Done) {
-  EXPECT_FALSE(droneDone(std::nullopt, 0, 3, false));
-  EXPECT_FALSE(droneDone(0, std::nullopt, 3, false));
-  EXPECT_FALSE(droneDone(0, 0, 2, false));
-  EXPECT_FALSE(droneDone(0, 0, 3, true));
-  EXPECT_TRUE(droneDone(0, 0, 3, false));
-  EXPECT_FALSE(droneDone(1, 0, 3, false));
-
+TEST(DroneSelector, EmptyCycles) {
   // A closed room: exhaustion is no_local_target, counted per complete
   // timer cycle only.
   RollingVoxelMap closed_map(selectorWindow());
@@ -778,8 +792,6 @@ TEST(DroneSelector, Done) {
   EXPECT_FALSE(incomplete.complete);
   EXPECT_EQ(incomplete.status, LocalStatus::kWaitingForMap);
   EXPECT_EQ(incomplete.empty_cycles, 0);
-  EXPECT_FALSE(droneDone(0, 0, incomplete.empty_cycles + 3,
-                         !incomplete.complete));
   SelectorReport report;
   for (int i = 0; i < 3; ++i)
     report = closed.cycle(closed_map, none(closed_map), kStart,
@@ -787,10 +799,6 @@ TEST(DroneSelector, Done) {
   EXPECT_TRUE(report.complete);
   EXPECT_EQ(report.status, LocalStatus::kNoLocalTarget);
   EXPECT_EQ(report.empty_cycles, 3);
-  EXPECT_TRUE(droneDone(0, 0, report.empty_cycles, !report.complete));
-  // D5: coverage and scouting counts are unavailable in phase 1b.
-  EXPECT_FALSE(droneDone(std::nullopt, std::nullopt, report.empty_cycles,
-                         !report.complete));
 
   // A corridor too narrow for the dwell clearance: frontiers without an
   // admissible viewpoint are blocked, which is not exhaustion.

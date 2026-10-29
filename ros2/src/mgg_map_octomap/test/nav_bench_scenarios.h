@@ -470,7 +470,6 @@ inline Outcome run(const MapInterface& map, const Scenario& scenario,
     PathTurnCheck check(graph, robot, [&](const StateVec& pose) {
       return roomToTurn(map, robot, planning, pose, nullptr);
     });
-    check.setRobotTilt(local.route.front()->state.head<3>(), 0.0);
     chooseTurnCompliantRoute(graph, check, {}, scenario.start[3], local.route,
                              kMaxDetourSearchStates);
     const auto t_turn = Clock::now();

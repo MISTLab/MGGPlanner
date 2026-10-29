@@ -190,8 +190,12 @@ TEST(RollingVoxelMap, VerticalPolicyAndHalo) {
   RollingVoxelMap ground(RollingWindowParams{});
   ground.recenter(kRobot);
   const double old_z = ground.window().min().z();
-  ground.recenter({0.1, 0.1, 4.1});
+  ground.recenter({0.1, 0.1, kRobot.z() - 0.9});
   EXPECT_EQ(ground.window().min().z(), old_z);
+  RollingVoxelMap ramp(RollingWindowParams{});
+  ramp.recenter(kRobot);
+  ramp.recenter({0.1, 0.1, kRobot.z() - 2.0});  // down a ramp
+  EXPECT_NEAR(ramp.window().center().z(), kRobot.z() - 2.0, 0.2);
 
   RollingWindowParams drone_params;
   drone_params.follow_vertical = true;
@@ -318,7 +322,11 @@ TEST(RollingVoxelMap, MapInterfaceQueries) {
 // then restricts observations to the window. No early-exit predicate here.
 using ScanCell = std::array<std::int64_t, 3>;
 struct FullWalkScanOracle {
-  struct Cell { float odds = 0; VoxelStatus status = VoxelStatus::kUnknown; };
+  struct Cell {
+    float odds = 0;
+    VoxelStatus status = VoxelStatus::kUnknown;
+    double surface = -INFINITY;  // highest return while occupied
+  };
   std::map<ScanCell, Cell> cells;
   Eigen::AlignedBox3d window;
   double resolution;
@@ -328,6 +336,7 @@ struct FullWalkScanOracle {
   MapChange insert(const std::vector<Eigen::Vector3d>& points,
                    const Eigen::Vector3d& origin) {
     std::map<ScanCell, bool> observations;
+    std::map<ScanCell, double> highest_hit;
     for (const auto& point : points) {
       if (!point.allFinite()) continue;
       const auto ray = (point - origin).eval();
@@ -343,6 +352,24 @@ struct FullWalkScanOracle {
           return true;
         if ((end.array() >= lo.array()).all() &&
             (end.array() <= (lo.array() + resolution)).all()) return true;
+        // As the map: a ray passing over an occupied voxel's surface leaves it.
+        const auto known = cells.find({v.x, v.y, v.z});
+        if (known != cells.end() && known->second.status == VoxelStatus::kOccupied) {
+          double first = 0, last = 1;
+          for (int axis = 0; axis < 3; ++axis) {
+            if (std::abs(ray[axis]) < 1e-12) continue;
+            double a = (lo[axis] - origin[axis]) / ray[axis];
+            double b = (lo[axis] + resolution - origin[axis]) / ray[axis];
+            if (a > b) std::swap(a, b);
+            first = std::max(first, a);
+            last = std::min(last, b);
+          }
+          const double run = std::max(0.0, last - first) * ray.head<2>().norm();
+          const double fall = ray.z() < 0 ? run * std::tan(M_PI / 6) : 0.0;
+          if (origin.z() + std::min(first * ray.z(), last * ray.z()) >
+              known->second.surface - fall)
+            return true;
+        }
         observations.try_emplace({v.x, v.y, v.z}, false);
         return true;
       });
@@ -355,6 +382,8 @@ struct FullWalkScanOracle {
               std::int64_t(std::llround(window.min()[axis] / resolution)),
               std::int64_t(std::llround(window.max()[axis] / resolution)) - 1);
         observations[at] = true;
+        auto [h, fresh] = highest_hit.try_emplace(at, end.z());
+        if (!fresh) h->second = std::max(h->second, end.z());
       }
     }
     std::map<ScanCell, Eigen::AlignedBox3d> blocks;
@@ -366,6 +395,8 @@ struct FullWalkScanOracle {
       // the full-ray traversal used by this reference integrator.
       if (hit) cell.odds = std::max(cell.odds, float(std::log(.7 / .3)));
       const auto next = cell.odds >= 0 ? VoxelStatus::kOccupied : VoxelStatus::kFree;
+      if (next != VoxelStatus::kOccupied) cell.surface = -INFINITY;
+      else if (hit) cell.surface = std::max(cell.surface, highest_hit[at]);
       if (next == cell.status) continue;
       cell.status = next;
       const Eigen::Vector3d lo = resolution * Eigen::Vector3d(at[0], at[1], at[2]);
@@ -659,7 +690,195 @@ TEST(RollingVoxelMap, MeasuredSupportTerrainKeepsStepAndUnknownRefusals) {
     mgg::GroundLayer layer(map, planning, robot);
     layer.reset(anchor, -.159);
     layer.recheck(std::chrono::steady_clock::now()+std::chrono::seconds(5));
-    EXPECT_EQ(layer.verdict({.3, .1}), unknown_band
-        ? mgg::GroundVerdict::kUnknown : mgg::GroundVerdict::kRefusedStepGrade);
+    if (unknown_band) {
+      EXPECT_EQ(layer.verdict({.3, .1}), mgg::GroundVerdict::kUnknown);
+    } else {  // the floor before the step is floor; the step is refused
+      EXPECT_EQ(layer.verdict({.3, .1}), mgg::GroundVerdict::kAdmitted);
+      EXPECT_EQ(layer.verdict({.5, .1}), mgg::GroundVerdict::kRefusedStepGrade);
+    }
   }
+}
+
+// Rays grazing a floor, from the depth camera 0.3 m over it, run through its
+// voxels above the returns in them. They must not erase it; a ray down
+// through its returns still clears it.
+TEST(RollingVoxelMap, RaysOverASurfaceKeepIt) {
+  RollingVoxelMap map(RollingWindowParams{});
+  const Eigen::Vector3d camera(0.1, 0.1, 0.3), robot(0.1, 0.1, 1.1);
+  const Eigen::Vector3d floor(2.1, 0.1, 0.05);
+  for (int i = 0; i < 3; ++i) map.insertScan({floor}, camera, robot);
+  ASSERT_EQ(map.getVoxelStatus(floor), VoxelStatus::kOccupied);
+  for (int i = 0; i < 10; ++i)
+    map.insertScan({Eigen::Vector3d(3.1, 0.1, 0.07)}, camera, robot);
+  EXPECT_EQ(map.getVoxelStatus(floor), VoxelStatus::kOccupied);
+  EXPECT_EQ(map.getVoxelStatus({1.1, 0.1, 0.25}), VoxelStatus::kFree);  // the air over it
+  for (int i = 0; i < 10; ++i)  // down through the returns it holds
+    map.insertScan({Eigen::Vector3d(2.1, 0.1, -0.6)}, Eigen::Vector3d(2.1, 0.1, 1.5), robot);
+  EXPECT_EQ(map.getVoxelStatus(floor), VoxelStatus::kFree);
+}
+
+// The SubT corridor's ramps, 16 degrees: an OS1-32 0.71 m up meets the ramp
+// going down at 6.5 degrees, and a level body over it clips its floor voxels.
+// Both had the robot refuse the ramp from its crest and sit still on it
+// (2026-10-23).
+#include "mgg_core/certification_cache.h"
+#include "mgg_core/ground_layer.h"
+#include "mgg_core/local_planner.h"
+TEST(RollingVoxelMap, ARampTheLidarScannedIsDrivenDown) {
+  const double slope = std::tan(16 * M_PI / 180);
+  const auto floor_at = [&](double x) { return x <= 0 ? 0.0 : -slope * x; };
+  mgg::test::SyntheticScene scene;  // a 4.5 m tunnel, 3 m high, down from x 0
+  scene.solids.emplace_back(Eigen::Vector3d(-20, -2.25, -0.5), Eigen::Vector3d(0, 2.25, 0));
+  scene.solids.emplace_back(Eigen::Vector3d(-20, -2.25, 3), Eigen::Vector3d(0, 2.25, 3.5));
+  for (double x = 0; x < 12; x += 0.05) {
+    const double f = floor_at(x + 0.025);
+    scene.solids.emplace_back(Eigen::Vector3d(x, -2.25, -6), Eigen::Vector3d(x + 0.05, 2.25, f));
+    scene.solids.emplace_back(Eigen::Vector3d(x, -2.25, f + 3), Eigen::Vector3d(x + 0.05, 2.25, f + 3.5));
+  }
+  scene.solids.emplace_back(Eigen::Vector3d(12, -3, -6), Eigen::Vector3d(12.5, 3, 4));
+  scene.solids.emplace_back(Eigen::Vector3d(-20.5, -3, -6), Eigen::Vector3d(-20, 3, 4));
+  scene.solids.emplace_back(Eigen::Vector3d(-20, -3, -6), Eigen::Vector3d(20, -2.25, 3));
+  scene.solids.emplace_back(Eigen::Vector3d(-20, 2.25, -6), Eigen::Vector3d(20, 3, 3));
+  mgg::test::SyntheticLidar lidar;
+  lidar.azimuth_rays = 512;
+  lidar.elevation_rays = 32;
+  lidar.min_elevation_rad = -0.3927;
+  lidar.max_elevation_rad = 0.3927;
+  RollingWindowParams params;
+  params.resolution = 0.2;
+  params.window_size_m = {16, 16, 8};
+  mgg::PlanningParams planning;  // the Bunker's
+  planning.max_ground_height = 0.525;
+  planning.max_step_height = 0.15;
+  planning.max_inclination = 0.471;
+  planning.max_negative_inclination = 0.471;
+  planning.min_observed_ground_fraction = 0.75;
+  planning.v_max = 1.5;
+  mgg::RobotParams robot;
+  robot.type = mgg::RobotType::kGroundRobot;
+  robot.size = {1.023, 0.778, 0.4};
+  robot.size_extension = {0.05, 0.05, 0.05};
+  robot.size_extension_min.setZero();
+  robot.safety_extension.setZero();
+  robot.bound_mode = mgg::BoundModeType::kExactBound;
+  for (double start : {-1.0, 2.0}) {  // before the crest, and on the ramp
+    SCOPED_TRACE(start);
+    RollingVoxelMap map(params);
+    for (double x = -6; x <= start + 1e-9; x += 0.1) {  // a scan every 0.1 m
+      const Eigen::Vector3d sensor(x - 0.15, 0, floor_at(x) + 0.71);
+      map.insertScan(mgg::test::syntheticScan(scene, sensor, lidar), sensor,
+                     Eigen::Vector3d(x, 0, floor_at(x) + 0.525));
+    }
+    mgg::GroundLayer layer{map, planning, robot};
+    mgg::CertificationCache cache{mgg::dependencyHalos(robot, planning, 0.2, 5)};
+    mgg::LocalPlanInputs in;
+    in.pose = {start, 0, floor_at(start) + 0.525, 0};
+    layer.reset(in.pose.head<3>(), 0);
+    layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+    mgg::LocalPlanner planner(map, layer, cache, planning, robot, mgg::SensorParams{});
+    in.session_id = "session";
+    in.request_id = "request";
+    in.target = Eigen::Vector3d(6, 0, floor_at(6) + 0.525);
+    const auto result = planner.plan(in, {});
+    ASSERT_TRUE(result.path) << result.reason << " " << result.blocked_cause;
+    EXPECT_GT(result.path->poses.back().x(), 1.5);  // down onto the ramp
+  }
+}
+
+// Ground beside a wall or a rock is floor; only the obstacle is refused.
+// Probing 0.4 m into them refused a robot's half-width round every one,
+// which its footprint paid again: a 1.45 m gap beside SubT rubble read
+// 0.6 m (2026-10-23).
+TEST(RollingVoxelMap, ObstaclesAreRefusedOnlyWhereTheyStand) {
+  mgg::test::SyntheticScene scene;
+  scene.solids.emplace_back(Eigen::Vector3d(-20, -2.25, -0.5), Eigen::Vector3d(20, 2.25, 0));
+  scene.solids.emplace_back(Eigen::Vector3d(-20, -2.25, 3), Eigen::Vector3d(20, 2.25, 3.5));
+  scene.solids.emplace_back(Eigen::Vector3d(-20, -3, -1), Eigen::Vector3d(20, -2.25, 3.5));
+  scene.solids.emplace_back(Eigen::Vector3d(-20, 2.25, -1), Eigen::Vector3d(20, 3, 3.5));
+  scene.solids.emplace_back(Eigen::Vector3d(-20.5, -3, -1), Eigen::Vector3d(-20, 3, 4));
+  scene.solids.emplace_back(Eigen::Vector3d(20, -3, -1), Eigen::Vector3d(20.5, 3, 4));
+  scene.solids.emplace_back(Eigen::Vector3d(2.03, -0.47, 0), Eigen::Vector3d(3.03, 0.53, 0.5));  // rubble
+  mgg::test::SyntheticLidar lidar;
+  lidar.azimuth_rays = 512; lidar.elevation_rays = 32;
+  lidar.min_elevation_rad = -0.3927; lidar.max_elevation_rad = 0.3927;
+  RollingWindowParams params; params.resolution = 0.2; params.window_size_m = {16, 16, 8};
+  mgg::PlanningParams planning;
+  planning.max_ground_height = 0.525; planning.max_step_height = 0.15;
+  planning.max_inclination = 0.471; planning.max_negative_inclination = 0.471;
+  planning.min_observed_ground_fraction = 0.75; planning.v_max = 1.5;
+  mgg::RobotParams robot;
+  robot.type = mgg::RobotType::kGroundRobot;
+  robot.size = {1.023, 0.778, 0.4}; robot.size_extension = {0.05, 0.05, 0.05};
+  robot.size_extension_min.setZero(); robot.safety_extension.setZero();
+  robot.bound_mode = mgg::BoundModeType::kExactBound;
+  RollingVoxelMap map(params);
+  for (double x = -4; x <= 0 + 1e-9; x += 0.1) {
+    const Eigen::Vector3d sensor(x - 0.15, 0.7, 0.71);
+    map.insertScan(mgg::test::syntheticScan(scene, sensor, lidar), sensor, Eigen::Vector3d(x, 0.7, 0.525));
+  }
+  mgg::GroundLayer layer{map, planning, robot};
+  layer.reset({0, 0.7, 0.525}, 0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  using mgg::GroundVerdict;
+  for (double x : {0.5, 1.5, 3.5})  // the wall at y 2.25
+    EXPECT_EQ(layer.verdict({x, 2.1}), GroundVerdict::kAdmitted) << x;
+  EXPECT_EQ(layer.verdict({1.9, 0.1}), GroundVerdict::kAdmitted);  // box from x 2.03
+  EXPECT_EQ(layer.verdict({2.3, 0.1}), GroundVerdict::kRefusedStepGrade);
+  EXPECT_EQ(layer.verdict({2.5, 0.7}), GroundVerdict::kAdmitted);  // its side at y 0.53
+  EXPECT_EQ(layer.verdict({2.5, 0.3}), GroundVerdict::kRefusedStepGrade);
+}
+
+TEST(RollingVoxelMap, ABodyAboveAVoxelsMiddleMeetsOnlyItsUpperReturns) {
+  // A round tube's wall through one voxel (x 0.4..0.6, z 0.2..0.4): 0.45 m
+  // out at its foot, 0.58 m at its top.
+  RollingVoxelMap map(RollingWindowParams{});
+  const Eigen::Vector3d sensor(0.0, 0.1, 0.3);
+  map.insertScan({{0.45, 0.1, 0.22}, {0.58, 0.1, 0.38}}, sensor, sensor);
+  const Eigen::AlignedBox2d body_side(Eigen::Vector2d(0.4, 0.0),
+                                      Eigen::Vector2d(0.5, 0.2));
+  // From 0.32 m up the body clears the wall; from 0.22 m it meets its foot.
+  EXPECT_EQ(map.getStaticCellStatus({0.5, 0.1, 0.42}, 0.2, false, false, body_side),
+            VoxelStatus::kFree);
+  EXPECT_EQ(map.getStaticCellStatus({0.5, 0.1, 0.32}, 0.2, false, false, body_side),
+            VoxelStatus::kOccupied);
+  const Eigen::AlignedBox2d farther(Eigen::Vector2d(0.4, 0.0),
+                                    Eigen::Vector2d(0.6, 0.2));
+  EXPECT_EQ(map.getStaticCellStatus({0.5, 0.1, 0.42}, 0.2, false, false, farther),
+            VoxelStatus::kOccupied);
+}
+
+TEST(RollingVoxelMap, TheBodyMeetsWallReturnsNotTheirWholeVoxels) {
+  // Walls 1.06 m apart, faces 0.13 m into their voxels: whole voxels leave
+  // 0.8 m between them.
+  RollingVoxelMap map(RollingWindowParams{});
+  std::vector<Eigen::Vector3d> wall;
+  for (double x = -1.0; x <= 1.0 + 1e-9; x += 0.05)
+    for (double z = 0.2; z <= 0.8 + 1e-9; z += 0.1)
+      for (double y : {-0.53, 0.53}) wall.emplace_back(x, y, z);
+  const Eigen::Vector3d sensor(0.0, 0.0, 0.5);
+  map.insertScan(wall, sensor, sensor);
+  mgg::OrientedBox body;
+  body.size = {1.0, 0.82, 0.4};
+  const Eigen::Vector3d a(-0.3, 0.0, 0.5), b(0.3, 0.0, 0.5);
+  EXPECT_EQ(mgg::orientedBoxPathStatus(map, a, b, body, false, nullptr),
+            VoxelStatus::kFree);
+  body.size.y() = 1.1;
+  EXPECT_EQ(mgg::orientedBoxPathStatus(map, a, b, body, false, nullptr),
+            VoxelStatus::kOccupied);
+  // Turned 30 degrees, the 0.82 m body's corners reach the walls.
+  body.size.y() = 0.82;
+  body.heading = M_PI / 6;
+  EXPECT_EQ(mgg::orientedBoxPathStatus(map, a, a, body, false, nullptr),
+            VoxelStatus::kOccupied);
+  // Axis-aligned box queries keep whole voxels.
+  EXPECT_EQ(map.getBoxStatus(a, {1.0, 0.82, 0.4}, false), VoxelStatus::kOccupied);
+  // Returns are forgotten with occupancy: a lone return later bounds alone.
+  const Eigen::Vector3d post(0.1, 0.3, 0.5);
+  map.insertScan({post}, sensor, sensor);
+  const Eigen::AlignedBox2d left(Eigen::Vector2d(0.0, 0.2), Eigen::Vector2d(0.05, 0.4));
+  const Eigen::AlignedBox2d middle(Eigen::Vector2d(0.08, 0.2), Eigen::Vector2d(0.12, 0.4));
+  EXPECT_EQ(map.getStaticCellStatus({0.1, 0.3, 0.5}, 0.1, true, true, left),
+            VoxelStatus::kFree);
+  EXPECT_EQ(map.getStaticCellStatus({0.1, 0.3, 0.5}, 0.1, true, true, middle),
+            VoxelStatus::kOccupied);
 }

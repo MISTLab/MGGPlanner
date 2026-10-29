@@ -123,6 +123,8 @@ LocalPlanningParams LocalPlannerNode::loadParameters() {
   }
   params.window.resolution = mgg_ros::declareOrGet<double>(
       this, "local_map.resolution", params.window.resolution);
+  // A drone's window climbs and descends with it.
+  params.window.follow_vertical = params.robot.type == RobotType::kAerialRobot;
   params.ground_recheck_s = mgg_ros::declareOrGet<double>(
       this, "ground_recheck_s", params.ground_recheck_s);
   // The planner node's parameter, from the same overrides: the lidar's

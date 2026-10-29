@@ -26,6 +26,8 @@ class LocalMap : public TerrainFixture {
     if (delay_voxel_queries && (++voxel_queries % 1024 == 0))
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (solid(p, Eigen::Vector3d::Zero())) return mgg::VoxelStatus::kOccupied;
+    if (inHole(p)) return p.z() > hole_seen_to ? mgg::VoxelStatus::kFree
+                                              : mgg::VoxelStatus::kUnknown;
     if (inPit(p)) return p.z() <= kPitFloor && p.z() > kPitFloor - 0.2
                              ? mgg::VoxelStatus::kOccupied
                              : mgg::VoxelStatus::kFree;
@@ -52,6 +54,9 @@ class LocalMap : public TerrainFixture {
                                 const Eigen::Vector3d& size,
                                 bool stop) const override {
     if (solid(p, size)) return mgg::VoxelStatus::kOccupied;
+    if (inHole(p))
+      return stop && p.z() - size.z() / 2 <= hole_seen_to ? mgg::VoxelStatus::kUnknown
+                                                          : mgg::VoxelStatus::kFree;
     if (stop && unseen(p, size)) return mgg::VoxelStatus::kUnknown;
     // The body band a standing lidar cannot see near itself: within
     // 0.5 m less than its blind floor.
@@ -84,6 +89,10 @@ class LocalMap : public TerrainFixture {
                                 const Eigen::Vector3d& b, bool stop,
                                 Eigen::Vector3d& end) const override {
     // Downward rays only, as ground projection casts.
+    if (inHole(a)) {
+      end = Eigen::Vector3d(a.x(), a.y(), hole_seen_to);
+      return mgg::VoxelStatus::kUnknown;
+    }
     if (inPit(a) && b.z() <= kPitFloor) {
       end = Eigen::Vector3d((std::floor(a.x() / 0.2) + 0.5) * 0.2,
                             (std::floor(a.y() / 0.2) + 0.5) * 0.2, kPitFloor);
@@ -114,6 +123,10 @@ class LocalMap : public TerrainFixture {
   /// An observed drop: the floor under it lies at kPitFloor, seen.
   std::optional<Eigen::AlignedBox2d> pit;
   static constexpr double kPitFloor = -1.0;
+  /// A drop whose bottom is out of sight: seen through down to hole_seen_to,
+  /// unknown below.
+  std::optional<Eigen::AlignedBox2d> hole;
+  double hole_seen_to = -1.0;
   bool unknown_beside_corridor = false, delay_voxel_queries = false;
   bool unknown_ground = false;
   mutable size_t voxel_queries = 0;
@@ -124,6 +137,9 @@ class LocalMap : public TerrainFixture {
  private:
   bool blind(const Eigen::Vector3d& p) const {
     return blind_radius > 0 && p.head<2>().norm() < blind_radius;
+  }
+  bool inHole(const Eigen::Vector3d& p) const {
+    return hole && hole->contains(p.head<2>());
   }
   bool inPit(const Eigen::Vector3d& p) const {
     return pit && pit->contains(p.head<2>());

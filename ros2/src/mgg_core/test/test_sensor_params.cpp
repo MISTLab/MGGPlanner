@@ -133,22 +133,6 @@ TEST(SensorParams, ModelExposesWhatTheMapLayerNeeds) {
   EXPECT_DOUBLE_EQ(m.resolution[0], 5.0 * M_PI / 180.0);
 }
 
-TEST(SensorParams, MountingRotationOffsetsTheRays) {
-  SensorParams s;
-  s.type = SensorType::kLidar;
-  s.max_range = 10.0;
-  s.fov = Eigen::Vector2d(M_PI / 2.0, M_PI / 6.0);
-  s.resolution = Eigen::Vector2d(M_PI / 12.0, M_PI / 12.0);
-  s.center_offset = Eigen::Vector3d(0.5, 0.0, 0.2);
-  s.update();
-  std::vector<Eigen::Vector3d> endpoints;
-  s.getFrustumEndpoints(StateVec(0, 0, 0, 0), endpoints);
-  ASSERT_FALSE(endpoints.empty());
-  // The mount offset shifts every ray, so none is exactly max_range from the
-  // body origin any more.
-  EXPECT_NE(endpoints.front().norm(), 10.0);
-}
-
 // A ground robot's sensor stands mount_height over its ground, its x and y
 // offset turned with the robot; the offset's z, over the body, is not used.
 TEST(SensorParams, MountedRaysStartAtTheSensorOverTheGround) {

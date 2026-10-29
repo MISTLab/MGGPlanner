@@ -15,6 +15,11 @@ struct GroundGridSearchOptions {
   double resolution_m = 0.4;
   double connection_radius_m = 0.6;
   double root_connection_radius_m = 0.6;
+  /// Whether root edges' cells are nudged too (see GroundGridSearch). Not
+  /// from a hanging root: they crossed unseen volume past its disk.
+  bool nudge_root_edges = true;
+  /// Cells farther than this from the root are not nudged.
+  double nudge_radius_m = std::numeric_limits<double>::infinity();
   std::size_t max_settled = 3000;
   std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max();
@@ -34,7 +39,11 @@ struct GroundGridSearchResult {
   std::vector<StateVec> route(int id) const;
 };
 
-/// Ordinary Dijkstra over implicit eight-neighbour XY topology. GroundLayer
+/// Ordinary Dijkstra over implicit eight-neighbour XY topology; where an edge
+/// between cells to one nothing has reached is refused, that cell is offered
+/// again an eighth of a cell further to each side across the edge, out to
+/// half a cell, and stands mid-way along the run of places admitted from
+/// the first. GroundLayer
 /// owns persistent surface evidence; this class stores no second validity or
 /// projection cache. The map/layer must remain unchanged during search.
 class GroundGridSearch {

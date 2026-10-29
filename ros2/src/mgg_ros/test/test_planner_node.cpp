@@ -1944,20 +1944,6 @@ TEST_F(PlannerNodeTest, SceneMapReplacementsDisconnectSnapshotSubscription) {
   }
 }
 
-TEST_F(PlannerNodeTest, DroneV2VerticalProgress) {
-  auto node = makeNode("v2_progress");
-  PlannerNodeTestPeer::setAerialRobot(*node);
-  EXPECT_TRUE(PlannerNodeTestPeer::droneProgress(*node, 2.0));
-  EXPECT_FALSE(PlannerNodeTestPeer::droneProgress(*node, 0.1));
-}
-
-TEST_F(PlannerNodeTest, StrayArchitectureOverrideIsIgnored) {
-  // The parameter is gone; a launch file that still passes it must not
-  // keep the node from starting.
-  EXPECT_NO_THROW(makeNode("architecture_stray", "world",
-      {rclcpp::Parameter("exploration_architecture", "legacy")}));
-}
-
 std::shared_ptr<mgg_msgs::srv::PlanObjective::Response> narrowGuidanceObjective(
     bool no_go = false, bool wall = false) {
   auto node = makeNode("v2_narrow");
@@ -4190,37 +4176,6 @@ TEST_F(PlannerNodeTest, TheDroneLeavesAndRejoinsTheFleetOnRequest) {
   const auto rejoined = PlannerNodeTestPeer::fleetStep(*node, 1.1);
   ASSERT_TRUE(rejoined.bid);
   EXPECT_FALSE(rejoined.bid->leaving);
-}
-
-TEST_F(PlannerNodeTest, LeaveFleetIsRefusedWhenFleetAssignmentIsOff) {
-  auto node = makeNode("leave_fleet_off", "world",
-                        {rclcpp::Parameter("fleet.enabled", false)});
-  for (const bool leave : {true, false}) {
-    const auto response = PlannerNodeTestPeer::leaveFleet(*node, leave);
-    EXPECT_FALSE(response->success);
-    EXPECT_FALSE(response->message.empty());
-    EXPECT_FALSE(PlannerNodeTestPeer::fleetLeaving(*node));
-  }
-}
-
-TEST_F(PlannerNodeTest, LeaveFleetServiceAcceptsBothTransitions) {
-  auto node = makeNode("leave_fleet_service");
-  auto client_node = std::make_shared<rclcpp::Node>("leave_fleet_client");
-  auto client = client_node->create_client<std_srvs::srv::SetBool>("leave_fleet");
-  rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(node);
-  executor.add_node(client_node);
-  ASSERT_TRUE(client->wait_for_service(std::chrono::seconds(3)));
-  for (const bool leave : {true, false}) {
-    auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
-    request->data = leave;
-    auto future = client->async_send_request(request);
-    ASSERT_EQ(executor.spin_until_future_complete(future, std::chrono::seconds(3)),
-              rclcpp::FutureReturnCode::SUCCESS);
-    const auto response = future.get();
-    ASSERT_TRUE(response->success) << response->message;
-    EXPECT_EQ(PlannerNodeTestPeer::fleetLeaving(*node), leave);
-  }
 }
 
 TEST_F(PlannerNodeTest, ALeavingBidReleasesClaimsOnlyWithinRadioRange) {

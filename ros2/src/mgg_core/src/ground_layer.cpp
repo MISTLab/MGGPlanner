@@ -12,7 +12,8 @@ namespace mgg {
 namespace {
 bool refused(GroundVerdict verdict) {
   return verdict == GroundVerdict::kRefusedStepGrade ||
-         verdict == GroundVerdict::kRefusedOverhang;
+         verdict == GroundVerdict::kRefusedOverhang ||
+         verdict == GroundVerdict::kRefusedDrop;
 }
 constexpr int kDirections[8][2] = {
     {1, 0}, {1, 1}, {0, 1}, {-1, 1},
@@ -66,6 +67,7 @@ Eigen::AlignedBox3d GroundLayer::dependency(int i, double z) const {
 
 void GroundLayer::reset(const Eigen::Vector3d& robot, double ground_z) {
   driven_.clear();  // A reset is a jump of the frame the memory is kept in.
+  swept_.clear();
   place(robot, ground_z, true);
 }
 void GroundLayer::recenter(const Eigen::Vector3d& robot, double ground_z) {
@@ -329,7 +331,21 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       if (status != VoxelStatus::kOccupied && !standingGround()) {
         checked.observed = false;
         checked.dirty = false;
-        if (!refused(checked.verdict)) checked.verdict = GroundVerdict::kUnknown;
+        // Seen through from the body's height over the floor beside it to
+        // 0.3 m under it, here and a cell further out: a drop, not ground
+        // yet unseen. Unknown, it passed the footprint check, and a path
+        // ended with the body's front over a 5 m pit (SubT, 2026-10-22).
+        // Clear over the floor, and wider than a cell, as a lip is: cracks
+        // under a wall's foot and between floor tiles were drops too.
+        const auto seen_through = [&](const Eigen::Vector2d& at) {
+          return map_.getBoxStatus({at.x(), at.y(), reference + 0.3},
+                                   {resolution_ - 1e-6, resolution_ - 1e-6, 1.2},
+                                   true) == VoxelStatus::kFree;
+        };
+        if (checked.parent >= 0 && seen_through(xy) &&
+            seen_through(2 * xy - center(checked.parent)))
+          checked.verdict = GroundVerdict::kRefusedDrop;
+        else if (!refused(checked.verdict)) checked.verdict = GroundVerdict::kUnknown;
         planningCheckpoint();
         replaceColumn(i, checked);  // complete unknown; retry only after a change
         continue;
@@ -355,11 +371,18 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       }
       checked.dependency.extend(dependency(i, checked.ground_z));
       // Offset projection rays may find a rim beside an unseen hole. Only
-      // the column's own observed support can certify it as traversable.
+      // the column's own observed support can certify it as traversable,
+      // and ground is seen from above: the voxel over it is known free. A
+      // tunnel ceiling, unseen rock over it, became the floor of a SubT ramp
+      // 3 m over the real one, a step that refused the ramp (2026-10-22).
+      // The standing start's blind band is not seen yet either way.
       Eigen::Vector3d support;
+      const bool blind = standing_ && standing_->coversCell(xy, resolution_);
       if (!checked.standing &&
           (!projection.groundBelow({xy.x(), xy.y(), checked.ground_z + 1e-6}, support) ||
-           std::abs(support.z() - checked.ground_z) > 1e-6)) {
+           std::abs(support.z() - checked.ground_z) > 1e-6 ||
+           (!blind && map_.getVoxelStatus(support + Eigen::Vector3d(0, 0, resolution_)) !=
+                          VoxelStatus::kFree))) {
         checked.standing = standingGround();
         if (!checked.standing) {
           checked.observed = false;
@@ -401,12 +424,23 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         if (!admissible) verdict = GroundVerdict::kRefusedStepGrade;
       }
       const auto own_root = standingRoot(xy, checked.ground_z);
+      const Eigen::Vector3d body_band(resolution_ - 1e-6, resolution_ - 1e-6,
+                                      planning_.max_ground_height - planning_.max_step_height);
       for (const auto& direction : kDirections) {
         // Two native cells retain the certified step-AND-grade denominator;
         // serialization and diagonal pose spacing never substitute for it.
         Eigen::Vector3d end = ground;
         end.head<2>() += 2 * resolution_ *
             Eigen::Vector2d(direction[0], direction[1]).normalized();
+        // An obstacle that way, standing over a step, is refused on its own.
+        // Its rise refused the floor 0.4 m round every wall and rock, which
+        // the robot's footprint, kept off refused ground, paid again: a
+        // 1.45 m gap beside SubT rubble read 0.6 m (2026-10-23).
+        const Eigen::Vector3d band_centre(0, 0, planning_.max_step_height +
+                                                    body_band.z() / 2);
+        if (map_.getPathStatus(ground + band_centre, end + band_centre, body_band,
+                               false) == VoxelStatus::kOccupied)
+          continue;
         if (!projection.groundStepsAdmissible(
                 ground, end, checked.standing ? &own_root : nullptr)) {
           verdict = GroundVerdict::kRefusedStepGrade;
@@ -537,13 +571,13 @@ std::optional<double> GroundLayer::observedGroundHeight(
 }
 
 bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
-                               const Eigen::Vector2d& size) const {
+                               const Eigen::Vector2d& size, double drop_margin) const {
   if (columns_.empty() || !at.allFinite() || !std::isfinite(heading))
     return false;
   const Eigen::Vector2d u(std::cos(heading), std::sin(heading));
   const Eigen::Vector2d v(-u.y(), u.x());
   const Eigen::Vector2d half = size / 2;
-  const double reach = half.norm() + resolution_;
+  const double reach = half.norm() + drop_margin + resolution_;
   const auto cell = [&](double value, double origin, int count) {
     const int i = static_cast<int>(std::floor((value - origin) / resolution_));
     return std::clamp(i, 0, count - 1);
@@ -555,15 +589,19 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
   for (int y = y0; y <= y1; ++y) {
     for (int x = x0; x <= x1; ++x) {
       const int i = y * width_ + x;
-      if (!refused(columns_[i].verdict) || driven(center(i))) continue;
+      if (!refused(columns_[i].verdict) ||
+          (swept(center(i)) && columns_[i].verdict != GroundVerdict::kRefusedDrop))
+        continue;
       // Separating axes of the column's square and the footprint: only a
       // true overlap counts, not a shared edge.
+      const Eigen::Vector2d half_here = columns_[i].verdict == GroundVerdict::kRefusedDrop
+          ? Eigen::Vector2d(half.array() + drop_margin) : half;
       const Eigen::Vector2d d = center(i) - at;
       bool overlaps = true;
       for (const Eigen::Vector2d& axis :
            {Eigen::Vector2d(1, 0), Eigen::Vector2d(0, 1), u, v}) {
         const double footprint =
-            half.x() * std::abs(u.dot(axis)) + half.y() * std::abs(v.dot(axis));
+            half_here.x() * std::abs(u.dot(axis)) + half_here.y() * std::abs(v.dot(axis));
         const double square =
             resolution_ / 2 * (std::abs(axis.x()) + std::abs(axis.y()));
         if (std::abs(d.dot(axis)) >= footprint + square - 1e-9) {
@@ -581,7 +619,10 @@ GroundVerdict GroundLayer::verdict(const Eigen::Vector2d& p) const {
   const int i = index(p);
   if (i < 0) return GroundVerdict::kUnknown;
   // Pending stays pending: that is unfinished work, not a terrain opinion.
-  if (columns_[i].verdict != GroundVerdict::kPending && driven(p))
+  // Nor is unknown ground driven: a nose over a pit's lip marked the void
+  // under it, and the next path went on over the lip (2026-10-21 trials).
+  if (columns_[i].verdict != GroundVerdict::kPending &&
+      columns_[i].verdict != GroundVerdict::kUnknown && driven(p))
     return GroundVerdict::kAdmitted;
   return columns_[i].verdict;
 }
@@ -589,15 +630,26 @@ void GroundLayer::markDriven(const Eigen::Vector3d& at, double heading,
                              const Eigen::Vector2d& size) {
   if (!at.allFinite() || !std::isfinite(heading)) return;
   const Eigen::Vector2d u(std::cos(heading), std::sin(heading)), v(-u.y(), u.x());
+  // Floor only round the centre: the nose's cells marked as floor let a path
+  // run on 0.5-1 m over a pit's lip, and the robot backed in (2026-10-22).
+  const auto mark = [&](const Eigen::Vector2d& half, const auto& at_cell) {
+    for (double a = -half.x(); a <= half.x() + 1e-9; a += resolution_ / 2)
+      for (double b = -half.y(); b <= half.y() + 1e-9; b += resolution_ / 2)
+        at_cell(drivenKey(at.head<2>() + a * u + b * v));
+  };
+  mark(Eigen::Vector2d::Constant(resolution_), [&](const auto& key) {
+    driven_[key] = at.z() - planning_.max_ground_height;
+  });
   // A cell wider than the footprint: every column a footprint check here
   // would touch, the ones it only clips included.
-  const Eigen::Vector2d half = size / 2 + Eigen::Vector2d::Constant(resolution_);
-  for (double a = -half.x(); a <= half.x() + 1e-9; a += resolution_ / 2)
-    for (double b = -half.y(); b <= half.y() + 1e-9; b += resolution_ / 2)
-      driven_[drivenKey(at.head<2>() + a * u + b * v)] = at.z() - planning_.max_ground_height;
+  mark(size / 2 + Eigen::Vector2d::Constant(resolution_),
+       [&](const auto& key) { swept_.insert(key); });
 }
 bool GroundLayer::driven(const Eigen::Vector2d& p) const {
   return p.allFinite() && driven_.count(drivenKey(p)) != 0;
+}
+bool GroundLayer::swept(const Eigen::Vector2d& p) const {
+  return p.allFinite() && swept_.count(drivenKey(p)) != 0;
 }
 bool GroundLayer::drivenSegment(const Eigen::Vector2d& from, const Eigen::Vector2d& to) const {
   const int samples = std::max(1, static_cast<int>(std::ceil((to - from).norm() / resolution_)));
@@ -610,7 +662,8 @@ std::vector<int8_t> GroundLayer::occupancy() const {
   result.reserve(columns_.size());
   for (std::size_t i = 0; i < columns_.size(); ++i) {
     const auto& column = columns_[i];
-    result.push_back(column.verdict != GroundVerdict::kPending && driven(center(int(i))) ? 0 :
+    result.push_back(column.verdict != GroundVerdict::kPending &&
+                     column.verdict != GroundVerdict::kRefusedDrop && swept(center(int(i))) ? 0 :
                      refused(column.verdict) ? 100 :
                      column.verdict == GroundVerdict::kAdmitted ? 0 : -1);
   }

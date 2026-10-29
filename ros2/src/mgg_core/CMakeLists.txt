@@ -43,6 +43,7 @@ add_library(${PROJECT_NAME}
   src/local_route.cpp
   src/local_path.cpp
   src/local_planner.cpp
+  src/aerial_local_planner.cpp
   src/rolling_ground_search.cpp
   src/coverage_grid.cpp
   src/coverage_skeleton.cpp
@@ -86,6 +87,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_local_path ${PROJECT_NAME})
   ament_add_gtest(test_local_planner test/test_local_planner.cpp)
   target_link_libraries(test_local_planner ${PROJECT_NAME})
+  target_compile_definitions(test_local_planner PRIVATE
+    MGG_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
   ament_add_gtest(test_coverage_skeleton test/test_coverage_skeleton.cpp)
   target_link_libraries(test_coverage_skeleton ${PROJECT_NAME})
   ament_add_gtest(test_coverage_grid test/test_coverage_grid.cpp)
@@ -95,8 +98,6 @@ if(BUILD_TESTING)
   ament_add_gtest(test_recent_track test/test_recent_track.cpp)
   target_link_libraries(test_recent_track ${PROJECT_NAME})
 
-  ament_add_gtest(test_map_interface test/test_map_interface.cpp)
-  target_link_libraries(test_map_interface ${PROJECT_NAME})
   ament_add_gtest(test_graph test/test_graph.cpp)
   target_link_libraries(test_graph ${PROJECT_NAME})
   ament_add_gtest(test_sensor_params test/test_sensor_params.cpp)
@@ -111,6 +112,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_params ${PROJECT_NAME})
   ament_add_gtest(test_ground_layer test/test_ground_layer.cpp)
   target_link_libraries(test_ground_layer ${PROJECT_NAME})
+  target_compile_definitions(test_ground_layer PRIVATE
+    MGG_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
   ament_add_gtest(test_ground_projection test/test_ground_projection.cpp)
   target_link_libraries(test_ground_projection ${PROJECT_NAME})
   ament_add_gtest(test_footprint_plane test/test_footprint_plane.cpp)

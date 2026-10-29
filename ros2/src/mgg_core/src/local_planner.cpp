@@ -73,6 +73,11 @@ std::size_t hangingDepartureEnd(const std::vector<Eigen::Vector3d>& pts,
     if (groundObserved(ground, pts[k])) return k;
   return 0;
 }
+// A turn on the spot: two poses at one position, the second the new heading.
+bool turnOnSpot(const LocalPathPlan& path) {
+  return path.poses.size() == 2 &&
+         path.poses[0].head<3>() == path.poses[1].head<3>();
+}
 }  // namespace
 LocalPlanner::LocalPlanner(const MapInterface& map, const GroundLayer& layer,
                            CertificationCache& cache,
@@ -102,8 +107,6 @@ Eigen::AlignedBox3d LocalPlanner::dependency(const StateVec& a,
   auto box = edgeDependency(a.head<3>(), b.head<3>(), halos_);
   box.extend(turnRoomDependency(a.head<3>(), halos_));
   box.extend(turnRoomDependency(b.head<3>(), halos_));
-  box.extend(slopeDependency(a.head<3>(), halos_));
-  box.extend(slopeDependency(b.head<3>(), halos_));
   return box;
 }
 bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
@@ -135,42 +138,56 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
                       standing_ ? &*standing_ : nullptr,
                       StandingTurnBody::kWholeCellInDisk);
   });
-  auto slope = cache_.slope([&](const Eigen::Vector3d& p) {
-    return groundSlope(ground, p, robot_.size.head<2>().maxCoeff(), nullptr);
-  });
   const bool reversing = path.reverse.front();
   for (bool r : path.reverse)
     if (r != reversing) return refuse("mixed_direction");
-  PathTurnCheck turns(graph, robot_, room, slope, reversing,
+  if (turnOnSpot(path)) {
+    // Room to turn there, and the body clear and off refused terrain at
+    // both ends of the turn.
+    if (!room(path.poses.front())) return refuse("turn");
+    for (const auto& p : path.poses) {
+      if (!footprintOffRefusedTerrain(p.head<3>(), p[3]))
+        return refuse("footprint_on_refused_terrain");
+      auto at = path;
+      at.poses = {p};
+      at.reverse = {false};
+      if (!certify(at, zones)) return refuse("turn");
+    }
+    path.edge_dependencies.clear();
+    return true;
+  }
+  PathTurnCheck turns(graph, robot_, room, reversing,
                       [&](const StateVec& a, const StateVec& b) {
                         return turnTransitionClear(map_, robot_, a, b);
                       });
-  turns.setUnmeasuredSlope(standingSlope());
   // A path wholly over ground the robot has driven needs no terrain proof,
   // and backing along it needs no turning room either: it is the way it came.
   bool all_driven = path.poses.size() > 1;
   for (size_t i = 1; all_driven && i < path.poses.size(); ++i)
     all_driven = drivenEdgeClear(path.poses[i - 1], path.poses[i]);
-  // The ground robots drive either way round: a path may set off backwards
-  // as readily as forwards, so the first turn is measured from whichever
-  // end of the body already points along it.
+  // A robot that reverses drives either way round: a path may set off
+  // backwards as readily as forwards, so the first turn is measured from
+  // whichever end of the body already points along it. One that does not
+  // turns on the spot to face the path first.
   if (!(reversing && all_driven) &&
       !turns.admissible(points(path), path.poses.front()[3]) &&
-      !turns.admissible(points(path), path.poses.front()[3] + M_PI))
+      (!planning_.departure_reverse_allowed ||
+       !turns.admissible(points(path), path.poses.front()[3] + M_PI)))
     return refuse("turn");
   path.edge_dependencies.clear();
   if (path.poses.size() == 1) {
     if (layer_.pending(dependency(path.poses.front(), path.poses.front())))
-      return false;
+      return refuse("pending_map");
     OrientedBox body;
     body.heading = path.poses.front()[3];
     body.size = robot_.getPlanningSize();
     const Eigen::Vector3d center =
         path.poses.front().head<3>() + robot_.offsetForHeading(body.heading);
-    return layer_.verdict(path.poses.front().head<2>()) ==
-               GroundVerdict::kAdmitted &&
-           orientedBoxPathStatus(map_, center, center, body, true, nullptr) ==
-               VoxelStatus::kFree;
+    if (layer_.verdict(path.poses.front().head<2>()) != GroundVerdict::kAdmitted)
+      return refuse("pose_ground");
+    const VoxelStatus status = orientedBoxPathStatus(map_, center, center, body, true, nullptr);
+    if (status == VoxelStatus::kUnknown) return refuse("pose_body_unknown");
+    return status == VoxelStatus::kFree || refuse("pose_body_occupied");
   }
   // MGG is the single terrain authority: Nav2's costmap carries the layer's
   // refusals and checks the footprint against them (MPPI's CostCritic), so
@@ -213,7 +230,11 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
       if (!planning_.departure_reverse_allowed ||
           !reverseExitEdgeAdmissible(map_, ground, robot_, planning_, a, b))
         return refuse("reverse_edge");
-    } else if (!groundShortcutSegmentAdmissible(
+    } else if (!drivenEdgeClear(a, b) &&
+               // Driven ground is certified as the lattice admits it. Checked
+               // as new ground, a SubT tube's own track refused every path on
+               // through it (2026-10-26).
+               !groundShortcutSegmentAdmissible(
                    ctx, pts[i - 1], pts[i], true, i <= hanging_end,
                    i == 1 && hanging_end > 0 ? &pts.front() : nullptr,
                    i <= hanging_end ? &*standing_ : nullptr))
@@ -226,16 +247,27 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
 bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to) const {
   if (!layer_.drivenSegment(from.head<2>(), to.head<2>())) return false;
   const Eigen::Vector3d step = to.head<3>() - from.head<3>();
-  const Eigen::Vector3d offset =
-      robot_.offsetForHeading(std::atan2(step.y(), step.x()));
-  return map_.getOccupiedOnlyPathStatus(from.head<3>() + offset, to.head<3>() + offset,
-                                        robot_.getPlanningSize()) != VoxelStatus::kOccupied;
+  const double heading = std::atan2(step.y(), step.x());
+  // Only what now stands where the body was: a map cell straddling the
+  // outline of a body that drove through is not that. Rubble cells 0.2 m
+  // wide beside the track held a robot where it stood, every way back
+  // refused (2026-10-21 trials).
+  return map_.getOccupiedOnlyPathStatus(
+             from.head<3>() + robot_.physicalOffsetForHeading(heading),
+             to.head<3>() + robot_.physicalOffsetForHeading(heading),
+             bareBody()) != VoxelStatus::kOccupied;
+}
+Eigen::Vector3d LocalPlanner::bareBody() const {
+  Eigen::Vector3d body = robot_.physicalSize();
+  body.head<2>() -= Eigen::Vector2d::Constant(2 * map_.getResolution());
+  body.head<2>() = body.head<2>().cwiseMax(map_.getResolution());
+  return body;
 }
 bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
-                                              double heading) const {
+                                              double heading, double drop_margin) const {
   const Eigen::Vector3d body = position + robot_.offsetForHeading(heading);
   return !layer_.refusedUnder(body.head<2>(), heading,
-                              robot_.getPlanningSize().head<2>());
+                              robot_.getPlanningSize().head<2>(), drop_margin);
 }
 bool LocalPlanner::footprintsOffRefusedTerrain(
     const LocalPathPlan& path) const {
@@ -243,22 +275,43 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
   // The body's heading: the first pose's, then each segment's travel
   // (reversed when reversing). Turning on the spot sweeps those between.
   double heading = path.poses.front()[3];
-  if (!footprintOffRefusedTerrain(path.poses.front().head<3>(), heading))
+  // A robot already nearer a drop than the margin keeps the clearance it has:
+  // the margin is room for the follower, not a trap.
+  // ponytail: the lattice search still routes with no margin, so a route
+  // along a lip is refused here, not avoided; add it there if that stalls.
+  double margin = kDropMarginM;
+  while (margin > 0 &&
+         !footprintOffRefusedTerrain(path.poses.front().head<3>(), heading, margin))
+    margin -= map_.getResolution() / 2;
+  margin = std::max(0.0, margin);
+  if (!footprintOffRefusedTerrain(path.poses.front().head<3>(), heading, margin))
     return false;
+  // A robot that reverses sets off with whichever end of its body already
+  // points along the path, as the turn check measures it (certify): facing
+  // back down a SubT tube, the half turn on the spot this swept for a path
+  // on up it caught the tube's wall foot (2026-10-26).
+  double flip = 0.0;
+  bool first = true;
   for (size_t i = 1; i < path.poses.size(); ++i) {
     const Eigen::Vector3d a = path.poses[i - 1].head<3>();
     const Eigen::Vector3d step = path.poses[i].head<3>() - a;
     const double length = step.head<2>().norm();
     if (length < 1e-9) continue;
-    const double travel = std::atan2(step.y(), step.x()) +
-                          (i - 1 < path.reverse.size() && path.reverse[i - 1]
-                               ? M_PI
-                               : 0.0);
+    double travel = std::atan2(step.y(), step.x()) +
+                    (i - 1 < path.reverse.size() && path.reverse[i - 1]
+                         ? M_PI
+                         : 0.0);
+    if (first && planning_.departure_reverse_allowed &&
+        std::abs(std::remainder(travel + M_PI - heading, 2 * M_PI)) <
+            std::abs(std::remainder(travel - heading, 2 * M_PI)))
+      flip = M_PI;
+    first = false;
+    travel += flip;
     const double turn = std::remainder(travel - heading, 2 * M_PI);
     const int turns =
         static_cast<int>(std::ceil(std::abs(turn) / (M_PI / 12)));
     for (int k = 1; k <= turns; ++k)
-      if (!footprintOffRefusedTerrain(a, heading + turn * k / turns))
+      if (!footprintOffRefusedTerrain(a, heading + turn * k / turns, margin))
         return false;
     heading = travel;
     // At most a map cell apart along the segment.
@@ -266,18 +319,13 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
         1, static_cast<int>(std::ceil(length / map_.getResolution())));
     for (int k = 1; k <= samples; ++k)
       if (!footprintOffRefusedTerrain(a + step * (double(k) / samples),
-                                      heading))
+                                      heading, margin))
         return false;
   }
   return true;
 }
 bool LocalPlanner::hangingRoot(const StateVec& pose) const {
   return standing_ && standing_->covers(pose.head<2>());
-}
-SlopeFn LocalPlanner::standingSlope() const {
-  return [standing = standing_](const Eigen::Vector3d& p) {
-    return standing && standing->covers(p.head<2>()) ? 0.0 : kUnknownSlopeRad;
-  };
 }
 bool LocalPlanner::standingArrivalAdmissible(const StateVec& end,
                                              double tolerance) const {
@@ -361,9 +409,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     return result;
   }
   // At rest, reserve a driving horizon too: a margin-only commitment would
-  // leave the executor's braking fence permanently at zero speed.
+  // leave the executor's braking fence permanently at zero speed. Only a
+  // creeping one, though: v_max's (5 m at 1.5 m/s) refused every path through
+  // a gate or into a bend with less ground seen beyond it, and a robot that
+  // never moves never sees more. The fence caps speed to the commitment.
+  constexpr double kRestHorizonSpeedMps = 0.6;
   const double commit = commitmentLength(
-      std::max(std::abs(in.speed_mps), planning_.v_max), in.braking);
+      std::max(std::abs(in.speed_mps), std::min(planning_.v_max, kRestHorizonSpeedMps)),
+      in.braking);
   auto window = map_.windowBounds().value_or(
       Eigen::AlignedBox3d(in.pose.head<3>() - Eigen::Vector3d(8, 8, 3),
                           in.pose.head<3>() + Eigen::Vector3d(8, 8, 3)));
@@ -438,7 +491,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // Legacy's first-goal arrival protection: never stop in the disk.
     certify_refusal_ = "arrival_in_standing_disk";
     // Ground the robot has driven is a place it may stop.
-    if (path.poses.size() > 1 && !layer_.driven(path.poses.back().head<2>()) &&
+    if (path.poses.size() > 1 && !turnOnSpot(path) &&
+        !layer_.driven(path.poses.back().head<2>()) &&
         !standingArrivalAdmissible(path.poses.back(), in.goal_tolerance_m))
       return false;
     if (!timed_certify(path, in.no_go_zones)) return false;
@@ -448,7 +502,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // rechecks goal tolerance. Moving terminals still need stopping space.
     const bool stationary_terminal =
         path.reaches_goal && path.poses.size() == 1;
-    return stationary_terminal || speed <= 0 ||
+    return stationary_terminal || turnOnSpot(path) || speed <= 0 ||
            pathLength(path) + 1e-9 >= stopping;
   };
   // Publishes an admissible path.
@@ -459,7 +513,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     path.commit_length_m = std::min(length, commit);
     // Preserve the envelope, never silently shorten it to two seconds.
     // A cap lets subsequent cycles return to the nominal two-second horizon.
-    if (stationary_terminal)
+    if (stationary_terminal || turnOnSpot(path))
       result.speed_cap_mps = 0;
     else if (speed > 0 && stopping > 2 * speed)
       result.speed_cap_mps =
@@ -599,6 +653,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   Eigen::AlignedBox3d search_window = window;
   search_window.min().head<2>().array() += 0.6;
   search_window.max().head<2>().array() -= 0.6;
+  if (in.grid_resolution_m < GroundGridSearchOptions{}.resolution_m) {
+    const Eigen::Vector3d reach(4.0, 4.0, std::numeric_limits<double>::infinity());
+    search_window = search_window.intersection(
+        Eigen::AlignedBox3d(root.head<3>() - reach, root.head<3>() + reach));
+  }
   if (!search_window.contains(root.head<3>())) {
     result.reason = "splice root outside planning interior";
     return result;
@@ -612,9 +671,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
   }
   GroundGridSearch::Options options;
+  options.resolution_m = in.grid_resolution_m;
   options.deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(170));
   options.root_connection_radius_m = hanging_root
       ? std::max(0.6, standing_->radius) : 0.6;
+  // Off the grid, the robot's first step went to its nearest grid point and
+  // turned there, 96 degrees by the turn check, in a SubT tube (2026-10-26).
+  // From a prefix's end, a nudged cell a few cm nearer an aim behind it
+  // passed for progress and the robot went on past its way back.
+  options.nudge_root_edges = !hanging_root && prefix.poses.empty();
+  // Near the robot, where it drives next: it replans as it goes, and
+  // nudging the whole window cost most of the cycle (2026-10-26).
+  options.nudge_radius_m = 4.0;
   bool prefix_rejected_edge = false;
   const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                 bool root_edge) -> std::optional<double> {
@@ -646,6 +714,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     ExpandGraphReport edge_report;
     if (!localGridEdgeTraversable(ctx, from, to, root_edge, &edge_report)) {
+      bool named = false;
+      for (int i = 1; i < 8; ++i) {
+        profile.refused_edges[i] += edge_report.edge_status[i];
+        named |= edge_report.edge_status[i] != 0;
+      }
+      if (!named) ++profile.refused_edges[0];
       if (root_edge) {
         bool attributed = false;
         for (int i = 1; i < 8; ++i) {
@@ -719,13 +793,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
                       standing_ ? &*standing_ : nullptr,
                       StandingTurnBody::kWholeCellInDisk);
   });
-  auto slope = cache_.slope([&](const Eigen::Vector3d& p) {
-    return groundSlope(ground, p, robot_.size.head<2>().maxCoeff(), nullptr);
-  });
-  // PathTurnCheck uses the supplied map slope, not graph topology.
   GraphManager turn_context;
-  PathTurnCheck turns(turn_context, robot_, room, slope);
-  turns.setUnmeasuredSlope(standingSlope());
+  PathTurnCheck turns(turn_context, robot_, room);
   struct Candidate {
     int id;
     double gap, cost;
@@ -733,30 +802,66 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   std::vector<Candidate> candidates;
   // Exploration gain of standing at `p`: of 16 rays over the ground grid, the
   // ones that run off observed ground into unknown (or out of the window)
-  // before a refused column, ending kSeenM from everywhere this robot has
-  // been; near another robot's trail a ray counts kOthersGain.
+  // before a refused column. Unknown within kSeenM of a trail is not new: a
+  // ray passes through it, so holes and shadows where robots have been do
+  // not hide what lies beyond. A ray that only ever met unknown along
+  // another robot's trail counts kOthersGain: worth following, less than a
+  // way nobody has taken.
   // ponytail: a 2D count on the ground grid, not OmniPlanner's 3D voxel
   // rays; upgrade if overhead structure hides or fakes gain.
-  constexpr double kGainRangeM = 8.0, kSeenM = 4.0, kOthersGain = 0.3;
-  const auto gain = [&](const Eigen::Vector3d& p) {
+  // kSeenM: a robot's lidar has covered the ground this near its trail; a
+  // room is then done once robots have crossed it, corners included.
+  // kMinGain: a few rays are niches, shadows, or leaks through a wall's
+  // unmapped gaps beside ground already driven; chasing two or three kept a
+  // robot shuttling along a done corridor for 13 minutes, never handing over
+  // to a global target. A way on, seen from near it, spans more.
+  constexpr double kGainRangeM = 8.0, kSeenM = 6.0, kOthersGain = 0.3, kMinGain = 4.0;
+  // `fresh`, if given, counts the rays to ground nobody has been near.
+  const auto gain = [&](const Eigen::Vector3d& p, double* fresh = nullptr) {
     double rays = 0;
     const double step = map_.getResolution();
     for (int k = 0; k < 16; ++k) {
       const Eigen::Vector2d direction(std::cos(k * M_PI / 8), std::sin(k * M_PI / 8));
+      bool followed = false, open = true;
+      std::optional<Eigen::Vector2d> edge = p.head<2>();  // admitted ground just behind
       for (double r = step; r <= kGainRangeM; r += step) {
         const Eigen::Vector2d at = p.head<2>() + r * direction;
         const GroundVerdict verdict = layer_.verdict(at);
-        if (verdict == GroundVerdict::kAdmitted) continue;
-        if (verdict == GroundVerdict::kUnknown || verdict == GroundVerdict::kPending) {
-          const auto near = [&](const Eigen::Vector3d& seen) {
-            return (seen.head<2>() - at).norm() < kSeenM;
-          };
-          if (std::none_of(in.visited.begin(), in.visited.end(), near))
-            rays += std::any_of(in.visited_by_others.begin(), in.visited_by_others.end(), near)
-                ? kOthersGain : 1.0;
+        if (verdict == GroundVerdict::kAdmitted) {
+          edge = at;
+          continue;
         }
+        const auto last_ground = edge;
+        edge.reset();
+        open = false;
+        if (verdict != GroundVerdict::kUnknown && verdict != GroundVerdict::kPending) break;
+        // A wall has no ground verdict either, but the lidar saw it: unknown
+        // ground with something occupied at body height ends the ray.
+        if (map_.getBoxStatus(Eigen::Vector3d(at.x(), at.y(), p.z()),
+                              Eigen::Vector3d(step, step, robot_.size.z()), false) ==
+            VoxelStatus::kOccupied) break;
+        // Nor is a drop unexplored ground: where the ground ends, seen through
+        // with no floor within a step of it. A pit's lip drew robots to it,
+        // and over it (2026-10-21 trials).
+        const auto floor = last_ground ? layer_.observedGroundHeight(*last_ground) : std::nullopt;
+        if (floor && map_.getBoxStatus(Eigen::Vector3d(at.x(), at.y(), *floor - 0.1),
+                                       Eigen::Vector3d(step, step, 0.4), true) ==
+                         VoxelStatus::kFree) break;
+        const auto near = [&](const Eigen::Vector3d& seen) {
+          return (seen.head<2>() - at).norm() < kSeenM;
+        };
+        open = true;
+        if (std::any_of(in.visited.begin(), in.visited.end(), near)) continue;
+        if (std::any_of(in.visited_by_others.begin(), in.visited_by_others.end(), near)) {
+          followed = true;
+          continue;
+        }
+        rays += 1.0;
+        if (fresh) *fresh += 1.0;
+        followed = false;
         break;
       }
+      if (open && followed) rays += kOthersGain;
     }
     return rays;
   };
@@ -775,14 +880,25 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         !interior(window, node.state.head<3>())) continue;
     if (roam) {
       // Best first: gain, discounted by the drive there and by turning away
-      // from the way the robot faces (OmniPlanner's path length and
-      // direction penalties).
-      const double seen = gain(node.state.head<3>());
-      if (!(seen > 0)) continue;
+      // from the direction of travel (OmniPlanner's path length and
+      // direction penalties). A point more than 120 degrees off that
+      // direction is taken only when nothing onward has gain (its veto on
+      // sudden reversals), so the robot does not shuttle up and down a
+      // tunnel between two equal gains.
+      // A peer's trail lowers the gain but does not remove it.
+      double fresh = 0;
+      const double seen = gain(node.state.head<3>(), &fresh);
+      if (!(fresh >= kMinGain || (fresh == 0 && seen > 0))) continue;
       const Eigen::Vector2d to = node.state.head<2>() - root.head<2>();
-      const double turn = to.norm() < 1e-6 ? 0 : 1 - to.normalized().dot(
-          Eigen::Vector2d(std::cos(root[3]), std::sin(root[3])));
-      candidates.push_back({id, -seen * std::exp(-0.05 * node.distance - 0.5 * turn),
+      // A goal within a body length gains nothing over standing still; one
+      // at the root itself was reached by an out-and-back path that MPPI
+      // would not drive (2026-10-21 trials).
+      if (to.norm() < robot_.size.x()) continue;
+      const double along = travel_.norm() < 1e-6
+          ? 1.0 : to.normalized().dot(travel_.normalized());
+      const double reversal = along < -0.5 ? 1e6 : 0.0;
+      candidates.push_back({id, reversal - seen * std::exp(-0.05 * node.distance -
+                                                             0.5 * (1 - along)),
                             node.distance});
       continue;
     }
@@ -804,9 +920,10 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     for (const auto& state : route) route_points.push_back(state.head<3>());
     // Geometric Dijkstra does not decide whether heading-dependent turns
     // are safe. Retain the same map-based turn and final path certificates.
-    // Either end of the body may lead (see certify).
+    // Either end of the body may lead where it reverses (see certify).
     if (route.size() < 2 || (!turns.admissible(route_points, root[3]) &&
-                             !turns.admissible(route_points, root[3] + M_PI))) {
+                             (!planning_.departure_reverse_allowed ||
+                              !turns.admissible(route_points, root[3] + M_PI)))) {
       ++refusals.unrouted;
       continue;
     }
@@ -838,11 +955,29 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     if (publish(path)) {
       result.refusals = refusals;
+      if (roam) {
+        const auto& node = lattice.nodes[candidate.id];
+        result.explore_choice = {gain(node.state.head<3>()),
+                                 node.state.x() - root.x(), node.state.y() - root.y(),
+                                 double(candidates.size())};
+      }
       return result;
     }
     ++refusals.uncertified;
+    ++refusals.uncertified_by[*certify_refusal_ ? certify_refusal_ : "admission"];
   }
   result.refusals = refusals;
+  // Stopped with no way on, once more at the map's own resolution near the
+  // robot: 0.4 m cells and 45 degree steps missed a SubT tube bend's lane,
+  // 0.1 to 0.2 m wide, that 0.2 m cells follow (2026-10-26).
+  if (!roam && !prefix_rejected_edge && in.grid_resolution_m > map_.getResolution() + 1e-9 &&
+      std::abs(in.speed_mps) < kStoppedSpeedMps && !lattice.hit_limit &&
+      layer_.pendingCount() == 0 && Clock::now() < deadline) {
+    auto fine = in;
+    fine.grid_resolution_m = map_.getResolution();
+    auto retry = search(fine, deadline, profile);
+    if (retry.path) return retry;
+  }
   // Reverse is an escape to the first turn refuge, never a new reverse plan
   // through unexplored space. Validate all of it against today's map.
   // ponytail: only where the robot cannot turn. Backing out of any pocket
@@ -857,10 +992,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     for (const auto& p : back) {
       path.poses.push_back(p);
       path.reverse.push_back(true);
-      // A refuge counts once it is clear of where the robot stands now.
+      // A refuge counts once it is clear of where the robot stands now, the
+      // track's end too: a robot that had shuffled in place backed along a
+      // track that never left it, and arrived at once, over and over.
       if (path.poses.size() > 1 &&
-          ((room(p) && (p - in.pose).head<2>().norm() > robot_.size.x()) ||
-           &p == &back.back())) {
+          (p - in.pose).head<2>().norm() > robot_.size.x() &&
+          (room(p) || &p == &back.back())) {
         path.reaches_goal =
             target && (p.head<3>() - *target).norm() <= in.goal_tolerance_m;
         if (publish(path)) return result;
@@ -904,6 +1041,45 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     valid_start.reverse = {false};
     result.terminal_failure = timed_certify(valid_start, in.no_go_zones);
     result.blocked_cause = result.terminal_failure ? "terminal" : "start_uncertified";
+    // Stopped short of ground it has not seen, the robot turns to look at
+    // the nearest such ground on the goal's side, in sight over admitted
+    // ground: the lidar sees no floor within ~1.6 m, the camera from ~1 m
+    // but only ahead (SubT start gate, 2026-10-23). Facing it already, it
+    // has looked and stays blocked.
+    if (result.terminal_failure && std::abs(in.speed_mps) < kStoppedSpeedMps) {
+      const Eigen::Vector2d toward = goal->head<2>() - root.head<2>();
+      const double step = map_.getResolution();
+      double nearest = kLookRangeM;
+      std::optional<double> facing;
+      for (int k = 0; k < 64; ++k) {
+        const Eigen::Vector2d direction(std::cos(k * M_PI / 32), std::sin(k * M_PI / 32));
+        if (direction.dot(toward) <= 0) continue;
+        for (double r = step; r < nearest; r += step) {
+          const Eigen::Vector2d at = root.head<2>() + r * direction;
+          const auto verdict = layer_.verdict(at);
+          if (verdict == GroundVerdict::kAdmitted) continue;
+          // A wall, as gain() reads one: unknown ground, occupied at body height.
+          const bool wall =
+              map_.getBoxStatus(Eigen::Vector3d(at.x(), at.y(), root.z()),
+                                Eigen::Vector3d(step, step, robot_.size.z()),
+                                false) == VoxelStatus::kOccupied;
+          if (!wall && (verdict == GroundVerdict::kUnknown ||
+                        verdict == GroundVerdict::kRefusedDrop)) {
+            nearest = r;
+            facing = k * M_PI / 32;
+          }
+          break;
+        }
+      }
+      if (facing && std::abs(std::remainder(*facing - root[3], 2 * M_PI)) >
+                        kLookToleranceRad) {
+        auto look = identity;
+        look.poses = {root, root};
+        look.poses[1][3] = *facing;
+        look.reverse = {false, false};
+        if (publish(look)) return result;
+      }
+    }
   }
   result.status = LocalStatus::kBlocked;
   result.reason = result.checks_complete

@@ -8,8 +8,7 @@
 namespace mgg {
 
 bool viewpointClear(const MapInterface& map, const RobotParams& robot,
-                    const PlanningParams& planning, const StateVec& viewpoint,
-                    double slope) {
+                    const PlanningParams& planning, const StateVec& viewpoint) {
   // Lattice vertices carry a build-time yaw, not an arrival yaw. Ground
   // viewpoints use the reference-centred envelope covering every spin centre.
   // This is larger than turnClear's heading-aware chassis-centred circle.
@@ -25,10 +24,10 @@ bool viewpointClear(const MapInterface& map, const RobotParams& robot,
              std::max(0.0, planning.aerial_viewpoint_clearance_margin);
   }
   // Where it can turn, as roomToTurn has it: with the space it would turn
-  // in observed (item 7). Not on a measured slope, where it may not turn.
+  // in observed (item 7).
   StateVec unknown_arrival = viewpoint;
   unknown_arrival[3] = kUnknownTurnHeading;
-  if (robot.type == RobotType::kGroundRobot && !slopeExemptsTurnSpace(slope) &&
+  if (robot.type == RobotType::kGroundRobot &&
       !turnSpaceObserved(map, robot, planning, unknown_arrival)) {
     return false;
   }

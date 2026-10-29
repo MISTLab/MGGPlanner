@@ -178,6 +178,20 @@ TEST(NativeCoverage, UnsupportedObservedFreeHaloKeepsGroundFrontier) {
   ASSERT_TRUE(closed);
   EXPECT_EQ(evidence(*closed, CoverageLayer::kGround)->frontier_voxels, 0u);
 }
+TEST(NativeCoverage, GroundSeenThroughBelowTheFloorIsADropNotAFrontier) {
+  // Walls on three sides; on the fourth, air where the floor would go on.
+  const std::vector<Cell> walls{{1,1,-1},{1,1,1},{0,1,0},{1,0,0},{1,2,0}};
+  const auto edge = [&](std::vector<Cell> free) {
+    free.insert(free.begin(), Cell{1,1,0});
+    return NativeMolaGrid(1, walls, free, {}).coverageEvidence(
+        stamp(), Eigen::Isometry3d::Identity());
+  };
+  const auto unseen = edge({{2,1,0}});                    // Its floor not yet seen.
+  const auto drop = edge({{2,1,0},{2,1,-1},{2,1,-2}});    // Seen through: no floor.
+  ASSERT_TRUE(unseen); ASSERT_TRUE(drop);
+  EXPECT_EQ(evidence(*unseen, CoverageLayer::kGround)->frontier_voxels, 1u);
+  EXPECT_EQ(evidence(*drop, CoverageLayer::kGround)->frontier_voxels, 0u);
+}
 TEST(NativeCoverage, NeighborSupportAcrossCoverageBoundaryChangesOnlyGroundClassification) {
   std::vector<Cell> occupied{{3,1,-1},{3,1,1},{2,1,0},{3,0,0},{3,2,0},
       {4,1,1},{5,1,0},{4,0,0},{4,2,0}};

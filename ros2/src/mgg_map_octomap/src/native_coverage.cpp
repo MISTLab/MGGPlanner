@@ -176,8 +176,14 @@ std::optional<CoverageEvidence> NativeMolaGrid::coverageEvidence(
             [](const Cell& item, std::int64_t z) { return item.z < z; });
         has_support = found != end && found->z == neighbor.z && known_support[found - free_.begin()];
       }
-      hashValue(supported.hash, has_support ? 1 : 0);
-      supported.frontier |= !has_support;
+      // Seen through where its floor would be, and a voxel below: a drop, not
+      // unexplored ground. A pit's lip stayed a frontier for good, and drew
+      // robots to it and over it (2026-10-21 trials).
+      const bool drop = !has_support &&
+          status(Cell{neighbor.x, neighbor.y, supported.support_bucket}) == VoxelStatus::kFree &&
+          status(Cell{neighbor.x, neighbor.y, supported.support_bucket - 1}) == VoxelStatus::kFree;
+      hashValue(supported.hash, has_support ? 1 : drop ? 2 : 0);
+      supported.frontier |= !has_support && !drop;
     }
     if (!supported.frontier) continue;
     const Cell key{supported.cell->x, supported.cell->y, supported.support_bucket};

@@ -410,7 +410,11 @@ GridGraphResult buildGridGraph(GraphManager& graph, const StateVec& state,
                rep.status == ExpandGraphStatus::kErrorCollisionEdge) {
       retries.push_back({cell, i, j});
     }
-    return rep.edge_status[static_cast<int>(ProjectedEdgeStatus::kOccupied)] > 0;
+    // Refused by something solid: a wall, or a rock under the footprint
+    // (kFootprintPlane), which a nudge across may clear. Fixed, a rock field
+    // past the SubT x 162 pinch was never nudged around (2026-10-24).
+    return rep.edge_status[static_cast<int>(ProjectedEdgeStatus::kOccupied)] > 0 ||
+           rep.edge_status[static_cast<int>(ProjectedEdgeStatus::kFootprintPlane)] > 0;
   };
 
   // Precheck verdicts by where the body stands and how it is turned: the

@@ -843,7 +843,8 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
       [this]() { expandGlobalGraphTimerCallback(); }, callback_group_);
 
   setupCoverageAttempts();
-  if (objectiveRouteIsGuidance()) setupGuidance();
+  // A v2 drone flown by MGG's local planner takes its guidance too.
+  if (objectiveRouteIsGuidance() || droneExplorationV2()) setupGuidance();
   if (droneExplorationV2()) setupSelectorDriver();
 
   // The one way that choice bites: use_sim_time true with nothing publishing
@@ -2202,7 +2203,6 @@ void PlannerNode::applyLatestOdometryImpl() {
   const mgg::StateVec state = fromPoseMsg(msg->pose.pose);
   last_odometry_stamp_ns_ = stamp_ns;
   current_state_ = state;
-  current_tilt_ = tiltFromQuaternion(msg->pose.pose.orientation);
   if (!left_standing_start_) {
     if (!standing_start_xy_) standing_start_xy_ = state.head<2>();
     if ((state.head<2>() - *standing_start_xy_).norm() >= kStandingStartMoveM) {
@@ -3885,8 +3885,8 @@ bool PlannerNode::routeOverGlobalGraph(const mgg::StateVec goal,
   }
   if (!route.empty()) {
     const std::vector<mgg::Vertex*> before_turns = route;
-    turns_ok = applyRouteTurnRule(*global_graph_, /*slope_from_map=*/true,
-                                  path, route, "global route");
+    turns_ok = applyRouteTurnRule(*global_graph_, path, route,
+                                  "global route");
     // A turn-compliant detour must keep out of the zones too; the route it
     // replaced does. That route turns where it may not, as a fallback does,
     // and its first turn is judged below like a fallback's.
@@ -4034,8 +4034,8 @@ bool PlannerNode::routeOverLocalLattice(const mgg::StateVec& goal,
     return false;
   }
   std::vector<mgg::Vertex*>& route = local.route;
-  turns_ok = applyRouteTurnRule(*local_graph_, /*slope_from_map=*/false, {},
-                                route, "local lattice route");
+  turns_ok = applyRouteTurnRule(*local_graph_, {}, route,
+                                "local lattice route");
   for (const mgg::Vertex* v : route) path.push_back(v->state);
   if (!noGoAdmissible(path)) {
     path.clear();
@@ -4047,20 +4047,10 @@ bool PlannerNode::routeOverLocalLattice(const mgg::StateVec& goal,
 }
 
 mgg::PathOkFn PlannerNode::applyRouteTurnRule(
-    mgg::GraphManager& graph, bool slope_from_map,
-    const std::vector<mgg::StateVec>& lead_in,
+    mgg::GraphManager& graph, const std::vector<mgg::StateVec>& lead_in,
     std::vector<mgg::Vertex*>& route, const char* route_name) {
   if (robot_params_.type != mgg::RobotType::kGroundRobot || route.empty()) {
     return nullptr;
-  }
-  mgg::SlopeFn slope;
-  if (slope_from_map) {
-    // Over the robot's length, the radius terrainSlope fits a lattice over.
-    const double radius =
-        std::max(robot_params_.size.x(), robot_params_.size.y());
-    slope = [this, radius](const Eigen::Vector3d& position) {
-      return mgg::groundSlope(*ground_, position, radius, local_graph_.get());
-    };
   }
   const std::optional<mgg::StandingStart> standing = standingStart();
   const auto check = std::make_shared<mgg::PathTurnCheck>(
@@ -4069,16 +4059,12 @@ mgg::PathOkFn PlannerNode::applyRouteTurnRule(
         return mgg::roomToTurn(*map_, robot_params_, planning_params_, pose,
                                standing ? &*standing : nullptr);
       },
-      slope, false, [this](const auto& a, const auto& b) {
+      false, [this](const auto& a, const auto& b) {
         return mgg::turnTransitionClear(*map_, robot_params_, a, b);
       });
   const double start_heading = current_state_[3];
   std::vector<Eigen::Vector3d> lead_in_points;
   for (const mgg::StateVec& s : lead_in) lead_in_points.push_back(s.head<3>());
-  // Where the route starts is where the robot stands.
-  check->setRobotTilt(lead_in_points.empty() ? route.front()->state.head<3>()
-                                             : lead_in_points.front(),
-                      current_tilt_);
   const mgg::RouteTurnChoice choice = mgg::chooseTurnCompliantRoute(
       graph, *check, lead_in_points, start_heading, route,
       mgg::kMaxDetourSearchStates);
@@ -4086,14 +4072,14 @@ mgg::PathOkFn PlannerNode::applyRouteTurnRule(
   if (choice.detour) {
     RCLCPP_INFO(get_logger(),
                 "%s to (%.2f, %.2f, %.2f) goes the long way round: the "
-                "shortest turns on a slope or without room (%d search "
+                "shortest turns without room (%d search "
                 "states)",
                 route_name, end.x(), end.y(), end.z(),
                 choice.states_expanded);
   } else if (choice.fallback) {
     ++route_sharp_turn_fallbacks_;
     RCLCPP_WARN(get_logger(),
-                "%s to (%.2f, %.2f, %.2f) turns sharply on a slope or "
+                "%s to (%.2f, %.2f, %.2f) turns sharply "
                 "without room to turn: no route turns only where it may; "
                 "route search %s in %d states (%d such routes so far)",
                 route_name, end.x(), end.y(), end.z(),
@@ -4910,7 +4896,11 @@ void PlannerNode::onObjectiveRequestImpl(
     response->reason = leg.reason;
     return;
   }
-  if (objectiveRouteIsGuidance() && coverage_) {
+  // A drone navigates as a ground robot does, over guidance, but along its
+  // own flown skeleton: the fleet's trails are 2-D, at no height it can fly.
+  const bool aerial_navigate = droneExplorationV2() &&
+      request->objective == Service::Request::NAVIGATE;
+  if ((objectiveRouteIsGuidance() || aerial_navigate) && coverage_) {
     if (request->objective != Service::Request::NAVIGATE &&
         request->objective != Service::Request::RETURN_HOME) {
       response->status = Service::Response::UNSUPPORTED_OBJECTIVE;
@@ -4927,13 +4917,44 @@ void PlannerNode::onObjectiveRequestImpl(
     refreshCoverageSkeleton();
     std::vector<geometry_msgs::msg::Point> guidance;
     // Navigate anywhere any robot has been; home keeps its anchored route.
-    if (!(request->objective == Service::Request::NAVIGATE &&
+    if (!(request->objective == Service::Request::NAVIGATE && !aerial_navigate &&
           coverageTrailRoute(goal, guidance)) &&
         !coverageObjectiveRoute(goal, guidance,
-        request->objective == Service::Request::RETURN_HOME)) {
+        request->objective == Service::Request::RETURN_HOME) &&
+        // Home without an anchored skeleton route: back along its own trail.
+        !(request->objective == Service::Request::RETURN_HOME &&
+          coverageTrailRoute(Eigen::Vector3d::Constant(
+              std::numeric_limits<double>::quiet_NaN()), guidance))) {
       response->status = Service::Response::BLOCKED;
       response->reason = "anchored skeleton/home guidance unavailable";
       return;
+    }
+    if (aerial_navigate) {
+      // The route starts at the last portal the drone passed, its take-off
+      // pad at first, and EGO would fly back down to it: fly on from the
+      // end of the route segment nearest the drone.
+      const Eigen::Vector3d at = current_state_.head<3>();
+      std::size_t from = 0;
+      double nearest = std::numeric_limits<double>::infinity();
+      for (std::size_t i = 0; i + 1 < guidance.size(); ++i) {
+        const Eigen::Vector3d a(guidance[i].x, guidance[i].y, guidance[i].z);
+        const Eigen::Vector3d ab =
+            Eigen::Vector3d(guidance[i + 1].x, guidance[i + 1].y, guidance[i + 1].z) - a;
+        const double t = ab.squaredNorm() < 1e-12
+            ? 0.0 : std::clamp((at - a).dot(ab) / ab.squaredNorm(), 0.0, 1.0);
+        const double distance = (a + t * ab - at).norm();
+        if (distance < nearest) { nearest = distance; from = i + 1; }
+      }
+      guidance.erase(guidance.begin(), guidance.begin() + from);
+      // EGO flies the guidance as given; nothing after this keeps it out of
+      // a no-go zone.
+      std::vector<Eigen::Vector3d> points{at};
+      for (const auto& point : guidance) points.emplace_back(point.x, point.y, point.z);
+      if (!no_go_.pathAdmissible(points)) {
+        response->status = Service::Response::BLOCKED;
+        response->reason = "the route enters a no-go zone";
+        return;
+      }
     }
     for (const auto& point : guidance) {
       geometry_msgs::msg::Pose pose;
@@ -4942,7 +4963,9 @@ void PlannerNode::onObjectiveRequestImpl(
       response->path.push_back(pose);
     }
     response->status = Service::Response::SUCCEEDED;
-    response->reason = "anchored skeleton guidance; rolling local planner certifies motion";
+    response->reason = aerial_navigate
+        ? "anchored skeleton guidance; EGO owns the motion"
+        : "anchored skeleton guidance; rolling local planner certifies motion";
     return;
   }
   mgg::StateVec goal;

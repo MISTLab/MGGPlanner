@@ -39,7 +39,8 @@ namespace mgg {
 struct RollingWindowParams {
   Eigen::Vector3d window_size_m{16, 16, 6};
   /// Drones set this: the window then recentres in z on the vehicle. Ground
-  /// robots leave it unset, and the window's z stays put until reset().
+  /// robots leave it unset, and the window's z follows only once the robot
+  /// is a metre off its centre.
   bool follow_vertical = false;
   double resolution = 0.2;
 };
@@ -51,6 +52,7 @@ class RollingVoxelMap : public MapInterface {
   explicit RollingVoxelMap(const RollingWindowParams& params);
 
   /// Recentres on `robot`, then integrates rays from `origin` to each point.
+  /// A ray passing over the measured surface in an occupied voxel leaves it.
   MapChange insertScan(const std::vector<Eigen::Vector3d>& points,
                        const Eigen::Vector3d& origin,
                        const Eigen::Vector3d& robot);
@@ -99,6 +101,11 @@ class RollingVoxelMap : public MapInterface {
   VoxelStatus getBoxStatus(const Eigen::Vector3d& center,
                            const Eigen::Vector3d& size,
                            bool stop_at_unknown_voxel) const override;
+  /// As the column box query, but an occupied voxel counts only where the
+  /// XY bounds of its returns meet `footprint`.
+  VoxelStatus getStaticCellStatus(const Eigen::Vector3d& center, double height,
+                                  bool stop_at_unknown_voxel, bool strict,
+                                  const Eigen::AlignedBox2d& footprint) const override;
   VoxelStatus getPathStatus(const Eigen::Vector3d& start,
                             const Eigen::Vector3d& end,
                             const Eigen::Vector3d& box_size,
@@ -154,7 +161,8 @@ class RollingVoxelMap : public MapInterface {
   void clearCell(std::size_t slot);
   Eigen::AlignedBox3d windowAt(const VoxelKey& origin) const;
   VoxelStatus box(const Eigen::Vector3d& center, const Eigen::Vector3d& size,
-                  bool stop_at_unknown) const;
+                  bool stop_at_unknown,
+                  const Eigen::AlignedBox2d* footprint = nullptr) const;
   template <class F>
   bool walk(const Eigen::Vector3d& a, const Eigen::Vector3d& b, F visit) const;
 
@@ -172,6 +180,15 @@ class RollingVoxelMap : public MapInterface {
   /// with occupancy, reset, and scrolling; height changes invalidate users.
   std::vector<double> surface_max_z_;
   std::vector<double> scan_surface_max_z_;
+  /// XY bounds of the returns while this voxel remains occupied, in eighths
+  /// of a voxel rounded outward from its min corner: min x, max x, min y,
+  /// max y; of all its returns, then of those in its upper half (a round
+  /// tube's wall slopes through a voxel; a body starting above its middle
+  /// meets only the upper ones). kNoReturns when none. Cleared and reported
+  /// as surface_max_z_.
+  using ReturnBounds = std::array<std::uint8_t, 8>;
+  std::vector<ReturnBounds> return_xy_;
+  std::vector<ReturnBounds> scan_return_xy_;
   /// Per-scan scratch: 0 untouched, 1 miss, 2 hit; reset after each scan.
   std::vector<std::uint8_t> scan_mark_;
   std::vector<std::pair<std::size_t, VoxelKey>> scan_touched_;

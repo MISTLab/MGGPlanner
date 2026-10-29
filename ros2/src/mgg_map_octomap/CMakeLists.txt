@@ -45,9 +45,6 @@ ament_export_include_directories(include)
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  # A diagnostic, not a test: builds the lattice against a real product.
-  add_executable(lattice_probe test/lattice_probe.cpp)
-  target_link_libraries(lattice_probe ${PROJECT_NAME})
   # The navigation benchmark on a real planning product (nav_bench.cpp).
   add_executable(mgg_nav_bench test/nav_bench.cpp)
   target_link_libraries(mgg_nav_bench ${PROJECT_NAME})

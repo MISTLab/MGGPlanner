@@ -143,6 +143,11 @@ void DroneSelector::setExclusions(const NoGoZones& scouting,
 
 void DroneSelector::resetSession() {
   empty_cycles_ = 0;
+  // A new session follows a stop or a blocked exploration: a commitment it
+  // drops was not reached, and no viewpoint near it is offered again (run
+  // fleet10: 37 blocked retries, all to one spot EGO could not reach; a
+  // retired cluster's neighbours kept proposing the same viewpoint).
+  if (commitment_) unreached_.push_back(commitment_->view.state.head<3>());
   commitment_.reset();
   if (retired_.empty()) return;
   retired_.clear();
@@ -496,7 +501,11 @@ const DroneSelector::Candidate* DroneSelector::best(
   // Gain per travel time favours the nearest viewpoint, and a chain of 1-3 m
   // goals keeps the drone braking and accelerating. Prefer a goal at least
   // min_goal_distance_m away; nearer ones only when there is none.
-  for (const double nearest : {params_.min_goal_distance_m, 0.0}) {
+  // Then, among those: one where no robot has been (preferred_) before one
+  // along a trail, so the drone does not fly back over explored ground
+  // while anything new is in reach.
+  for (const bool fresh : {true, false}) for (const double nearest : {params_.min_goal_distance_m, 0.0}) {
+    if (fresh && !preferred_) continue;
     const Candidate* top = nullptr;
     double top_score = 0.0;
     for (const auto& [id, entry] : entries_) {
@@ -504,6 +513,8 @@ const DroneSelector::Candidate* DroneSelector::best(
         if (!c.gain.complete() || c.gain.visible() <= 0) continue;
         const Eigen::Vector3d position = c.view.state.head<3>();
         if (eligible_ && !eligible_(position)) continue;
+        if (excluded(position)) continue;
+        if (fresh && !preferred_(position)) continue;
         if (outgoing && (position - *outgoing).norm() <= params_.retire_radius_m)
           continue;
         if (dependsOnPending(c.view.dependency)) continue;
@@ -534,6 +545,8 @@ bool DroneSelector::dependsOnPending(
 }
 
 bool DroneSelector::excluded(const Eigen::Vector3d& position) const {
+  for (const Eigen::Vector3d& at : unreached_)
+    if ((position - at).norm() < kUnreachedRadiusM) return true;
   return scouting_.inside(position) || no_go_.inside(position);
 }
 
@@ -597,12 +610,6 @@ SelectorReport DroneSelector::report(const MapInterface& map,
     r.reason = "no_frontier";
   }
   return r;
-}
-
-bool droneDone(std::optional<int> aerial, std::optional<int> scouting,
-               int empty_cycles, bool pending) {
-  return aerial && *aerial == 0 && scouting && *scouting == 0 &&
-         empty_cycles >= kDroneDoneEmptyCycles && !pending;
 }
 
 }  // namespace mgg

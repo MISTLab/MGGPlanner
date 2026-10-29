@@ -38,14 +38,8 @@
 
 namespace mgg {
 
-/// A turn sharper than this is a sharp turn, radians (45 degrees)...
+/// A turn sharper than this is a sharp turn, radians (45 degrees).
 constexpr double kSharpTurnRad = 0.7853981633974483;
-/// ...and a sharp turn is not made where the ground slopes more than this,
-/// radians (8 degrees).
-constexpr double kLevelGroundSlopeRad = 0.13962634015954636;
-/// The slope of ground that cannot be measured, radians (90 degrees): steep,
-/// so no sharp turn is made where it is unknown.
-constexpr double kUnknownSlopeRad = 1.5707963267948966;
 
 /// Heading change at each of `points`, radians in [0, pi]. The heading into
 /// a point is the direction from the first point at least `window` metres
@@ -57,25 +51,6 @@ constexpr double kUnknownSlopeRad = 1.5707963267948966;
 /// several vertices as the one turn the robot makes.
 std::vector<double> pathTurns(const std::vector<Eigen::Vector3d>& points,
                               double start_heading, double window);
-
-/// Slope of the ground under `vertex`, radians: a plane fitted by least
-/// squares to it and every vertex of `graph` within `radius` that has ground
-/// beneath it (not is_hanging). Every vertex rides the same height above
-/// its ground, so the plane has the ground's slope. kUnknownSlopeRad when
-/// fewer than three of them span a plane: a sparse lattice, or one in a
-/// line, says nothing about the slope across it.
-double terrainSlope(GraphManager& graph, const Vertex& vertex, double radius);
-
-/// Slope of the ground around `position`, radians, measured from the map
-/// rather than from graph vertices: a plane fitted by least squares to the
-/// ground straight below `position` and below eight points on a circle of
-/// `radius` round it. kUnknownSlopeRad when fewer than three ground points
-/// are found or they do not span a plane. For a route over the global
-/// graph, whose vertices lie a metre apart along the tracks the robots
-/// drove and so seldom span a plane within a robot's length.
-double groundSlope(const GroundProjection& ground,
-                   const Eigen::Vector3d& position, double radius,
-                   GraphManager* lattice = nullptr);
 
 /// `state[3]` is chassis yaw; nonfinite means unknown arrival yaw and uses
 /// half-diagonal + physical XY offset about the reference instead.
@@ -155,9 +130,6 @@ bool turnTransitionClear(const MapInterface& map, const RobotParams& robot,
 /// PathTurnCheck::sharpTurnAllowedAt.
 using SharpTurnAllowedFn = std::function<bool(const Vertex&)>;
 
-/// The slope of the ground at a position, radians, e.g. groundSlope.
-using SlopeFn = std::function<double(const Eigen::Vector3d&)>;
-
 /// Routes from a start vertex, found by findTurnCompliantRoutes.
 struct TurnCompliantRoutes {
   struct Route {
@@ -198,19 +170,15 @@ TurnCompliantRoutes findTurnCompliantRoutes(
     int start_id = 0);
 
 /// The check selectBestPath applies to a ground robot's candidate paths
-/// through `graph`: a sharp turn (kSharpTurnRad) is refused where the
-/// terrain slopes more than kLevelGroundSlopeRad, and, with `room_to_turn`,
-/// where the robot has no room to turn in place. The first vertex is where
+/// through `graph`: with `room_to_turn`, a sharp turn (kSharpTurnRad) is
+/// refused where the robot has no room to turn in place. The first vertex is where
 /// the robot stands: a path that sets off sharply away from its heading
 /// needs room there too. Turns are measured over the robot's length, the
-/// larger of RobotParams::size x and y, and the terrain slope is fitted over
-/// the same radius (terrainSlope), or given by `slope`. Slope and room are
-/// found once per position.
+/// larger of RobotParams::size x and y. Room is found once per position.
 class PathTurnCheck {
  public:
   PathTurnCheck(GraphManager& graph, const RobotParams& robot,
-                TurnRoomFn room_to_turn = nullptr, SlopeFn slope = nullptr,
-                bool reverse = false, TurnTransitionFn transition = nullptr);
+                TurnRoomFn room_to_turn = nullptr, bool reverse = false, TurnTransitionFn transition = nullptr);
 
   /// The distance over which turns are measured, the robot's length.
   double window() const { return window_; }
@@ -226,55 +194,19 @@ class PathTurnCheck {
   bool admissible(const std::vector<Eigen::Vector3d>& points,
                   double start_heading);
 
-  /// Whether a sharp turn may be made at `position`: the ground is level
-  /// there and, with `room_to_turn`, the robot has room to turn.
+  /// Whether a sharp turn may be made at `position`: with `room_to_turn`,
+  /// the robot has room to turn.
   bool sharpTurnAllowedAt(const Eigen::Vector3d& position);
 
-  /// The slope of the ground at `position`, radians, as the check takes
-  /// it: from `slope`, or fitted over the graph (terrainSlope), found once
-  /// per position.
-  double slopeAt(const Eigen::Vector3d& position);
-
-  /// The robot stands at `position`, tilted `tilt` radians from level (the
-  /// roll and pitch of its odometry). Where the slope there cannot be
-  /// measured (kUnknownSlopeRad) and `tilt` is below kLevelGroundSlopeRad,
-  /// `tilt` is its slope: the robot rests on that ground. In run 6 the
-  /// lattice had no vertex with ground within a robot's length of robot_3
-  /// and robot_1 at their starts, and every path turning there was refused
-  /// as on a slope. Elsewhere an unknown slope stays steep. Call before the
-  /// first check.
-  void setRobotTilt(const Eigen::Vector3d& position, double tilt);
-
-  /// Where the graph cannot measure the slope (kUnknownSlopeRad), and the
-  /// robot's tilt does not stand for it, the slope is `unmeasured` there,
-  /// e.g. the map's groundSlope. The outward lattice holds one vertex per
-  /// position, and round some ends too few to fit the ground: such an end
-  /// read as unmeasured rather than on a slope, and the fallback for no end
-  /// clear sent it with no way back (the original sparse-slope scene).
-  /// Call before the first check.
-  void setUnmeasuredSlope(SlopeFn unmeasured) {
-    unmeasured_ = std::move(unmeasured);
-  }
-
-  /// Candidate paths refused for a sharp turn on a slope, and for one
-  /// without room to turn.
-  int refused_on_slope = 0;
+  /// Candidate paths refused for a sharp turn without room to turn.
   int refused_without_room = 0;
-  struct RefusedCorner {
-    Eigen::Vector3d position;
-    double turn = 0.0;
-    double slope = 0.0;
-    bool on_slope = false;
-  };
-  /// First refused corner in candidate evaluation order, not search probes.
-  std::optional<RefusedCorner> first_refused_corner;
 
  private:
-  enum class Refusal { kNone, kSlope, kRoom };
+  enum class Refusal { kNone, kRoom };
   using PositionKey = std::array<long long, 3>;
 
   Refusal firstRefusal(const std::vector<Eigen::Vector3d>& points,
-                       double start_heading, bool record = false);
+                       double start_heading);
   bool roomAt(const Eigen::Vector3d& position, double heading = kUnknownTurnHeading);
 
   GraphManager& graph_;
@@ -282,10 +214,6 @@ class PathTurnCheck {
   TurnRoomFn room_to_turn_;
   bool reverse_ = false;
   TurnTransitionFn transition_;
-  SlopeFn slope_;
-  SlopeFn unmeasured_;
-  std::map<PositionKey, double> slope_at_;
-  std::optional<std::pair<PositionKey, double>> robot_tilt_;
   std::map<std::pair<PositionKey, long long>, bool> room_at_;
 };
 

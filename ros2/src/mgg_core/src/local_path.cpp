@@ -82,6 +82,16 @@ bool extensionCrossesPrefix(const LocalPathPlan& prefix,
   while (last_edge > 0 &&
          (prefix.poses[last_edge] - prefix.poses[last_edge - 1]).head<2>().squaredNorm()
              <= epsilon * epsilon) --last_edge;
+  // Turning back at the prefix end leaves a cusp just ahead of the robot, which
+  // MPPI held still short of until its progress timeout (2026-10-21 trials).
+  // Refused, the robot brakes to its commitment's end and starts afresh there.
+  // Within a lattice edge (0.6 m) of the end, an edge turning back is that
+  // cusp too: a lattice cell nudged across ran one back beside the prefix.
+  constexpr double kCuspRadiusM = 0.6;
+  if (last_edge > 0 &&
+      (a - prefix.poses.back().head<2>()).norm() <= kCuspRadiusM + epsilon &&
+      step.dot((prefix.poses[last_edge] - prefix.poses[last_edge - 1]).head<2>()) < 0)
+    return true;
   for (size_t i = 1; i <= last_edge; ++i) {
     const Eigen::Vector2d p = prefix.poses[i - 1].head<2>();
     const Eigen::Vector2d side = (prefix.poses[i] - prefix.poses[i - 1]).head<2>();

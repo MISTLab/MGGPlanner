@@ -249,51 +249,36 @@ class VoxelTerrain : public MapInterface {
   void setRobotRadius(double) override {}
 };
 
-TEST(CertificationCache, FloorBelowPoseWithdrawsSlope) {
+TEST(CertificationCache, FloorBelowPoseWithdrawsTurnRoom) {
   const Scene scene;
   Tops tops = flatFloor();
-  auto map = std::make_unique<mgg_test::TerrainFixture>(kResolution, tops);
-  auto ground = std::make_unique<GroundProjection>(*map, scene.planning);
-  CertificationCache cache(scene.halos(*map));
+  const mgg_test::TerrainFixture map(kResolution, tops);
+  CertificationCache cache(scene.halos(map));
 
   int calls = 0;
-  const double radius = std::max(scene.robot.size.x(), scene.robot.size.y());
-  const SlopeFn slope = cache.slope([&](const Eigen::Vector3d& at) {
-    ++calls;
-    return groundSlope(*ground, at, radius, nullptr);
-  });
   bool turn_room = true;  // what the map would say now
-  const TurnRoomFn room =
-      cache.turnRoom([&](const StateVec&) { return turn_room; });
-
-  const Eigen::Vector3d pose(0.1, 0.1, 0.5);
-  const StateVec state(pose.x(), pose.y(), pose.z(), 0.0);
-  EXPECT_NEAR(slope(pose), 0.0, 1e-9);
-  EXPECT_NEAR(slope(pose), 0.0, 1e-9);
+  const TurnRoomFn room = cache.turnRoom([&](const StateVec&) {
+    ++calls;
+    return turn_room;
+  });
+  const StateVec state(0.1, 0.1, 0.5, 0.0);
+  ASSERT_TRUE(room(state));
   ASSERT_TRUE(room(state));
   ASSERT_EQ(calls, 1);
 
-  // A change far from the pose keeps both.
+  // A change far from the pose keeps it.
   Tops far_tops = tops;
   cache.withdraw(columnEdit(far_tops, 12, 12, 0.4, 1));
-  slope(pose);
+  room(state);
   ASSERT_EQ(calls, 1);
 
   // The floor under the pose drops, half a metre below its own voxel.
   const MapChange floor = columnEdit(tops, 0, 0, -0.2, 2);
-  ASSERT_FALSE(floor.boxes[0].contains(pose));
-  ground.reset();
-  map = std::make_unique<mgg_test::TerrainFixture>(kResolution, tops);
-  ground = std::make_unique<GroundProjection>(*map, scene.planning);
+  ASSERT_FALSE(floor.boxes[0].contains(state.head<3>()));
   cache.withdraw(floor);
   turn_room = false;
-
-  slope(pose);
-  slope(pose);
-  const int calls_after_floor_change = calls;
-  const bool old_admission_available = room(state);
-  EXPECT_EQ(calls_after_floor_change, 2);
-  EXPECT_FALSE(old_admission_available);
+  EXPECT_FALSE(room(state));
+  EXPECT_EQ(calls, 2);
 }
 
 TEST(CertificationCache, HaloNotOnlyCells) {

@@ -1,19 +1,17 @@
 // Vertex, edge and bookkeeping types for the exploration graphs.
 //
-// Ported from planner_common/graph_base.h. Three things are deliberately left
+// Ported from planner_common/graph_base.h. Two things are deliberately left
 // behind at the ROS boundary:
 //
-//   * BoundingBoxType's geometry_msgs::Point overloads. Message conversion
-//     belongs in mgg_ros.
 //   * The ros::serialization::Serializer specialisations used by the
-//     save-graph and load-graph services. Same reason.
+//     save-graph and load-graph services. Message conversion belongs in
+//     mgg_ros.
 //   * SemanticClass, which was a *message type* used purely for three
 //     integer constants. It is a plain enum here.
 //
 // Every member is initialised. The ROS 1 originals left several undefined:
 // Vertex::robot_id was never set by the constructor even though it keys the
-// multi-robot graph merge, and BoundingBoxType's four vectors were undefined
-// until setDefault() happened to be called.
+// multi-robot graph merge.
 
 #ifndef MGG_CORE_GRAPH_BASE_H_
 #define MGG_CORE_GRAPH_BASE_H_
@@ -76,43 +74,6 @@ struct VolumetricGain {
   std::vector<std::size_t> unseen_voxel_hash_keys;
 
   void reset() { *this = VolumetricGain(); }
-};
-
-/// An axis-aligned box that can be reset to a remembered default.
-class BoundingBoxType {
- public:
-  void setDefault(const Eigen::Vector3d& v_min, const Eigen::Vector3d& v_max) {
-    min_val_default_ = v_min;
-    max_val_default_ = v_max;
-    min_val_ = v_min;
-    max_val_ = v_max;
-  }
-
-  void reset() {
-    min_val_ = min_val_default_;
-    max_val_ = max_val_default_;
-  }
-
-  void set(const Eigen::Vector3d& v_min, const Eigen::Vector3d& v_max) {
-    min_val_ = v_min;
-    max_val_ = v_max;
-  }
-
-  void get(Eigen::Vector3d& v_min, Eigen::Vector3d& v_max) const {
-    v_min = min_val_;
-    v_max = max_val_;
-  }
-
-  const Eigen::Vector3d& min() const { return min_val_; }
-  const Eigen::Vector3d& max() const { return max_val_; }
-
- private:
-  // Initialised, unlike the ROS 1 version where reset() before setDefault()
-  // copied undefined memory.
-  Eigen::Vector3d min_val_ = Eigen::Vector3d::Zero();
-  Eigen::Vector3d max_val_ = Eigen::Vector3d::Zero();
-  Eigen::Vector3d min_val_default_ = Eigen::Vector3d::Zero();
-  Eigen::Vector3d max_val_default_ = Eigen::Vector3d::Zero();
 };
 
 struct Vertex {
@@ -207,28 +168,6 @@ struct RandomSamplingParams {
   int num_paths_to_target_max = 5;
   double num_loops_cutoff = 2000;
   double num_loops_max = 100000;
-};
-
-/// Per-planning-cycle timings. The ROS 1 version logged through ROS_INFO;
-/// here it formats a string and leaves logging to the caller.
-struct SampleStatistic {
-  StateVec current_state = StateVec::Zero();
-  int num_vertices_fail = 0;
-  int num_edges_fail = 0;
-  /// States sampled in free space but rejected because every edge collided.
-  std::vector<std::vector<double>> edges_fail;
-  double build_graph_time = 0.0;
-  double compute_exp_gain_time = 0.0;
-  double shortest_path_time = 0.0;
-  double evaluate_graph_time = 0.0;
-  double total_time = 0.0;
-
-  void init(const StateVec& state) { current_state = state; }
-
-  double totalTime() const {
-    return build_graph_time + compute_exp_gain_time + shortest_path_time +
-           evaluate_graph_time;
-  }
 };
 
 }  // namespace mgg

@@ -68,7 +68,8 @@ TEST(LocalPath, PrefixIntersectionIncludesVerticesAndOverlap) {
   EXPECT_FALSE(edge(1, 1, 1, 2));
   EXPECT_FALSE(edge(1, 1, 2, 1));
   EXPECT_FALSE(edge(-.1, 1, -.1, -1));
-  EXPECT_FALSE(edge(1.1, 1, 1.1, -1));
+  EXPECT_TRUE(edge(1.1, 1, 1.1, -1));  // Back beside it from its end: a cusp.
+  EXPECT_FALSE(edge(1.7, 1, 1.7, -1));
   EXPECT_FALSE(edge(-1, -.1, 2, -.1));
 }
 
@@ -94,4 +95,6 @@ TEST(LocalPath, TrailingDuplicatePrefixPoseStillAllowsDeparture) {
   EXPECT_FALSE(extensionCrossesPrefix(prefix, prefix.poses.back(), StateVec(1, 1, .5, 0)));
   EXPECT_TRUE(extensionCrossesPrefix(prefix, prefix.poses.back(), StateVec(.5, 0, .5, 0)));
   EXPECT_TRUE(extensionCrossesPrefix(prefix, StateVec(.5, 1, .5, 0), StateVec(.5, -1, .5, 0)));
+  // Turning back at the end is a cusp, though it crosses nothing.
+  EXPECT_TRUE(extensionCrossesPrefix(prefix, prefix.poses.back(), StateVec(.5, 1, .5, 0)));
 }

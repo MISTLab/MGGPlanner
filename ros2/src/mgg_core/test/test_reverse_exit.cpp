@@ -130,16 +130,4 @@ TEST(ReverseExit, ANoGoZoneAllowsDepartureButNotReverseReentry) {
       mgg::StateVec(2, 0, 0.5, 0), mgg::StateVec(0, 0, 0.5, 0), allowed));
 }
 
-TEST(ReverseExit, SlopeTurnVetoRemainsIndependentOfTheExit) {
-  mgg::GraphManager graph;
-  const auto r = robot();
-  mgg::PathTurnCheck check(graph, r, [](const mgg::StateVec&) { return true; },
-                           [](const Eigen::Vector3d&) { return 16 * M_PI / 180; });
-  mgg::Vertex root(0, {0, 0, 0.5, 0});
-  mgg::Vertex corner(1, {0, 1, 0.5, 0});
-  EXPECT_FALSE(check({&root, &corner}));
-  EXPECT_EQ(check.refused_on_slope, 1);
-  EXPECT_EQ(check.refused_without_room, 0);
-}
-
 }  // namespace

@@ -41,7 +41,8 @@ LocalPathPlan committedPrefix(const LocalPathPlan&, double progress_m,
 // progress_m to its commit_length_m (at least the segment it is on).
 LocalPathPlan remainingCommitment(const LocalPathPlan& path, double progress_m);
 // Whether a new XY edge revisits the retained prefix. Only departure from
-// its final endpoint is allowed; the rolling ground map has one floor.
+// its final endpoint is allowed; the rolling ground map has one floor. An
+// edge within 0.6 m of that endpoint may not head back along the prefix.
 bool extensionCrossesPrefix(const LocalPathPlan& prefix,
                             const StateVec& from, const StateVec& to);
 LocalPathPlan splicePath(const LocalPathPlan& prefix,

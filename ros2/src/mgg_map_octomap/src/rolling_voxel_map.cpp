@@ -31,6 +31,25 @@ constexpr long double kMaxWindowVoxels = 1u << 26;
 /// Changed voxels are reported as the bounding box of the changed voxels of
 /// each 4x4x4 block: at most 0.8 m boxes at 0.2 m, and a bounded box count.
 constexpr std::int64_t kChangeBlock = 4;
+/// How far a ground robot climbs or descends before its window follows, so
+/// odometry jitter of a voxel never scrolls it. Fixed, the window lost the
+/// floor 2.6 m below a robot's start down both SubT ramps (2026-10-24).
+constexpr double kGroundVerticalSlackM = 1.0;
+
+/// Return bounds resolution: eighths of a voxel, 2.5 cm at 0.2 m.
+constexpr int kReturnSteps = 8;
+constexpr std::array<std::uint8_t, 8> kNoReturns{
+    kReturnSteps, 0, kReturnSteps, 0, kReturnSteps, 0, kReturnSteps, 0};
+
+std::array<std::uint8_t, 8> mergeReturns(const std::array<std::uint8_t, 8>& a,
+                                         const std::array<std::uint8_t, 8>& b) {
+  std::array<std::uint8_t, 8> m;
+  for (int i = 0; i < 8; i += 2) {
+    m[i] = std::min(a[i], b[i]);
+    m[i + 1] = std::max(a[i + 1], b[i + 1]);
+  }
+  return m;
+}
 
 std::int64_t floorDiv(std::int64_t a, std::int64_t b) {
   return a >= 0 ? a / b : -((-a + b - 1) / b);
@@ -65,6 +84,8 @@ RollingVoxelMap::RollingVoxelMap(const RollingWindowParams& params)
   status_.assign(count, VoxelStatus::kUnknown);
   surface_max_z_.assign(count, -std::numeric_limits<double>::infinity());
   scan_surface_max_z_.assign(count, -std::numeric_limits<double>::infinity());
+  return_xy_.assign(count, kNoReturns);
+  scan_return_xy_.assign(count, kNoReturns);
   scan_mark_.assign(count, 0);
 }
 
@@ -76,6 +97,27 @@ bool RollingVoxelMap::inWindow(std::int64_t x, std::int64_t y,
          y >= origin_.y && y < origin_.y + dims_[1] && z >= origin_.z &&
          z < origin_.z + dims_[2];
 }
+
+namespace {
+// Whether the ray origin + t * ray, 0 <= t <= 1, passes over `surface` in the
+// voxel at `lo`: its lowest point there is above it, allowing a descending
+// ray for ground falling 30 degrees along its run through the voxel.
+bool passesOver(const Eigen::Vector3d& origin, const Eigen::Vector3d& ray,
+                const Eigen::Vector3d& lo, double resolution, double surface) {
+  double first = 0, last = 1;
+  for (int axis = 0; axis < 3; ++axis) {
+    if (std::abs(ray[axis]) < 1e-12) continue;
+    double a = (lo[axis] - origin[axis]) / ray[axis];
+    double b = (lo[axis] + resolution - origin[axis]) / ray[axis];
+    if (a > b) std::swap(a, b);
+    first = std::max(first, a);
+    last = std::min(last, b);
+  }
+  const double run = std::max(0.0, last - first) * ray.head<2>().norm();
+  const double fall = ray.z() < 0 ? run * std::tan(M_PI / 6) : 0.0;
+  return origin.z() + std::min(first * ray.z(), last * ray.z()) > surface - fall;
+}
+}  // namespace
 
 std::size_t RollingVoxelMap::slot(std::int64_t x, std::int64_t y,
                                   std::int64_t z) const {
@@ -137,6 +179,7 @@ void RollingVoxelMap::clearCell(std::size_t s) {
   log_odds_[s] = 0.0f;
   status_[s] = VoxelStatus::kUnknown;
   surface_max_z_[s] = -std::numeric_limits<double>::infinity();
+  return_xy_[s] = kNoReturns;
 }
 
 void RollingVoxelMap::clearAll() {
@@ -144,6 +187,7 @@ void RollingVoxelMap::clearAll() {
   std::fill(status_.begin(), status_.end(), VoxelStatus::kUnknown);
   std::fill(surface_max_z_.begin(), surface_max_z_.end(),
             -std::numeric_limits<double>::infinity());
+  std::fill(return_xy_.begin(), return_xy_.end(), kNoReturns);
 }
 
 // ------------------------------------------------------------ mutation
@@ -162,7 +206,9 @@ MapChange RollingVoxelMap::recenter(const Eigen::Vector3d& robot) {
     change.revision = revision_;
     return change;
   }
-  if (!follow_vertical_) target.z = origin_.z;
+  if (!follow_vertical_ &&
+      std::abs(target.z - origin_.z) * resolution_ < kGroundVerticalSlackM)
+    target.z = origin_.z;
   if (target == origin_) return change;
 
   const VoxelKey old = origin_;
@@ -258,6 +304,7 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
       scan_touched_.emplace_back(
           s, VoxelKey{std::int32_t(x), std::int32_t(y), std::int32_t(z)});
       scan_surface_max_z_[s] = -std::numeric_limits<double>::infinity();
+      scan_return_xy_[s] = kNoReturns;
     }
     scan_mark_[s] = std::max(scan_mark_[s], what);
     if (what == kHit)
@@ -280,13 +327,39 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
       if ((end.array() >= lo.array()).all() &&
           (end.array() <= (lo.array() + resolution_)).all())
         return true;
+      // A ray passing over the highest return in an occupied voxel does not
+      // contradict it. Rays grazing a floor cross its voxels above the
+      // returns in them: the lidar's lowest beam meets a 16 degree ramp going
+      // down at 6.5 degrees, the depth camera the floor 3 m off at 5, and
+      // both erased the floor they ran over (SubT, 2026-10-23).
+      const std::size_t s = slot(v.x, v.y, v.z);
+      if (status_[s] == VoxelStatus::kOccupied &&
+          passesOver(origin, ray, lo, resolution_, surface_max_z_[s]))
+        return true;
       mark(v.x, v.y, v.z, kMissed);
       return true;
     });
     // The return's voxel as point queries resolve it: a return on the
     // window's max face belongs to its last voxel.
     VoxelKey k;
-    if (hit && cellOf(end, k)) mark(k.x, k.y, k.z, kHit, end.z());
+    if (hit && cellOf(end, k)) {
+      mark(k.x, k.y, k.z, kHit, end.z());
+      // Rounded outward, so the bounds never cut into a return.
+      const double step = resolution_ / kReturnSteps;
+      const auto bound = [&](double offset, bool up) {
+        const double q = up ? std::ceil(offset / step) : std::floor(offset / step);
+        return std::uint8_t(std::clamp(q, 0.0, double(kReturnSteps)));
+      };
+      const double dx = end.x() - resolution_ * double(k.x);
+      const double dy = end.y() - resolution_ * double(k.y);
+      const bool upper = end.z() >= resolution_ * (double(k.z) + 0.5);
+      const std::uint8_t x0 = bound(dx, false), x1 = bound(dx, true),
+                         y0 = bound(dy, false), y1 = bound(dy, true);
+      auto& bounds = scan_return_xy_[slot(k.x, k.y, k.z)];
+      bounds = mergeReturns(bounds, {x0, x1, y0, y1,
+                                     upper ? x0 : kNoReturns[4], upper ? x1 : kNoReturns[5],
+                                     upper ? y0 : kNoReturns[6], upper ? y1 : kNoReturns[7]});
+    }
   }
 
   // Each touched voxel is updated once; a hit anywhere in the scan wins.
@@ -309,8 +382,15 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
       surface = -std::numeric_limits<double>::infinity();
     else if (what == kHit)
       surface = std::max(surface, scan_surface_max_z_[s]);
-    const bool changed_surface = surface != surface_max_z_[s];
+    ReturnBounds returns = return_xy_[s];
+    if (now != VoxelStatus::kOccupied)
+      returns = kNoReturns;
+    else if (what == kHit)
+      returns = mergeReturns(returns, scan_return_xy_[s]);
+    const bool changed_surface =
+        surface != surface_max_z_[s] || returns != return_xy_[s];
     surface_max_z_[s] = surface;
+    return_xy_[s] = returns;
     if (now == status_[s] && !changed_surface) continue;
     status_[s] = now;
     const Eigen::Vector3d lo =
@@ -401,7 +481,8 @@ VoxelStatus RollingVoxelMap::getGroundRayStatus(
 
 VoxelStatus RollingVoxelMap::box(const Eigen::Vector3d& c,
                                  const Eigen::Vector3d& s,
-                                 bool stop_at_unknown) const {
+                                 bool stop_at_unknown,
+                                 const Eigen::AlignedBox2d* footprint) const {
   if (!c.allFinite() || !s.allFinite() || (s.array() < 0).any())
     return VoxelStatus::kUnknown;
   VoxelIndex first, last;
@@ -415,12 +496,37 @@ VoxelStatus RollingVoxelMap::box(const Eigen::Vector3d& c,
                            static_cast<long double>(last.z - first.z + 1);
   if (work > kMaxWork) return VoxelStatus::kUnknown;
   bool saw_unknown = false;
+  const double bottom = c.z() - s.z() / 2;
+  // Whether a voxel's returns meet the footprint, closed; without returns,
+  // the whole voxel does.
+  const double step = resolution_ / kReturnSteps;
+  const auto returns_meet = [&](std::int64_t x, std::int64_t y,
+                                std::int64_t z) {
+    // A body starting above the voxel's middle meets only its upper returns.
+    const bool upper = bottom >= resolution_ * (double(z) + 0.5);
+    const std::uint8_t* r = return_xy_[slot(x, y, z)].data() + (upper ? 4 : 0);
+    if (r[0] > r[1] || r[2] > r[3]) return true;
+    // A step wider each side: a surface seen by a few rays reaches past
+    // them; a body grazed a fresh obstacle's corner by 5 mm without it.
+    const double x0 = resolution_ * double(x), y0 = resolution_ * double(y);
+    return x0 + step * (r[0] - 1) <= footprint->max().x() &&
+           x0 + step * (r[1] + 1) >= footprint->min().x() &&
+           y0 + step * (r[2] - 1) <= footprint->max().y() &&
+           y0 + step * (r[3] + 1) >= footprint->min().y();
+  };
   for (auto x = first.x; x <= last.x; ++x)
     for (auto y = first.y; y <= last.y; ++y) {
       planningCheckpoint();
       for (auto z = first.z; z <= last.z; ++z) {
         const VoxelStatus st = status(x, y, z);
-        if (st == VoxelStatus::kOccupied) return st;
+        // Solid only up to the highest return in it: a level body over a
+        // 16 degree ramp's floor voxels clips their tops, not the ramp.
+        if (st == VoxelStatus::kOccupied) {
+          const double surface = surface_max_z_[slot(x, y, z)];
+          if (std::isfinite(surface) && surface < bottom) continue;
+          if (footprint && !returns_meet(x, y, z)) continue;
+          return st;
+        }
         if (st == VoxelStatus::kUnknown) saw_unknown = true;
       }
     }
@@ -432,6 +538,13 @@ VoxelStatus RollingVoxelMap::getBoxStatus(const Eigen::Vector3d& c,
                                           const Eigen::Vector3d& s,
                                           bool stop_at_unknown) const {
   return box(c, s, stop_at_unknown);
+}
+
+VoxelStatus RollingVoxelMap::getStaticCellStatus(
+    const Eigen::Vector3d& c, double height, bool stop_at_unknown, bool strict,
+    const Eigen::AlignedBox2d& footprint) const {
+  return box(c, Eigen::Vector3d(0.0, 0.0, height), stop_at_unknown || strict,
+             &footprint);
 }
 
 VoxelStatus RollingVoxelMap::getPathStatus(const Eigen::Vector3d& a,

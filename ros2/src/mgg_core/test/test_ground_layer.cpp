@@ -12,6 +12,7 @@
 #include "mgg_core/ground_layer.h"
 #include "mgg_core/planning_cancellation.h"
 #include "terrain_fixture.h"
+#include "voxel_runs_map.h"
 
 namespace mgg {
 // The old implementation is the oracle: inspect every stored dependency,
@@ -77,14 +78,22 @@ class LayerMap : public mgg_test::TerrainFixture {
   VoxelStatus getBoxStatus(const Eigen::Vector3d& p,
                            const Eigen::Vector3d& size, bool stop) const override {
     if (slow_body) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    checked_bodies.push_back(p);
+    if (!sweeping) checked_bodies.push_back(p);  // a column's own body check
     if (unknown_body) return VoxelStatus::kUnknown;
     if (ceiling && (p.z() - size.z() / 2 <= 0.3) &&
         (p.z() + size.z() / 2 >= 0.3)) return VoxelStatus::kOccupied;
     return TerrainFixture::getBoxStatus(p, size, stop);
   }
+  VoxelStatus getPathStatus(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+                            const Eigen::Vector3d& size, bool stop) const override {
+    sweeping = true;
+    const VoxelStatus status = TerrainFixture::getPathStatus(a, b, size, stop);
+    sweeping = false;
+    return status;
+  }
   std::optional<Eigen::AlignedBox3d> bounds =
       Eigen::AlignedBox3d(Eigen::Vector3d(-2, -2, -2), Eigen::Vector3d(2, 2, 3));
+  mutable bool sweeping = false;
   bool ceiling = false;
   bool support_visible = true;
   bool unknown_body = false;
@@ -388,8 +397,10 @@ TEST(GroundLayer, CertifiedTerrainMapping) {
   GroundLayer step_layer(step, planning(), robot());
   step_layer.reset({0.1, 0.1, 0.6}, 0);
   finish(step_layer);
-  EXPECT_EQ(cost(step_layer, {0.7, 0.1}), 100);
-  EXPECT_EQ(step_layer.verdict({0.7, 0.1}), GroundVerdict::kRefusedStepGrade);
+  // The floor before the step is floor; the step's edge is refused.
+  EXPECT_EQ(cost(step_layer, {0.7, 0.1}), 0);
+  EXPECT_EQ(cost(step_layer, {0.9, 0.1}), 100);
+  EXPECT_EQ(step_layer.verdict({0.9, 0.1}), GroundVerdict::kRefusedStepGrade);
 
   flat.ceiling = true;
   GroundLayer ceiling_layer(flat, planning(), robot());
@@ -472,6 +483,28 @@ TEST(GroundLayer, StackedUphillChildUsesObservedSurface) {
   EXPECT_EQ(layer.verdict({0.9, 0.1}), GroundVerdict::kAdmitted);
 }
 
+TEST(GroundLayer, ACeilingSeenFromBelowIsNotGround) {
+  // Beyond the crest (x 146.4) no beam reached the ramp's floor: its columns
+  // hold free space and the tunnel ceiling 3 m up. The search for ground
+  // climbed the walls to that ceiling and took it for the ramp's floor, a
+  // 3 m step that refused the whole ramp, so the robot never went down it.
+  mgg_test::VoxelRunsMap map(std::string(MGG_TEST_DATA_DIR) + "/subt_ceiling_ramp.txt");
+  auto params = planning();
+  params.max_ground_height = 0.525;
+  params.max_inclination = 0.47123889803846897;
+  auto bunker = robot();
+  bunker.size = {1.023, 0.778, 0.4};
+  GroundLayer layer(map, params, bunker);
+  layer.reset({141.725, -60.006, 0.575}, 0.0);
+  finish(layer);
+  EXPECT_EQ(layer.verdict({145.9, -59.9}), GroundVerdict::kAdmitted);  // before the crest
+  for (double y = -61.1; y < -58.8; y += 0.2)
+    for (double x = 146.5; x < 150; x += 0.2) {
+      EXPECT_NE(layer.verdict({x, y}), GroundVerdict::kRefusedStepGrade) << x << ", " << y;
+      EXPECT_NE(layer.verdict({x, y}), GroundVerdict::kRefusedOverhang) << x << ", " << y;
+    }
+}
+
 TEST(GroundLayer, CompletedUnknownIsNotPendingAndWaitsForChanges) {
   LayerMap map([](double) { return 0.0; });
   map.support_visible = false;
@@ -517,8 +550,9 @@ TEST(GroundLayer, DropEdgeCannotBorrowSupportFromRim) {
   layer.reset({0.1, 0.1, 0.6}, 0);
   finish(layer);
   EXPECT_EQ(cost(layer, {0.5, 0.1}), 0);
-  EXPECT_EQ(cost(layer, {0.9, 0.1}), -1);
-  EXPECT_EQ(layer.verdict({0.9, 0.1}), GroundVerdict::kUnknown);
+  // Seen through beside the rim: a drop.
+  EXPECT_EQ(cost(layer, {0.9, 0.1}), 100);
+  EXPECT_EQ(layer.verdict({0.9, 0.1}), GroundVerdict::kRefusedDrop);
   EXPECT_EQ(layer.pendingCount(), 0);
 }
 
@@ -566,14 +600,17 @@ class VoxelSceneMap : public LayerMap {
   std::vector<Eigen::AlignedBox3d> solids;
   bool unseen_strip = true;
   std::optional<double> drop_from_x;
+  int drop_floor = -3;  // its floor's voxel row
+  bool drop_floor_seen = true;
 
  private:
   VoxelStatus status(const VoxelKey& cell) const {
     const Eigen::Vector3d c = centerOf(cell, getResolution());
     for (const auto& solid : solids)
       if (solid.contains(c)) return VoxelStatus::kOccupied;
-    const int floor = drop_from_x && c.x() >= *drop_from_x ? -3 : -1;
-    const bool unseen_floor = unseen_strip && (cell.x == 4 || cell.x == 5);
+    const int floor = drop_from_x && c.x() >= *drop_from_x ? drop_floor : -1;
+    const bool unseen_floor = (unseen_strip && (cell.x == 4 || cell.x == 5)) ||
+                              (floor != -1 && !drop_floor_seen);
     if (cell.z == floor)
       return unseen_floor ? VoxelStatus::kUnknown : VoxelStatus::kOccupied;
     return cell.z < floor ? VoxelStatus::kUnknown : VoxelStatus::kFree;
@@ -622,8 +659,10 @@ TEST(GroundLayer, StepCheckReadsEachColumnsOwnGround) {
   riser.reset({0.1, 0.1, 0.5}, 0);
   finish(riser);
   EXPECT_EQ(riser.verdict({0.7, 0.1}), GroundVerdict::kAdmitted);
-  EXPECT_EQ(riser.verdict({0.9, 0.1}), GroundVerdict::kRefusedStepGrade);
-  EXPECT_EQ(riser.verdict({1.1, 0.1}), GroundVerdict::kRefusedStepGrade);
+  // The floor before the riser is floor; the box itself is refused.
+  EXPECT_EQ(riser.verdict({0.9, 0.1}), GroundVerdict::kAdmitted);
+  EXPECT_EQ(riser.verdict({1.1, 0.1}), GroundVerdict::kAdmitted);
+  EXPECT_EQ(riser.verdict({1.3, 0.1}), GroundVerdict::kRefusedStepGrade);
 
   VoxelSceneMap drop;
   drop.unseen_strip = false;
@@ -636,6 +675,32 @@ TEST(GroundLayer, StepCheckReadsEachColumnsOwnGround) {
   EXPECT_EQ(edge.verdict({1.1, 0.1}), GroundVerdict::kRefusedStepGrade);
 }
 
+TEST(GroundLayer, ADropIsOpenOverItsEdge) {
+  // A pit 3 m deep from x = 1.2, seen through: a drop.
+  VoxelSceneMap pit;
+  pit.unseen_strip = false;
+  pit.drop_from_x = 1.2;
+  pit.drop_floor = -15;
+  pit.drop_floor_seen = false;
+  GroundLayer open(pit, planning(), robot());
+  open.reset({0.1, 0.1, 0.5}, 0);
+  finish(open);
+  EXPECT_EQ(open.verdict({1.3, 0.1}), GroundVerdict::kRefusedDrop);
+  // The same, seen through under a wall standing 0.25 m off the floor: a
+  // crack at the wall's foot (every SubT corridor had them), not a drop.
+  pit.solids.emplace_back(Eigen::Vector3d(1.2, -2, 0.25), Eigen::Vector3d(3, 2, 1.5));
+  GroundLayer walled(pit, planning(), robot());
+  walled.reset({0.1, 0.1, 0.5}, 0);
+  finish(walled);
+  EXPECT_NE(walled.verdict({1.3, 0.1}), GroundVerdict::kRefusedDrop);
+  // Nor is a crack between floor tiles, the floor on beyond it.
+  pit.solids = {Eigen::AlignedBox3d(Eigen::Vector3d(1.4, -2, -0.2), Eigen::Vector3d(3, 2, 0))};
+  GroundLayer cracked(pit, planning(), robot());
+  cracked.reset({0.1, 0.1, 0.5}, 0);
+  finish(cracked);
+  EXPECT_NE(cracked.verdict({1.3, 0.1}), GroundVerdict::kRefusedDrop);
+}
+
 TEST(GroundLayer, RefusedUnderAFootprint) {
   VoxelSceneMap seen;
   seen.unseen_strip = false;
@@ -644,13 +709,33 @@ TEST(GroundLayer, RefusedUnderAFootprint) {
   GroundLayer layer(seen, planning(), robot());
   layer.reset({0.1, 0.1, 0.5}, 0);
   finish(layer);
-  ASSERT_EQ(layer.verdict({0.9, 0.1}), GroundVerdict::kRefusedStepGrade);
+  ASSERT_EQ(layer.verdict({1.3, 0.1}), GroundVerdict::kRefusedStepGrade);
   const Eigen::Vector2d size(1.0, 0.4);
-  // The body's front edge at 0.79 m stays off the refused column at 0.8 m.
-  EXPECT_FALSE(layer.refusedUnder({0.29, 0.1}, 0, size));
-  EXPECT_TRUE(layer.refusedUnder({0.4, 0.1}, 0, size));
+  // The body's front edge at 1.19 m stays off the refused column at 1.2 m.
+  EXPECT_FALSE(layer.refusedUnder({0.69, 0.1}, 0, size));
+  EXPECT_TRUE(layer.refusedUnder({0.8, 0.1}, 0, size));
   // Turned across the axis, the same centre clears it.
-  EXPECT_FALSE(layer.refusedUnder({0.4, 0.1}, M_PI / 2, size));
+  EXPECT_FALSE(layer.refusedUnder({0.8, 0.1}, M_PI / 2, size));
+}
+
+TEST(GroundLayer, DrivenGroundClearsARefusalButIsNoFloorWhereNoneWasSeen) {
+  VoxelSceneMap seen;
+  seen.unseen_strip = false;
+  seen.solids.emplace_back(Eigen::Vector3d(1.2, -0.4, 0.0),
+                           Eigen::Vector3d(1.6, 0.6, 0.38));
+  GroundLayer layer(seen, planning(), robot());
+  layer.reset({0.1, 0.1, 0.5}, 0);
+  finish(layer);
+  ASSERT_EQ(layer.verdict({1.3, 0.1}), GroundVerdict::kRefusedStepGrade);
+  layer.markDriven({1.3, 0.1, 0.5}, 0, {1.0, 0.4});
+  EXPECT_EQ(layer.verdict({1.3, 0.1}), GroundVerdict::kAdmitted);
+  // A nose over a pit's lip is driven over nothing: no floor there.
+  mgg_test::TerrainFixture unseen(0.2, {});
+  GroundLayer void_layer(unseen, planning(), robot());
+  void_layer.reset({0.1, 0.1, 0.6}, 0);
+  finish(void_layer);
+  void_layer.markDriven({0.1, 0.1, 0.6}, 0, {1.0, 0.4});
+  EXPECT_EQ(void_layer.verdict({0.1, 0.1}), GroundVerdict::kUnknown);
 }
 
 // The executing commitment's columns come first, however far along the
@@ -726,14 +811,14 @@ TEST(GroundLayer, DeadlineNeverExportsPendingFree) {
   layer.reset({0.1, 0.1, 0.6}, 0);
   finish(layer);
   ASSERT_EQ(cost(layer, {0.1, 0.1}), 0);
-  ASSERT_EQ(cost(layer, {0.7, 0.1}), 100);
+  ASSERT_EQ(cost(layer, {0.9, 0.1}), 100);
   MapChange all;
   all.everything = true;
   layer.withdraw(all);
   EXPECT_EQ(layer.verdict({0.1, 0.1}), GroundVerdict::kPending);
   layer.recheck(Clock::now() - std::chrono::seconds(1));
   EXPECT_EQ(cost(layer, {0.1, 0.1}), -1);
-  EXPECT_EQ(cost(layer, {0.7, 0.1}), 100);
+  EXPECT_EQ(cost(layer, {0.9, 0.1}), 100);
   EXPECT_TRUE(layer.pending(Eigen::AlignedBox3d(Eigen::Vector3d(0, 0, -1), Eigen::Vector3d(0.2, 0.2, 1))));
   EXPECT_FALSE(layer.pending(Eigen::AlignedBox3d(Eigen::Vector3d(20, 20, -1), Eigen::Vector3d(21, 21, 1))));
   finish(layer);

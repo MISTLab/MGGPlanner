@@ -2,6 +2,7 @@
 #include "mgg_core/departure.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "mgg_core/path_turns.h"
@@ -80,6 +81,52 @@ bool entersBeyondStanding(const Eigen::Vector2d& cell_center,
   return false;
 }
 
+/// The XY bounds of `box`'s part of a map cell's square: the box's
+/// rectangle clipped to the square; a sliver where they only touch, and
+/// the whole square should they not meet at all.
+Eigen::AlignedBox2d cellFootprint(const Eigen::Vector2d& cell_center,
+                                  double resolution, const OrientedBox& box) {
+  const Eigen::Vector2d along(std::cos(box.heading), std::sin(box.heading));
+  const Eigen::Vector2d across(-along.y(), along.x());
+  const Eigen::Vector2d half_along = 0.5 * box.size.x() * along;
+  const Eigen::Vector2d half_across = 0.5 * box.size.y() * across;
+  const Eigen::Vector2d c = box.center.head<2>();
+  // A convex quadrilateral clipped by four half-planes has at most 8 corners.
+  std::array<Eigen::Vector2d, 12> poly{c + half_along + half_across,
+                                       c - half_along + half_across,
+                                       c - half_along - half_across,
+                                       c + half_along - half_across};
+  std::size_t n = 4;
+  // Grown as cellMeetsBox's closed test, so rounding keeps a touch.
+  const double half_cell = 0.5 * resolution + 1e-9;
+  for (int axis = 0; axis < 2; ++axis) {
+    for (double side : {-1.0, 1.0}) {
+      // Inside where side * (p - cell)[axis] <= half_cell.
+      const auto inside = [&](const Eigen::Vector2d& p) {
+        return half_cell - side * (p[axis] - cell_center[axis]);
+      };
+      std::array<Eigen::Vector2d, 12> out;
+      std::size_t m = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        const Eigen::Vector2d& a = poly[i];
+        const Eigen::Vector2d& b = poly[(i + 1) % n];
+        const double da = inside(a), db = inside(b);
+        if (da >= 0) out[m++] = a;
+        if ((da >= 0) != (db >= 0)) out[m++] = a + (b - a) * (da / (da - db));
+      }
+      poly = out;
+      n = m;
+    }
+  }
+  Eigen::AlignedBox2d footprint;
+  for (std::size_t i = 0; i < n; ++i) footprint.extend(poly[i]);
+  if (footprint.isEmpty())
+    return Eigen::AlignedBox2d(
+        cell_center - Eigen::Vector2d::Constant(half_cell),
+        cell_center + Eigen::Vector2d::Constant(half_cell));
+  return footprint;
+}
+
 }  // namespace
 
 void KnownFreeBodyVolumes::add(const MapInterface& map, const OrientedBox& body) {
@@ -146,9 +193,12 @@ void KnownFreeBodyVolumes::addTrajectory(const MapInterface& map,
 }
 
 VoxelStatus KnownFreeBodyVolumes::strictColumnStatus(const MapInterface& map,
-    const Eigen::Vector2d& cell, double lower, double upper) const {
+    const Eigen::Vector2d& cell, double lower, double upper,
+    const Eigen::AlignedBox2d* footprint) const {
   const auto query = [&](double lo, double hi, bool strict) {
     const Eigen::Vector3d center(cell.x(), cell.y(), (lo+hi)/2), size(0,0,hi-lo);
+    if (footprint)
+      return map.getStaticCellStatus(center, hi - lo, false, strict, *footprint);
     return strict ? map.getStaticStrictBoxStatus(center, size)
                   : map.getStaticBoxStatus(center, size, false);
   };
@@ -253,22 +303,23 @@ VoxelStatus orientedBoxPathStatus(const MapInterface& map,
           !entersBeyondStanding(cell.center, resolution, swept, *standing)) {
         continue;
       }
+      const Eigen::AlignedBox2d footprint =
+          cellFootprint(cell.center, resolution, swept);
+      const Eigen::Vector3d column(cell.center.x(), cell.center.y(),
+                                   swept.center.z());
       if (unknown_body_disk &&
           unknown_body_disk->coversCell(cell.center, resolution)) {
         // The standing lidar cannot see this column: only occupied counts.
-        if (map.getStaticBoxStatus(
-                Eigen::Vector3d(cell.center.x(), cell.center.y(),
-                                swept.center.z()),
-                Eigen::Vector3d(0.0, 0.0, swept.size.z()), false) ==
-            VoxelStatus::kOccupied)
+        if (map.getStaticCellStatus(column, swept.size.z(), false, false,
+                                    footprint) == VoxelStatus::kOccupied)
           return VoxelStatus::kOccupied;
         continue;
       }
       const bool masked = known_free || (standing && standing_unknown_only);
-      const VoxelStatus status = map.getStaticBoxStatus(
-          Eigen::Vector3d(cell.center.x(), cell.center.y(), swept.center.z()),
-          Eigen::Vector3d(0.0, 0.0, swept.size.z()),
-          unknown_above_center ? false : stop_at_unknown_voxel);
+      const VoxelStatus status = map.getStaticCellStatus(
+          column, swept.size.z(),
+          unknown_above_center ? false : stop_at_unknown_voxel, false,
+          footprint);
       if (status == VoxelStatus::kOccupied) return status;
       if (status == VoxelStatus::kUnknown && !masked) unknown = true;
       if (unknown_above_center || (masked && status == VoxelStatus::kUnknown)) {
@@ -281,12 +332,14 @@ VoxelStatus orientedBoxPathStatus(const MapInterface& map,
             : swept.center.z() + swept.size.z()/2;
         if (upper >= lower) {
           auto below = known_free
-              ? known_free->strictColumnStatus(map, cell.center, lower, upper)
-              : map.getStaticStrictBoxStatus(
+              ? known_free->strictColumnStatus(map, cell.center, lower, upper,
+                                               &footprint)
+              : map.getStaticCellStatus(
                   {cell.center.x(), cell.center.y(), (lower + upper) / 2},
-                  {0, 0, upper - lower});
+                  upper - lower, true, true, footprint);
           if (below == VoxelStatus::kUnknown && standing && standing_unknown_only)
-            below = standing_free.strictColumnStatus(map, cell.center, lower, upper);
+            below = standing_free.strictColumnStatus(map, cell.center, lower,
+                                                     upper, &footprint);
           if (below == VoxelStatus::kOccupied) return below;
           if (below == VoxelStatus::kUnknown) unknown = true;
         }

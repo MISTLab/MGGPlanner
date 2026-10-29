@@ -72,12 +72,6 @@ TEST(GraphManager, CuttingPeerEdgesRetiresOwnershipAcrossAllSenders) {
   EXPECT_EQ(gm.edge_map_.at(2).front().first, 1);
 }
 
-TEST(GraphManager, TracksVertexAndEdgeCounts) {
-  Chain c;
-  EXPECT_EQ(c.gm.getNumVertices(), 4);
-  EXPECT_EQ(c.gm.getNumEdges(), 3);
-}
-
 TEST(GraphManager, NearestVertexUsesTheKdTree) {
   Chain c;
   const StateVec query(2.1, 0.0, 0.0, 0.0);

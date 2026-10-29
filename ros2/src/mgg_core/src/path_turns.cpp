@@ -1,8 +1,6 @@
 #include "mgg_core/planning_cancellation.h"
 #include "mgg_core/path_turns.h"
 
-#include <Eigen/Eigenvalues>
-
 #include <algorithm>
 #include <cmath>
 #include <climits>
@@ -63,115 +61,6 @@ std::vector<double> pathTurns(const std::vector<Eigen::Vector3d>& points,
     turns[i] = headingChange(in, headingBetween(points[i], points[ahead]));
   }
   return turns;
-}
-
-namespace {
-
-/// Slope of the least-squares plane through `points`, radians;
-/// kUnknownSlopeRad when fewer than three of them span a plane.
-double planeSlope(const std::vector<Eigen::Vector3d>& points) {
-  if (points.size() < 3) return kUnknownSlopeRad;
-  // z = a x + b y + c.
-  Eigen::MatrixXd a(points.size(), 3);
-  Eigen::VectorXd z(points.size());
-  for (std::size_t i = 0; i < points.size(); ++i) {
-    planningCheckpoint();
-    a.row(i) << points[i].x(), points[i].y(), 1.0;
-    z(i) = points[i].z();
-  }
-  const auto qr = a.colPivHouseholderQr();
-  if (qr.rank() < 3) return kUnknownSlopeRad;
-  const Eigen::Vector3d plane = qr.solve(z);
-  return std::atan(std::hypot(plane.x(), plane.y()));
-}
-
-}  // namespace
-
-double terrainSlope(GraphManager& graph, const Vertex& vertex, double radius) {
-  std::vector<Vertex*> nearby;
-  StateVec state = vertex.state;
-  if (!graph.getNearestVertices(&state, radius, &nearby)) {
-    return kUnknownSlopeRad;
-  }
-  std::vector<Eigen::Vector3d> ground;
-  for (const Vertex* v : nearby) {
-    planningCheckpoint();
-    if (v != nullptr && !v->is_hanging) {
-      ground.push_back(v->state.head<3>() - vertex.state.head<3>());
-    }
-  }
-  // About the vertex.
-  return planeSlope(ground);
-}
-
-double groundSlope(const GroundProjection& ground,
-                   const Eigen::Vector3d& position, double radius,
-                   GraphManager* lattice) {
-  std::vector<Eigen::Vector3d> points;
-  Eigen::Vector3d center;
-  if (ground.groundBelow(position, center)) {
-    points.push_back(center - position);
-    // The inner ring retains a non-collinear fit on a real ramp when the
-    // outer samples differ by more than a step. Wall/kerb tops are not floor.
-    for (double scale : {1.0, 0.5}) {
-      planningCheckpoint();
-      for (int k = 0; k < 8; ++k) {
-        planningCheckpoint();
-        const double angle = k * M_PI / 4.0;
-        Eigen::Vector3d probe = position;
-        probe.x() += scale * radius * std::cos(angle);
-        probe.y() += scale * radius * std::sin(angle);
-        Eigen::Vector3d found;
-        if (ground.groundBelow(probe, found) &&
-            (ground.maxStepHeight() <= 0.0 ||
-             std::abs(found.z() - center.z()) <= ground.maxStepHeight())) {
-          points.push_back(found - position);
-        }
-      }
-    }
-  }
-  double slope = planeSlope(points);
-  if (lattice != nullptr) {
-    StateVec probe(position.x(), position.y(), position.z(), 0);
-    std::vector<Vertex*> nearby;
-    std::vector<Eigen::Vector3d> samples;
-    lattice->getNearestVertices(&probe, radius, &nearby);
-    Eigen::Vector2d mean = Eigen::Vector2d::Zero();
-    for (const auto* v : nearby) {
-      planningCheckpoint();
-      if (v == nullptr || v->is_hanging) continue;
-      samples.push_back(v->state.head<3>() - position);
-      mean += samples.back().head<2>();
-    }
-    // A sparse or thin strip can alias a real ramp as level. Only a
-    // neighbourhood spanning the fit radius in BOTH horizontal principal
-    // axes, with at least six measurements, may reduce the map slope.
-    if (samples.size() >= 6) {
-      mean /= samples.size();
-      Eigen::Matrix2d covariance = Eigen::Matrix2d::Zero();
-      for (const auto& sample : samples) {
-        planningCheckpoint();
-        const Eigen::Vector2d p = sample.head<2>() - mean;
-        covariance += p * p.transpose();
-      }
-      const Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> axes(covariance);
-      if (axes.info() == Eigen::Success) {
-        Eigen::Vector2d low = Eigen::Vector2d::Constant(INFINITY);
-        Eigen::Vector2d high = Eigen::Vector2d::Constant(-INFINITY);
-        for (const auto& sample : samples) {
-          planningCheckpoint();
-          const Eigen::Vector2d p = axes.eigenvectors().transpose() *
-                                    (sample.head<2>() - mean);
-          low = low.cwiseMin(p);
-          high = high.cwiseMax(p);
-        }
-        if ((high - low).minCoeff() + 1e-9 >= radius) {
-          slope = std::min(slope, planeSlope(samples));
-        }
-      }
-    }
-  }
-  return slope;
 }
 
 TurnCompliantRoutes findTurnCompliantRoutes(
@@ -472,13 +361,12 @@ bool observedArrivalDisk(const MapInterface& map, const RobotParams& robot,
 }
 
 PathTurnCheck::PathTurnCheck(GraphManager& graph, const RobotParams& robot,
-                             TurnRoomFn room_to_turn, SlopeFn slope, bool reverse,
+                             TurnRoomFn room_to_turn, bool reverse,
                              TurnTransitionFn transition)
     : graph_(graph),
       window_(std::max(robot.size.x(), robot.size.y())),
       room_to_turn_(std::move(room_to_turn)),
-      reverse_(reverse), transition_(std::move(transition)),
-      slope_(std::move(slope)) {}
+      reverse_(reverse), transition_(std::move(transition)) {}
 
 namespace {
 
@@ -491,34 +379,6 @@ std::array<long long, 3> positionKey(const Eigen::Vector3d& p) {
 
 }  // namespace
 
-double PathTurnCheck::slopeAt(const Eigen::Vector3d& position) {
-  const PositionKey key = positionKey(position);
-  const auto found = slope_at_.find(key);
-  if (found != slope_at_.end()) return found->second;
-  double slope = 0.0;
-  if (slope_) {
-    slope = slope_(position);
-  } else {
-    const Vertex probe(-1,
-                       StateVec(position.x(), position.y(), position.z(), 0));
-    slope = terrainSlope(graph_, probe, window_);
-  }
-  if ((slope_ || slope >= kUnknownSlopeRad) &&
-      robot_tilt_ && robot_tilt_->first == key &&
-      robot_tilt_->second < 4.0 * M_PI / 180.0) {
-    slope = robot_tilt_->second;
-  } else if (slope >= kUnknownSlopeRad && unmeasured_) {
-    slope = unmeasured_(position);
-  }
-  return slope_at_[key] = slope;
-}
-
-void PathTurnCheck::setRobotTilt(const Eigen::Vector3d& position,
-                                 double tilt) {
-  robot_tilt_.emplace(positionKey(position), std::abs(tilt));
-  slope_at_.erase(robot_tilt_->first);
-}
-
 bool PathTurnCheck::roomAt(const Eigen::Vector3d& position, double heading) {
   if (!room_to_turn_) return true;
   const auto key = std::make_pair(positionKey(position),
@@ -530,13 +390,11 @@ bool PathTurnCheck::roomAt(const Eigen::Vector3d& position, double heading) {
 }
 
 PathTurnCheck::Refusal PathTurnCheck::firstRefusal(
-    const std::vector<Eigen::Vector3d>& points, double start_heading, bool record) {
+    const std::vector<Eigen::Vector3d>& points, double start_heading) {
   const std::vector<double> turns = pathTurns(points, start_heading, window_);
   for (std::size_t i = 0; i < turns.size(); ++i) {
     planningCheckpoint();
     if (turns[i] <= kSharpTurnRad + 1e-9) continue;
-    const double slope = slopeAt(points[i]);
-    const bool on_slope = slope > kLevelGroundSlopeRad;
     // At rest the chassis centre is fixed. Interior corners can translate:
     // certify their incoming/outgoing circles and the cylinder between them.
     std::size_t back = i, ahead = i;
@@ -553,20 +411,18 @@ PathTurnCheck::Refusal PathTurnCheck::firstRefusal(
     const double incoming = (back == i ? start_heading : headingBetween(points[back], points[i])) + (reverse_ ? M_PI : 0);
     const double outgoing = (ahead == i ? incoming : headingBetween(points[i], points[ahead]) + (reverse_ ? M_PI : 0));
     const auto pose = [&](double yaw) { return StateVec(points[i].x(),points[i].y(),points[i].z(),yaw); };
-    if (on_slope || !roomAt(points[i], incoming) ||
+    // Sharp turns on slopes are allowed: refusing them left robots locked
+    // across the SubT ramps, never rolled (2026-10-23).
+    if (!roomAt(points[i], incoming) ||
         (i > 0 && (!roomAt(points[i], outgoing) ||
-          (transition_ && !transition_(pose(incoming),pose(outgoing)))))) {
-      if (record && !first_refused_corner) {
-        first_refused_corner = RefusedCorner{points[i], turns[i], slope, on_slope};
-      }
-      return on_slope ? Refusal::kSlope : Refusal::kRoom;
-    }
+          (transition_ && !transition_(pose(incoming),pose(outgoing))))))
+      return Refusal::kRoom;
   }
   return Refusal::kNone;
 }
 
 bool PathTurnCheck::sharpTurnAllowedAt(const Eigen::Vector3d& position) {
-  return slopeAt(position) <= kLevelGroundSlopeRad && roomAt(position);
+  return roomAt(position);
 }
 
 bool PathTurnCheck::admissible(const std::vector<Eigen::Vector3d>& points,
@@ -579,10 +435,7 @@ bool PathTurnCheck::operator()(const std::vector<Vertex*>& path) {
   std::vector<Eigen::Vector3d> points;
   points.reserve(path.size());
   for (const Vertex* v : path) points.push_back(v->state.head<3>());
-  switch (firstRefusal(points, path.front()->state[3] + (reverse_ ? M_PI : 0), true)) {
-    case Refusal::kSlope:
-      ++refused_on_slope;
-      return false;
+  switch (firstRefusal(points, path.front()->state[3] + (reverse_ ? M_PI : 0))) {
     case Refusal::kRoom:
       ++refused_without_room;
       return false;

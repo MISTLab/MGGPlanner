@@ -42,8 +42,10 @@ class KnownFreeBodyVolumes {
   /// actual chassis poses (not an enlarged swept AABB), newest 20 metres.
   void addTrajectory(const MapInterface& map, const RobotParams& robot,
                      const std::vector<StateVec>& poses);
+  /// `footprint`: the body's part of the cell (MapInterface::getStaticCellStatus).
   VoxelStatus strictColumnStatus(const MapInterface& map,
-      const Eigen::Vector2d& cell, double lower, double upper) const;
+      const Eigen::Vector2d& cell, double lower, double upper,
+      const Eigen::AlignedBox2d* footprint = nullptr) const;
  private:
   using ColumnKey = std::pair<long long, long long>;
   static ColumnKey key(const Eigen::Vector2d& cell) {

@@ -278,11 +278,10 @@ struct PlanningParams {
   /// scout Task 15).
   /// Not an upstream parameter.
   double aerial_viewpoint_clearance_margin = 0.65;
-  /// Whether a ground robot boxed in where it stands, with no room to turn
-  /// in place, may be sent straight back out along its heading when there is
-  /// no room ahead. SwarmDeck's Nav2
-  /// controllers drive backwards (DWB min_vel_x below zero). Not an
-  /// upstream parameter.
+  /// Whether the ground robot's controller drives backwards: a boxed-in
+  /// robot with no room to turn in place may then back straight out, and a
+  /// path may set off with either end of the body leading. Without it every
+  /// path is led by the front. Not an upstream parameter.
   bool departure_reverse_allowed = true;
   /// A ground robot never drives or turns onto space it has not observed
   /// (operator decision after run 5, 2026-09-25). At every pose of an edge

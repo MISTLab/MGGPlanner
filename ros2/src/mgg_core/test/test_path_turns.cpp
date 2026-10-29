@@ -74,29 +74,6 @@ double rampGround(double x) {
   return std::tan(16.0 * kDeg) * std::min(std::max(x, 0.0), 3.0);
 }
 
-/// The lattice a planner would lay over the ramp: 0.4 m cells, each vertex
-/// 0.5 m above the ground.
-void addRampLattice(GraphManager& graph) {
-  for (int i = -5; i <= 15; ++i) {
-    for (int j = -3; j <= 8; ++j) {
-      const double x = 0.4 * i;
-      const double y = 0.4 * j;
-      graph.addVertex(new Vertex(graph.generateVertexID(),
-                                 StateVec(x, y, rampGround(x) + 0.5, 0.0)));
-    }
-  }
-}
-
-TEST(TerrainSlope, FitsTheGroundUnderTheLattice) {
-  GraphManager ground;
-  addRampLattice(ground);
-  const Vertex on_ramp(-1, StateVec(1.6, 0.8, rampGround(1.6) + 0.5, 0.0));
-  EXPECT_NEAR(mgg::terrainSlope(ground, on_ramp, 0.8), 16.0 * kDeg,
-              0.1 * kDeg);
-  const Vertex level(-1, StateVec(5.2, 0.8, rampGround(5.2) + 0.5, 0.0));
-  EXPECT_NEAR(mgg::terrainSlope(ground, level, 0.8), 0.0, 1e-9);
-}
-
 RobotParams robot() {
   RobotParams r;
   r.type = mgg::RobotType::kGroundRobot;
@@ -104,96 +81,13 @@ RobotParams robot() {
   return r;
 }
 
-TEST(TerrainSlope, FailsClosedWhereNoPlaneCanBeFitted) {
-  // Two vertices, only vertices without ground under them, or vertices in
-  // a line fit no plane: the slope is unknown and reads as steep, so no
-  // sharp turn is made there. It read as level, which let a Scout start a
-  // 70 degree turn on a rock pile (run 4, 2026-09-23).
-  GraphManager sparse;
-  sparse.addVertex(new Vertex(0, StateVec(0, 0, 0, 0)));
-  sparse.addVertex(new Vertex(1, StateVec(0.4, 0, 0.3, 0)));
-  EXPECT_DOUBLE_EQ(mgg::terrainSlope(sparse, *sparse.getVertex(0), 1.0),
-                   mgg::kUnknownSlopeRad);
-  auto* hanging = new Vertex(2, StateVec(0, 0.4, 0.3, 0));
-  hanging->is_hanging = true;
-  sparse.addVertex(hanging);
-  EXPECT_DOUBLE_EQ(mgg::terrainSlope(sparse, *sparse.getVertex(0), 1.0),
-                   mgg::kUnknownSlopeRad);
-  sparse.addVertex(new Vertex(3, StateVec(0.8, 0, 0.0, 0)));
-  EXPECT_DOUBLE_EQ(mgg::terrainSlope(sparse, *sparse.getVertex(0), 1.0),
-                   mgg::kUnknownSlopeRad);
-  EXPECT_GT(mgg::kUnknownSlopeRad, mgg::kLevelGroundSlopeRad);
-
-  // So a sharp turn where the lattice is too sparse to measure is refused.
-  PathTurnCheck check(sparse, robot());
-  EXPECT_FALSE(check.sharpTurnAllowedAt(Eigen::Vector3d(0, 0, 0)));
-  auto path = std::vector<Vertex*>{new Vertex(10, StateVec(0, 0, 0, 0)),
-                                   new Vertex(11, StateVec(0, 0.8, 0, 0))};
-  EXPECT_FALSE(check(path));
-  EXPECT_EQ(check.refused_on_slope, 1);
-  for (Vertex* v : path) delete v;
-}
-
-TEST(PathTurnCheck, RecordsFirstRefusedCornerWithoutChangingTheVeto) {
+TEST(PathTurnCheck, ASharpTurnWithoutRoomIsRefused) {
   GraphManager graph;
   Vertex a(0, StateVec(0, 0, 0.5, 0));
   Vertex b(1, StateVec(0, 1, 0.5, 0));
-  for (const bool sloped : {false, true}) {
-    PathTurnCheck check(graph, robot(), [](const StateVec&) { return false; },
-                        [sloped](const Eigen::Vector3d&) {
-                          return sloped ? 16 * kDeg : 0.0;
-                        });
-    ASSERT_FALSE(check({&a, &b}));
-    ASSERT_TRUE(check.first_refused_corner);
-    EXPECT_TRUE(check.first_refused_corner->position.isApprox(a.state.head<3>()));
-    EXPECT_NEAR(check.first_refused_corner->turn, M_PI_2, 1e-9);
-    EXPECT_EQ(check.first_refused_corner->on_slope, sloped);
-    EXPECT_EQ(check.refused_on_slope, sloped ? 1 : 0);
-    EXPECT_EQ(check.refused_without_room, sloped ? 0 : 1);
-  }
-}
-
-TEST(PathTurnCheck, TheRobotsTiltIsItsSlopeWhereTheLatticeCannotMeasureIt) {
-  // Run 6: robot_3 and robot_1 stood where the lattice had no vertex with
-  // ground within a robot's length, and every path turning there was
-  // refused as on a slope, for the whole run. Where the robot stands, its
-  // own tilt is the slope of the ground it rests on.
-  GraphManager sparse;
-  auto* root = new Vertex(0, StateVec(0, 0, 0.5, 0));
-  root->is_hanging = true;
-  sparse.addVertex(root);
-  sparse.addVertex(new Vertex(1, StateVec(2.0, 0, 0.5, 0)));
-  const Eigen::Vector3d at_root(0, 0, 0.5);
-  const Eigen::Vector3d elsewhere(2.0, 0, 0.5);
-  const auto turning_path = [](int first_id) {
-    return std::vector<Vertex*>{new Vertex(first_id, StateVec(0, 0, 0.5, 0)),
-                                new Vertex(first_id + 1,
-                                           StateVec(0, 0.8, 0.5, 0))};
-  };
-
-  PathTurnCheck level(sparse, robot());
-  level.setRobotTilt(at_root, 3.0 * M_PI / 180.0);
-  EXPECT_TRUE(level.sharpTurnAllowedAt(at_root));
-  auto path = turning_path(10);
-  EXPECT_TRUE(level(path));
-  // Elsewhere an unknown slope stays steep.
-  EXPECT_FALSE(level.sharpTurnAllowedAt(elsewhere));
-
-  // Tilted past the level-ground limit, the turn is refused as before.
-  PathTurnCheck tilted(sparse, robot());
-  tilted.setRobotTilt(at_root, 10.0 * M_PI / 180.0);
-  EXPECT_FALSE(tilted.sharpTurnAllowedAt(at_root));
-  EXPECT_FALSE(tilted(path));
-  EXPECT_EQ(tilted.refused_on_slope, 1);
-
-  // A slope the lattice measures wins over the tilt.
-  GraphManager ramp;
-  addRampLattice(ramp);
-  PathTurnCheck on_ramp(ramp, robot());
-  const Eigen::Vector3d mid_ramp(1.0, 0.0, rampGround(1.0) + 0.5);
-  on_ramp.setRobotTilt(mid_ramp, 0.0);
-  EXPECT_FALSE(on_ramp.sharpTurnAllowedAt(mid_ramp));
-  for (Vertex* v : path) delete v;
+  PathTurnCheck check(graph, robot(), [](const StateVec&) { return false; });
+  EXPECT_FALSE(check({&a, &b}));
+  EXPECT_EQ(check.refused_without_room, 1);
 }
 
 /// Vertices at the given (x, y) lattice points over the ramp, chained.
@@ -213,41 +107,6 @@ std::vector<Eigen::Vector2d> line(Eigen::Vector2d from, Eigen::Vector2d step,
   std::vector<Eigen::Vector2d> out;
   for (int i = 0; i < count; ++i) out.push_back(from + i * step);
   return out;
-}
-
-TEST(PathTurnCheck, RampDrivenAlongItsAxisIsAllowed) {
-  GraphManager ground;
-  addRampLattice(ground);
-  PathTurnCheck check(ground, robot());
-  // From the level ground below, straight up the ramp and onto the top.
-  auto path = rampPath(line({-1.2, 0.8}, {0.4, 0.0}, 14), 0.0);
-  EXPECT_TRUE(check(path));
-  // And down it, facing downhill.
-  std::reverse(path.begin(), path.end());
-  for (Vertex* v : path) v->state[3] = M_PI;
-  EXPECT_TRUE(check(path));
-  EXPECT_EQ(check.refused_on_slope, 0);
-  for (Vertex* v : path) delete v;
-}
-
-TEST(PathTurnCheck, SharpTurnOnTheRampIsRefused) {
-  GraphManager ground;
-  addRampLattice(ground);
-  PathTurnCheck check(ground, robot());
-  // Up the ramp to its middle, then a right angle across it.
-  auto on_ramp = line({-0.4, 0.0}, {0.4, 0.0}, 5);
-  const auto across = line({1.6, 0.4}, {0.0, 0.4}, 4);
-  on_ramp.insert(on_ramp.end(), across.begin(), across.end());
-  auto path = rampPath(on_ramp, 0.0);
-  EXPECT_FALSE(check(path));
-  EXPECT_EQ(check.refused_on_slope, 1);
-  for (Vertex* v : path) delete v;
-
-  // Standing on the ramp facing uphill, a path leaving across it turns
-  // where the robot stands.
-  auto from_ramp = rampPath(line({1.2, 0.0}, {0.0, 0.4}, 4), 0.0);
-  EXPECT_FALSE(check(from_ramp));
-  for (Vertex* v : from_ramp) delete v;
 }
 
 /// Flat ground with walls, 0 to 2 m tall, standing on the map's 0.2 m cells.
@@ -354,7 +213,7 @@ TEST(PathTurnCheck, ChecksIncomingAndOutgoingCentresAndCachesByHeading) {
   std::vector<double> checked;
   PathTurnCheck check(graph,bot,[&](const StateVec& s) {
     checked.push_back(s[3]); return std::abs(s[3]-M_PI/2) > .01;
-  }, [](const Eigen::Vector3d&) { return 0.; });
+  });
   EXPECT_FALSE(check.admissible({{-2,0,0},{0,0,0},{0,2,0}},0));
   ASSERT_EQ(checked.size(),2u);
   EXPECT_NEAR(checked[0],0,1e-12); EXPECT_NEAR(checked[1],M_PI/2,1e-12);
@@ -366,7 +225,7 @@ TEST(PathTurnCheck, StartSpinUsesOnlyIncomingChassisCentre) {
   bot.physical_center_offset = Eigen::Vector3d(-.16,0,0);
   PathTurnCheck check(graph,bot,[](const StateVec& s) {
     return std::abs(std::remainder(s[3]-M_PI,2*M_PI)) < .01;
-  }, [](const Eigen::Vector3d&) { return 0.; });
+  });
   EXPECT_TRUE(check.admissible({{0,0,0},{2,0,0}},M_PI));
 }
 
@@ -378,7 +237,7 @@ TEST(ViewpointClear, OffsetChassisCoversEveryArrivalHeading) {
   mgg::PlanningParams planning;
   planning.viewpoint_clearance_margin = 0;
   planning.min_observed_ground_fraction = 0;
-  EXPECT_FALSE(mgg::viewpointClear(wall,bot,planning,StateVec(0,0,.5,0),0));
+  EXPECT_FALSE(mgg::viewpointClear(wall,bot,planning,StateVec(0,0,.5,0)));
 }
 
 TEST(PathTurnCheck, ReverseCornerChecksChassisNotTravelHeading) {
@@ -394,9 +253,8 @@ TEST(PathTurnCheck, ReverseCornerChecksChassisNotTravelHeading) {
     }
   } wall;
   auto room = [&](const StateVec& pose) { return mgg::turnClear(wall,bot,pose); };
-  auto slope = [](const Eigen::Vector3d&) { return 0.; };
-  PathTurnCheck forward(graph,bot,room,slope);
-  PathTurnCheck reverse(graph,bot,room,slope,true);
+  PathTurnCheck forward(graph,bot,room);
+  PathTurnCheck reverse(graph,bot,room,true);
   const std::vector<Eigen::Vector3d> path{{-2,0,.5},{0,0,.5},{0,2,.5}};
   EXPECT_TRUE(forward.admissible(path,0));
   EXPECT_FALSE(reverse.admissible(path,0));
@@ -424,7 +282,7 @@ TEST(PathTurnCheck, SearchRequestsYawIndependentEnvelope) {
   bool unknown=false;
   PathTurnCheck check(graph,robot(),[&](const StateVec& s) {
     unknown=!std::isfinite(s[3]); return true;
-  },[](const Eigen::Vector3d&) { return 0.; });
+  });
   EXPECT_TRUE(check.sharpTurnAllowedAt({0,0,0})); EXPECT_TRUE(unknown);
 }
 
@@ -515,241 +373,6 @@ TEST(ViewpointClear, ADronesPathEndsItsRadiusAndTheAerialMarginFromWalls) {
                                   StateVec(0.1, 0.2, 0.5, 0.0)));
   EXPECT_FALSE(mgg::viewpointClear(wall, drone, planning,
                                    StateVec(0.1, 0.3, 0.5, 0.0)));
-}
-
-/// Open space over ground at `height`(x, y), where it has a value; the
-/// map has no ground elsewhere. Only the ground below a point is answered.
-class Ground : public Walls {
- public:
-  explicit Ground(std::function<std::optional<double>(double, double)> height)
-      : Walls([](double, double) { return false; }),
-        height_(std::move(height)) {}
-  VoxelStatus getGroundRayStatus(const Eigen::Vector3d& from,
-                                 const Eigen::Vector3d&, bool,
-                                 Eigen::Vector3d& end) const override {
-    const std::optional<double> h = height_(from.x(), from.y());
-    if (!h) return VoxelStatus::kUnknown;
-    end = Eigen::Vector3d(from.x(), from.y(), *h);
-    return VoxelStatus::kOccupied;
-  }
-
- private:
-  std::function<std::optional<double>(double, double)> height_;
-};
-
-TEST(GroundSlope, AWallBesideLevelFloorIsNotARamp) {
-  const Ground wall([](double x, double) { return x > 0.5 ? 0.5 : 0.0; });
-  mgg::PlanningParams planning;
-  planning.max_step_height = 0.15;
-  const mgg::GroundProjection ground(wall, planning);
-  EXPECT_NEAR(mgg::groundSlope(ground, {0, 0, 0.6}, 1.0), 0.0, 1e-6);
-  const Ground ramp([](double x, double) { return x * std::tan(16 * kDeg); });
-  const mgg::GroundProjection sloped(ramp, planning);
-  EXPECT_NEAR(mgg::groundSlope(sloped, {0, 0, 0.6}, 1.0), 16 * kDeg, 1e-6);
-}
-
-TEST(PathTurns, LevelImuOverridesANoisyMapAtTheRouteStartOnly) {
-  GraphManager graph;
-  graph.addVertex(new Vertex(0, StateVec(0, 0, 0, 0)));
-  PathTurnCheck check(graph, robot(), {},
-                      [](const Eigen::Vector3d&) { return 20 * kDeg; });
-  check.setRobotTilt({0, 0, 0}, 3 * kDeg);
-  EXPECT_NEAR(check.slopeAt({0, 0, 0}), 3 * kDeg, 1e-9);
-  EXPECT_NEAR(check.slopeAt({1, 0, 0}), 20 * kDeg, 1e-9);
-  check.setRobotTilt({0, 0, 0}, 4 * kDeg);
-  EXPECT_NEAR(check.slopeAt({0, 0, 0}), 20 * kDeg, 1e-9);
-}
-
-TEST(GroundSlope, WellSpannedLatticeCanLowerAWallBiasedMapSlope) {
-  const Ground wall([](double x, double) { return x > 0.4 ? 0.14 : 0.0; });
-  const mgg::PlanningParams planning;
-  const mgg::GroundProjection ground(wall, planning);
-  GraphManager lattice;
-  for (int x = -1; x <= 1; ++x)
-    for (int y = -1; y <= 1; ++y)
-      lattice.addVertex(new Vertex(lattice.generateVertexID(),
-                                  StateVec(x * 0.5, y * 0.5, 0.5, 0)));
-  ASSERT_GT(mgg::groundSlope(ground, {0, 0, 0.5}, 0.8), kDeg);
-  EXPECT_NEAR(mgg::groundSlope(ground, {0, 0, 0.5}, 0.8, &lattice), 0, 1e-9);
-}
-
-TEST(GroundSlope, SparseOrNarrowLatticeCannotFlattenARealRamp) {
-  const Ground ramp([](double x, double) { return x * std::tan(16 * kDeg); });
-  const mgg::PlanningParams planning;
-  const mgg::GroundProjection ground(ramp, planning);
-  for (int scene = 0; scene < 3; ++scene) {
-    SCOPED_TRACE(scene);
-    GraphManager lattice;
-    for (int x = -1; x <= 1; ++x) {
-      for (int y = -1; y <= 1; ++y) {
-        if (scene == 0 && x != 0 && y != 0) continue;  // Only five vertices.
-        const Eigen::Vector2d at = scene == 0 ? Eigen::Vector2d(0.6*x, 0.6*y)
-            : scene == 1 ? Eigen::Vector2d(0.3*x, 0.3*y)
-                         : Eigen::Vector2d(0.5*x, 0.5*x + 0.04*y);
-        // Aliased flat measurements must not override the real map ramp:
-        // too few vertices, insufficient span, or a rotated narrow strip.
-        lattice.addVertex(new Vertex(lattice.generateVertexID(),
-                                     StateVec(at.x(), at.y(), 0.5, 0)));
-      }
-    }
-    EXPECT_NEAR(mgg::groundSlope(ground, {0, 0, 0.5}, 0.8, &lattice),
-                16 * kDeg, 1e-6);
-  }
-}
-
-TEST(GroundSlope, FitsTheMappedGroundAndFailsClosedWithoutIt) {
-  const Ground ramp([](double x, double) { return rampGround(x); });
-  const mgg::PlanningParams planning;
-  const mgg::GroundProjection ground(ramp, planning);
-  const auto above = [](double x) {
-    return Eigen::Vector3d(x, 0.3, rampGround(x) + 0.5);
-  };
-  EXPECT_NEAR(mgg::groundSlope(ground, above(1.5), 0.8), 16.0 * kDeg,
-              1e-6);
-  EXPECT_NEAR(mgg::groundSlope(ground, above(5.0), 0.8), 0.0, 1e-9);
-
-  // Ground mapped only along a line, or not at all: unknown, so steep.
-  const Ground strip([](double, double y) -> std::optional<double> {
-    if (std::abs(y) < 0.1) return 0.0;
-    return std::nullopt;
-  });
-  const mgg::GroundProjection strip_ground(strip, planning);
-  EXPECT_DOUBLE_EQ(
-      mgg::groundSlope(strip_ground, Eigen::Vector3d(0, 0, 0.5), 0.8),
-      mgg::kUnknownSlopeRad);
-  const Ground none([](double, double) { return std::nullopt; });
-  const mgg::GroundProjection no_ground(none, planning);
-  EXPECT_DOUBLE_EQ(
-      mgg::groundSlope(no_ground, Eigen::Vector3d(0, 0, 0.5), 0.8),
-      mgg::kUnknownSlopeRad);
-}
-
-TEST(ChooseTurnCompliantRoute, RouteHomeTurnsOnLevelGroundRatherThanOnTheRamp) {
-  // Run 4, robot_0: the route home over the global graph turned on the 16
-  // degree SubT ramp and the Bunker stalled there. The global graph's
-  // vertices lie a metre apart. The robot R stands on the level top, x 4,
-  // facing down the ramp; home H is on the level ground below, off to the
-  // side. The shortest way goes down the ramp's axis and turns across it at
-  // x 2; the other turns on the level top and runs down the fall line.
-  GraphManager graph;
-  const auto at = [&graph](double x, double y) {
-    auto* v = new Vertex(graph.generateVertexID(),
-                         StateVec(x, y, rampGround(x) + 0.5, M_PI));
-    graph.addVertex(v);
-    return v;
-  };
-  const auto link = [&graph](Vertex* u, Vertex* v) {
-    graph.addEdge(u, v, (u->state - v->state).head<3>().norm());
-  };
-  Vertex* home = at(-1, 3);
-  std::vector<Vertex*> row = {home};  // y 3, from x -1 to 4
-  for (int x = 0; x <= 4; ++x) {
-    row.push_back(at(x, 3));
-    link(row[row.size() - 2], row.back());
-  }
-  Vertex* robot_at = at(4, 0);
-  std::vector<Vertex*> side = {robot_at, at(4, 1), at(4, 2), row.back()};
-  link(side[0], side[1]);
-  link(side[1], side[2]);
-  link(side[2], side[3]);
-  Vertex* axis3 = at(3, 0);
-  Vertex* axis2 = at(2, 0);
-  Vertex* across1 = at(2, 1);
-  Vertex* across2 = at(2, 2);
-  link(robot_at, axis3);
-  link(axis3, axis2);
-  link(axis2, across1);
-  link(across1, across2);
-  link(across2, row[2]);  // (1, 3), diagonally
-
-  mgg::ShortestPathsReport rep;
-  ASSERT_TRUE(graph.findShortestPaths(robot_at->id, rep));
-  std::vector<Vertex*> shortest;
-  graph.getShortestPath(home->id, rep, true, shortest);
-  ASSERT_EQ(shortest,
-            (std::vector<Vertex*>{robot_at, axis3, axis2, across1, across2,
-                                  row[2], row[1], home}));
-
-  const Ground ramp([](double x, double) { return rampGround(x); });
-  const mgg::PlanningParams planning;
-  const mgg::GroundProjection ground(ramp, planning);
-  const mgg::SlopeFn slope = [&ground](const Eigen::Vector3d& p) {
-    return mgg::groundSlope(ground, p, 0.8);
-  };
-  PathTurnCheck check(graph, robot(), nullptr, slope);
-  std::vector<Vertex*> route = shortest;
-  const mgg::RouteTurnChoice choice =
-      mgg::chooseTurnCompliantRoute(graph, check, {}, M_PI, route, 1000);
-  EXPECT_TRUE(choice.searched);
-  EXPECT_TRUE(choice.detour);
-  EXPECT_FALSE(choice.fallback);
-  EXPECT_FALSE(choice.capped);
-  std::vector<Vertex*> expected = side;
-  expected.insert(expected.end(), row.rbegin() + 1, row.rend());
-  EXPECT_EQ(route, expected);
-
-  // Measured from the graph's own vertices, a metre apart, the slope is
-  // unknown even on the level top: no turn would be allowed anywhere.
-  PathTurnCheck from_vertices(graph, robot());
-  EXPECT_FALSE(from_vertices.sharpTurnAllowedAt(robot_at->state.head<3>()));
-
-  // With no room to turn on the top either, no route complies, and the
-  // shortest is kept as it was.
-  PathTurnCheck boxed(graph, robot(), [](const StateVec&) { return false; },
-                      slope);
-  route = shortest;
-  const mgg::RouteTurnChoice kept =
-      mgg::chooseTurnCompliantRoute(graph, boxed, {}, M_PI, route, 1000);
-  EXPECT_TRUE(kept.fallback);
-  EXPECT_FALSE(kept.detour);
-  EXPECT_EQ(route, shortest);
-}
-
-TEST(PathTurnCheck, ShortcutMakesNoTurnTheChosenPathDidNotHave) {
-  // Review r0, P1 1: segment headings of 0, 30, 60 and 90 degrees, one
-  // metre each, over the 16 degree ramp. Each turn is 30 degrees, so the
-  // path is chosen; joining the segments in pairs gives headings of 15 and
-  // 75 degrees, a 60 degree turn on the ramp.
-  GraphManager ground;
-  addRampLattice(ground);
-  std::vector<Eigen::Vector2d> at = {{0.2, 0.0}};
-  for (double heading : {0.0, 30.0, 60.0, 90.0}) {
-    at.push_back(at.back() + Eigen::Vector2d(std::cos(heading * kDeg),
-                                             std::sin(heading * kDeg)));
-  }
-  const auto branch = rampPath(at, 0.0);
-  GraphManager graph;
-  graph.addVertex(branch.front());
-  for (std::size_t i = 1; i < branch.size(); ++i) {
-    graph.addVertex(branch[i]);
-    graph.addEdge(branch[i], branch[i - 1], 1.0);
-  }
-  branch.back()->vol_gain.gain = 100.0;
-  PathTurnCheck check(ground, robot());
-
-  // The planner's shortcut, with only leaps over one point free.
-  mgg::PathType points;
-  for (const Vertex* v : branch) points.push_back(v->state.head<3>());
-  const auto index = [&points](const Eigen::Vector3d& p) {
-    return std::find(points.begin(), points.end(), p) - points.begin();
-  };
-  const mgg::SegmentFreeFn skip_one = [&index](const Eigen::Vector3d& a,
-                                               const Eigen::Vector3d& b) {
-    return index(b) - index(a) <= 2;
-  };
-  const mgg::PathOkFn turns_ok = [&check](const mgg::PathType& p) {
-    return check.admissible(p, 0.0);
-  };
-  ASSERT_TRUE(turns_ok(points));
-  const mgg::PathType plain = mgg::shortcutPath(points, skip_one);
-  ASSERT_EQ(plain.size(), 3u);
-  EXPECT_FALSE(turns_ok(plain));  // what the planner used to send
-
-  const mgg::PathType kept = mgg::shortcutPath(points, skip_one, turns_ok);
-  EXPECT_TRUE(turns_ok(kept));
-  EXPECT_LT(kept.size(), points.size());  // it still shortcuts where it can
-  EXPECT_EQ(kept.front(), points.front());
-  EXPECT_EQ(kept.back(), points.back());
 }
 
 TEST(FindTurnCompliantRoutes, StopsAtItsBound) {
@@ -855,23 +478,6 @@ TEST(PathTurns, TheTurnCompliantSearchLeavesOutBlockedEdges) {
       mgg::findTurnCompliantRoutes(graph, 0.0, 0.8, {f->id}, not_at_a, 100);
   ASSERT_EQ(open.to.count(f->id), 1u);
   EXPECT_EQ(open.to.at(f->id).path, (std::vector<Vertex*>{r, b, c, f}));
-}
-
-// Review r0 (mgg-run8): the outward lattice holds one vertex per position,
-// and round some ends too few to fit the ground's slope. Where the graph
-// cannot measure it, the slope is taken from `unmeasured`, e.g. the map's
-// groundSlope; the robot's own tilt at its root still comes first.
-TEST(PathTurns, AnUnmeasuredSlopeIsTakenFromTheFallback) {
-  GraphManager sparse;
-  sparse.addVertex(new Vertex(0, StateVec(0, 0, 0, 0)));
-  sparse.addVertex(new Vertex(1, StateVec(0.4, 0, 0.1, 0)));
-  PathTurnCheck check(sparse, robot());
-  EXPECT_GE(check.slopeAt({0.4, 0, 0.1}), mgg::kUnknownSlopeRad);
-  PathTurnCheck with_map(sparse, robot());
-  with_map.setUnmeasuredSlope([](const Eigen::Vector3d&) { return 0.2; });
-  with_map.setRobotTilt({0.0, 0.0, 0.0}, 0.05);
-  EXPECT_DOUBLE_EQ(with_map.slopeAt({0.4, 0, 0.1}), 0.2);
-  EXPECT_DOUBLE_EQ(with_map.slopeAt({0.0, 0.0, 0.0}), 0.05);
 }
 
 }  // namespace

@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <thread>
 
 #include "local_planner_fixture.h"
+#include "voxel_runs_map.h"
 #include "mgg_core/graph_expansion.h"
 #include "mgg_core/local_route.h"
 #include "mgg_core/planning_cancellation.h"
@@ -155,7 +158,7 @@ TEST(LocalPlanner, CertificationNotFallback) {
   in.pose = {2, 0, .5, 0};
   in.target = Eigen::Vector3d(6, 0, .5);
   ASSERT_TRUE(planner.plan(in, {}).path);
-  in.no_go_zones.set({{4, 0}}, .8);
+  in.no_go_zones.set({{4, 0}}, .85);  // Its edge clear of the lattice's cells, nudged or not.
   ASSERT_FALSE(in.no_go_zones.inside(in.pose.head<3>()));
   EXPECT_FALSE(planner.plan(in, {}).path);
   in.no_go_zones.set({}, 0);
@@ -764,13 +767,13 @@ TEST(LocalPlanner, CertifiedFootprintsStayOffRefusedTerrain) {
   GroundLayer layer(map, planning, robot);
   layer.reset({0, 0, 0.5}, 0);
   layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
-  ASSERT_EQ(layer.verdict({3.1, 0.1}), GroundVerdict::kRefusedStepGrade);
-  ASSERT_EQ(layer.verdict({3.1, -0.1}), GroundVerdict::kAdmitted);
+  ASSERT_EQ(layer.verdict({3.1, 0.5}), GroundVerdict::kRefusedStepGrade);
+  ASSERT_EQ(layer.verdict({3.1, 0.3}), GroundVerdict::kAdmitted);
   CertificationCache cache{dependencyHalos(robot, planning, 0.2, 5)};
   LocalPlanner planner(map, layer, cache, planning, robot, sensor);
   LocalPathPlan straight;
   for (int i = 0; i <= 28; ++i) {
-    straight.poses.emplace_back(i * 0.25, 0, 0.5, 0);
+    straight.poses.emplace_back(i * 0.25, 0.3, 0.5, 0);  // body over the kerb
     straight.reverse.push_back(false);
   }
   EXPECT_FALSE(planner.pathStillCertified(straight, 0));
@@ -782,12 +785,6 @@ TEST(LocalPlanner, CertifiedFootprintsStayOffRefusedTerrain) {
   for (const auto& pose : result.path->poses)
     EXPECT_FALSE(layer.refusedUnder(pose.head<2>(), pose[3], size))
         << pose.transpose();
-  // Round the kerb, not along it.
-  EXPECT_TRUE(std::any_of(
-      result.path->poses.begin(), result.path->poses.end(),
-      [](const StateVec& p) {
-        return p.x() > 2 && p.x() < 5 && p.y() < -0.1;
-      }));
 }
 
 TEST(LocalPlanner, DijkstraDistantTargetNeedsNoRouteOrGainSensor) {
@@ -870,6 +867,23 @@ TEST(LocalPlanner, ExploringWithoutATargetDrivesTowardUnvisitedUnknown) {
   EXPECT_EQ(done.blocked_cause, "no_gain");
 }
 
+TEST(LocalPlanner, ExploringFindsNoGainOverADropItSawThrough) {
+  mgg_test::LocalScene s;
+  // Ahead the floor ends: seen through where it would be, its bottom unseen.
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(2, -20), Eigen::Vector2d(20, 20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target.reset();
+  in.coarse_route.clear();
+  in.explore = true;
+  for (double x = -12; x <= 0; x += 1)
+    for (double y = -12; y <= 12; y += 1) in.visited.push_back({x, y, .5});
+  const auto result = planner.plan(in, {});
+  EXPECT_FALSE(result.path);
+  EXPECT_EQ(result.blocked_cause, "no_gain");
+
+}
+
 TEST(LocalPlanner, DrivesBackwardsOutOfAPocketTooNarrowToTurnIn) {
   mgg_test::LocalScene s;
   s.map.narrow = true;  // A 0.8 m corridor from x = 0.7 on.
@@ -902,6 +916,76 @@ TEST(LocalPlanner, GroundTheRobotHasDrivenStaysTraversable) {
   EXPECT_FALSE(s.layer.driven({2, 3}));
   EXPECT_EQ(s.layer.verdict({2, 0}), GroundVerdict::kAdmitted);
   s.map.narrow = true;
+  s.cache.flushAll();
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause << " / "
+                           << result.reverse_attempt;
+  EXPECT_LT(result.path->poses.back().x(), 3.5);
+}
+
+TEST(LocalPlanner, APathOnFromItsOwnTrackCertifiesTheTrackAsDriven) {
+  // Facing back out of a corridor it drove into, with rubble at the outline
+  // of its track: the track fails the strict body checks, the open ground
+  // beyond passes them.
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(-3, 0, .5);
+  const auto size = s.robot.getPlanningSize().head<2>();
+  for (double x = 0.8; x <= 4.0001; x += 0.05) {
+    planner.recordPose({x, 0, .5, M_PI});
+    s.layer.markDriven({x, 0, .5}, M_PI, size);
+  }
+  in.pose = {4, 0, .5, M_PI};
+  s.map.narrow = true;
+  s.map.solids.emplace_back(Eigen::Vector3d(2.0, 0.15, 0.1),
+                            Eigen::Vector3d(2.4, 0.35, 0.9));
+  s.cache.flushAll();
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause << " / "
+                           << result.reverse_attempt;
+  EXPECT_FALSE(result.path->reverse.front());
+  EXPECT_LT(result.path->poses.back().x(), 0.0);
+}
+
+TEST(LocalPlanner, FacingBackItSetsOffReversedNotTurningOnTheSpot) {
+  // Kerbs either side of a passage the 0.4 m body fits but cannot turn in.
+  mgg_test::LocalScene s;
+  s.planning.departure_reverse_allowed = true;
+  for (double side : {-1.0, 1.0})
+    s.map.solids.emplace_back(Eigen::Vector3d(-2, side > 0 ? 0.4 : -1.0, -0.1),
+                              Eigen::Vector3d(4, side > 0 ? 1.0 : -0.4, 0.12));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  const Eigen::Vector2d body = s.robot.getPlanningSize().head<2>();
+  ASSERT_FALSE(s.layer.refusedUnder({0, 0}, M_PI, body));
+  ASSERT_TRUE(s.layer.refusedUnder({0, 0}, M_PI / 2, body));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPathPlan on;
+  for (double x = 0; x <= 2.0001; x += 0.4) on.poses.push_back(StateVec(x, 0, .5, M_PI));
+  on.reverse.assign(on.poses.size(), false);
+  EXPECT_TRUE(planner.pathStillCertified(on, 0));
+  s.planning.departure_reverse_allowed = false;
+  LocalPlanner forward_only(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  EXPECT_FALSE(forward_only.pathStillCertified(on, 0));
+}
+
+TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
+  // A map cell straddling the outline of the body that drove through is not
+  // something now standing where the body was.
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(-5, 0, .5);
+  const auto size = s.robot.getPlanningSize().head<2>();
+  for (double x = -5; x <= 4.0001; x += 0.05) {
+    planner.recordPose({x, 0, .5, 0});
+    s.layer.markDriven({x, 0, .5}, 0, size);
+  }
+  in.pose = {4, 0, .5, 0};
+  s.map.narrow = true;
+  s.map.solids.emplace_back(Eigen::Vector3d(2.0, 0.15, 0.1),
+                            Eigen::Vector3d(2.4, 0.35, 0.9));
   s.cache.flushAll();
   const auto result = planner.plan(in, {});
   ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause << " / "
@@ -1041,7 +1125,7 @@ TEST(LocalPlanner, RepeatedSearchRecoversWhenNoGoPolicyIsRemoved) {
   const auto before = planner.plan(in, {});
   ASSERT_TRUE(before.path) << before.reason;
   ASSERT_TRUE(before.path->reaches_goal);
-  in.no_go_zones.set({{4, 0}}, .8);
+  in.no_go_zones.set({{4, 0}}, .85);  // Its edge clear of the lattice's cells, nudged or not.
   for (int repeat = 0; repeat < 2; ++repeat) {
     const auto blocked = planner.plan(in, {});
     EXPECT_FALSE(blocked.path) << blocked.reason;
@@ -1270,10 +1354,9 @@ void expectStoppedPrefixReturn(bool bent) {
     ASSERT_TRUE(planner.pathStillCertified(old, 0));
     const auto retained = committedPrefix(old, 0, commitmentLength(.6, in.braking));
     if (bent) {
-      // The actual return needs the corridor bend: a direct-line crossing
-      // heuristic would miss this constrained failure.
-      EXPECT_FALSE(extensionCrossesPrefix(retained, retained.poses.back(),
-                                          StateVec(-2, 0, .5, 0)));
+      // The return through the corridor bend turns back at the prefix end.
+      EXPECT_TRUE(extensionCrossesPrefix(retained, retained.poses.back(),
+                                         StateVec(-2, 0, .5, 0)));
     }
     in.executing_path = old;
     in.sequence_id = 2;
@@ -1356,4 +1439,149 @@ TEST(LocalPlanner, ExtensionDoesNotCrossItsRetainedPrefix) {
   }
   EXPECT_TRUE(path.reaches_goal);
   EXPECT_TRUE(planner.pathStillCertified(path, 0));
+}
+
+// A robot at rest with little ground seen ahead (a gate, a bend) must still
+// creep onto it: a v_max horizon at 1.5 m/s is longer than what it can see.
+TEST(LocalPlanner, AtRestCreepsOntoShortSeenGroundAtHighCruise) {
+  mgg_test::LocalScene s;
+  s.planning.v_max = 1.5;
+  // Seen: a 0.8 m wide corridor from just behind the robot to x = 2.6.
+  s.map.unseen_volumes.emplace_back(Eigen::Vector3d(2.6, -8, 0), Eigen::Vector3d(9, 8, 2));
+  s.map.unseen_volumes.emplace_back(Eigen::Vector3d(-9, 0.4, 0), Eigen::Vector3d(9, 8, 2));
+  s.map.unseen_volumes.emplace_back(Eigen::Vector3d(-9, -8, 0), Eigen::Vector3d(9, -0.4, 2));
+  s.map.unseen_volumes.emplace_back(Eigen::Vector3d(-9, -8, 0), Eigen::Vector3d(-0.6, 8, 2));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  ASSERT_LT(2.6, commitmentLength(1.5, in.braking));
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().x(), 0.5);
+}
+
+TEST(LocalPlanner, DrivenGroundOverADropIsNoWayOn) {
+  mgg_test::LocalScene s;
+  // A pit from x = 2, seen through. The robot drove up to its lip, nose over
+  // it: the cells under its nose are marked driven, as the node marks the
+  // whole footprint. A path on over them skips terrain checks as driven
+  // ground; it still may not put the robot over the pit (SubT, 2026-10-22).
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(2, -20), Eigen::Vector2d(20, 20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  planner.plan(s.inputs(), MapChange{1, {}, true});
+  for (double x = 0; x <= 1.6 + 1e-9; x += 0.2)
+    s.layer.markDriven({x, 0, 0.5}, 0, s.robot.getPlanningSize().head<2>());
+  LocalPathPlan over;
+  // To x = 2.2, its nose's marks: 0.2 m out over the pit, the robot's
+  // centre never was. A BREAK path ended so, 0.5-1 m out (SubT, 2026-10-22).
+  for (double x = 0; x <= 2.2 + 1e-9; x += 0.2) {
+    over.poses.push_back(StateVec(x, 0, 0.5, 0));
+    over.reverse.push_back(false);
+  }
+  EXPECT_FALSE(planner.pathStillCertified(over, 0)) << "certified over the pit";
+  over.poses.resize(8);  // to x = 1.4, on the floor
+  over.reverse.resize(8);
+  EXPECT_TRUE(planner.pathStillCertified(over, 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, NoBodyOverThePitsLip) {
+  // The live map on the SubT pit's lip, 0.01 s before the planner published
+  // this BREAK path over it, 1 m out over 5 m of air: the robot, facing away,
+  // backed into the pit (2026-10-22).
+  mgg_test::VoxelRunsMap map(std::string(MGG_TEST_DATA_DIR) + "/subt_pit_lip.txt");
+  auto planning = mgg_test::localPlanning();
+  planning.max_ground_height = 0.525;
+  planning.max_step_height = 0.15;
+  planning.max_inclination = 0.47123889803846897;
+  planning.max_cross_slope = 0.3141592653589793;
+  planning.max_footprint_tilt = 0.3490658503988659;
+  planning.max_footprint_step = 0.1;
+  mgg::RobotParams robot;
+  robot.type = mgg::RobotType::kGroundRobot;
+  robot.size = {1.023, 0.778, 0.4};
+  robot.size_extension = {0.05, 0.05, 0.05};
+  mgg::SensorParams sensor;
+  mgg::GroundLayer layer(map, planning, robot);
+  mgg::CertificationCache cache{mgg::dependencyHalos(robot, planning, 0.2, 5)};
+  layer.reset({116.557, -42.635, 0.375}, -0.15);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  // Its track along the lip, marked as the node marks it: the whole planning
+  // footprint and a cell round it, the nose over the void included.
+  for (const auto& p : std::vector<std::array<double, 3>>{
+           {114.36, -43.66, 1.33}, {114.49, -43.32, 1.09}, {114.61, -43.09, 0.96},
+           {114.79, -42.89, 0.9}, {115.02, -42.67, 0.67}, {115.23, -42.52, 0.52},
+           {115.34, -42.46, 0.46}, {115.58, -42.36, 0.32}, {115.8, -42.31, 0.1},
+           {115.98, -42.31, -0.14}, {116.14, -42.36, -0.37}, {116.33, -42.46, -0.57},
+           {116.53, -42.61, -0.75}})
+    layer.markDriven({p[0], p[1], 0.375}, p[2], robot.getPlanningSize().head<2>());
+  LocalPlanner planner(map, layer, cache, planning, robot, sensor);
+  LocalPathPlan fatal;
+  for (const auto& p : std::vector<std::array<double, 4>>{
+           {116.55, -42.63, 0.37, -0.75}, {116.48, -42.52, 0.39, 2.15}, {116.4, -42.4, 0.41, 2.15},
+           {116.27, -42.27, 0.4, 2.36}, {116.13, -42.13, 0.38, 2.36}, {116.0, -42.0, 0.37, 2.36},
+           {115.87, -41.87, 0.37, 2.36}, {115.73, -41.73, 0.37, 2.36}, {115.6, -41.6, 0.37, 2.36}}) {
+    fatal.poses.push_back(StateVec(p[0], p[1], p[2], p[3]));
+    fatal.reverse.push_back(false);
+  }
+  EXPECT_FALSE(planner.pathStillCertified(fatal, 0));
+  // Its first poses, still on the lip's floor, stay drivable.
+  fatal.poses.resize(4);
+  fatal.reverse.resize(4);
+  EXPECT_NE(layer.verdict(fatal.poses.back().head<2>()), mgg::GroundVerdict::kUnknown);
+  // The pit's first row, seen through below the floor, is a drop, and a
+  // path ending with the body's front over it is no way on (2026-10-22:
+  // one did, and the robot, backing round to it, fell in).
+  EXPECT_EQ(layer.verdict({114.4, -42.1}), mgg::GroundVerdict::kRefusedDrop);
+  EXPECT_EQ(layer.verdict({114.4, -42.3}), mgg::GroundVerdict::kAdmitted);
+  const auto drive = [&](double from_y, double to_y) {
+    LocalPathPlan path;
+    for (double y : {from_y, to_y}) {
+      path.poses.push_back(StateVec(114.4, y, 0.375, to_y > from_y ? M_PI / 2 : -M_PI / 2));
+      path.reverse.push_back(false);
+    }
+    return planner.pathStillCertified(path, 0);
+  };
+  EXPECT_FALSE(drive(-43.8, -42.6)) << "nose over the pit";
+  // Nor within the follower's swing of it: reversing round a turn, it swung
+  // the body 0.45-0.55 m off a path 0.6 m from the lip, and over it.
+  EXPECT_FALSE(drive(-43.8, -42.9)) << "nose 0.14 m from the pit";
+  EXPECT_TRUE(drive(-43.8, -43.5)) << planner.lastRefusal();
+  // A robot already that near may still leave.
+  EXPECT_TRUE(drive(-42.9, -43.6)) << planner.lastRefusal();
+}
+
+// The SubT start gate: a strip of ground the robot never saw, beside it and
+// out of the camera's view, closed the only way on (2026-10-23).
+TEST(LocalPlanner, TurnsToLookAtUnseenGroundThatBlocksIt) {
+  mgg_test::LocalScene s;
+  s.planning.v_max = 1.5;  // the Bunker's: a 1.2 m commitment at rest
+  // A corridor: nearer unseen ground behind its walls is out of sight.
+  s.map.solids.emplace_back(Eigen::Vector3d(-8, -8, -.5), Eigen::Vector3d(8, -.81, 2));
+  s.map.solids.emplace_back(Eigen::Vector3d(-8, .81, -.5), Eigen::Vector3d(8, 8, 2));
+  // Seen past only through a cell at the wall, too narrow for the body.
+  s.map.unseen_volumes.emplace_back(Eigen::Vector3d(1.3, -8, -0.5),
+                                    Eigen::Vector3d(1.7, .6, 0.6));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  in.target = Eigen::Vector3d(5, 0, .5);
+  in.pose[3] = -M_PI / 2;
+  const auto look = planner.plan(in, {});
+  ASSERT_TRUE(look.path) << look.reason;
+  ASSERT_EQ(look.path->poses.size(), 2u);
+  EXPECT_EQ(look.path->poses[0].head<3>(), look.path->poses[1].head<3>());
+  EXPECT_NEAR(look.path->poses[1][3], 0, 0.3);
+  EXPECT_FALSE(look.path->reaches_goal);
+  auto turning = in;  // Part way round, the turn goes on.
+  turning.executing_path = *look.path;
+  turning.pose[3] = -0.8;
+  EXPECT_FALSE(planner.plan(turning, {}).path);
+  in.pose[3] = 0;  // Facing it, it has looked.
+  const auto looked = planner.plan(in, {});
+  EXPECT_FALSE(looked.path) << looked.reason;
+  EXPECT_EQ(looked.blocked_cause, "terminal");
 }

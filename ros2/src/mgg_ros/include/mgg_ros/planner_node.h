@@ -153,28 +153,45 @@ class PlannerNode : public rclcpp::Node {
   std::optional<mgg::CoverageCellId> coverage_target_cell_;
   std::optional<Eigen::Vector3d> coverage_target_position_;
   static constexpr double kTargetArrivedM = 2.0;
-  static constexpr double kTargetRefusedS = 30.0;
-  // Deployment-frame position of the robot when it was given the held target.
-  Eigen::Vector3d coverage_target_from_ = Eigen::Vector3d::Zero();
+  static constexpr double kTargetRefusedS = 5.0;  // Transient refusals clear within 4 s.
   // This robot's trail in the deployment frame, a point every kVisitedStepM;
   // sent to the other robots; theirs go to the local planner.
   static constexpr double kVisitedStepM = 2.0;
   std::vector<Eigen::Vector2d> coverage_visited_;
   std::vector<geometry_msgs::msg::Point> coverageVisited() const;
+  /// Where the robots have been, in the navigation frame: the ground
+  /// robots' trails and the drone's own, bar its last stretch (it is still
+  /// there).
+  std::shared_ptr<const std::vector<Eigen::Vector2d>> droneTrail() const;
+  /// The drone prefers viewpoints this far from any trail. A coverage
+  /// target with its frontier this near one is not over open floor: had it
+  /// been resolvable, the robot would have resolved it (a dead end's floor,
+  /// rubble at the start), and it would draw the drone back for ever.
+  static constexpr double kDroneVisitedM = 4.0, kDroneFrontierSeenM = 6.0;
   void noteCoverageVisited();
   /// A route to `goal` (navigation frame) over every robot's trail: the
-  /// shortest path on the graph of all trail points, then the goal. False
-  /// when the robot or the goal is not within kTrailReachM of that graph.
+  /// shortest path on the graph of all trail points to the one nearest the
+  /// goal, then the goal. False when the robot is not within kTrailReachM of
+  /// that graph.
   static constexpr double kTrailReachM = 6.0;
   bool coverageTrailRoute(const Eigen::Vector3d& goal,
                           std::vector<geometry_msgs::msg::Point>& route) const;
   // The local planner last reported no exploration gain in its window.
   bool coverage_local_exhausted_ = false;
+  // Since when it has reported no gain, with no other status since. Only a
+  // report standing kNoGainS counts: a single empty planning cycle sent the
+  // robot 20 m back to an old frontier (2026-10-22 trials).
+  std::optional<double> coverage_no_gain_since_;
+  static constexpr double kNoGainS = 1.0;
   // When the local planner first reported the held ground target blocked;
   // cleared by any other status.
   std::optional<double> coverage_refused_since_;
   // Cells the robot stood at a stand of, with their observed voxels then.
   std::map<mgg::CoverageCellId, std::uint64_t> coverage_looked_;
+  // Where held ground targets ended, arrived or refused (deployment frame):
+  // no frontier within kSpentM of one is offered again.
+  std::vector<Eigen::Vector3d> coverage_spent_;
+  static constexpr double kSpentM = 4.0;
   std::map<mgg::CoverageCellId, mgg::ClusterId> coverage_cluster_ids_;
   mgg::ClusterId next_coverage_cluster_id_ = 1;
   std::uint64_t coverage_tour_revision_ = 0;
@@ -261,6 +278,10 @@ class PlannerNode : public rclcpp::Node {
   rclcpp::Subscription<mgg_msgs::msg::LocalPlannerStatus>::SharedPtr local_status_sub_;
   rclcpp::Service<mgg_msgs::srv::SetLocalPlannerMode>::SharedPtr guidance_mode_service_;
   rclcpp::TimerBase::SharedPtr guidance_timer_;
+  // explore.target_source "omniplanner": EXPLORE guides to the targets of
+  // OmniPlanner (omniplanner/target) instead of MGG's own frontier tour.
+  rclcpp::Subscription<mgg_msgs::msg::GlobalGuidance>::SharedPtr external_target_sub_;
+  std::optional<mgg_msgs::msg::GlobalGuidance> external_target_;
 
   void loadParameters();
   void applyLatestOdometry();
@@ -442,14 +463,10 @@ class PlannerNode : public rclcpp::Node {
   /// A ground robot's route to a goal turns sharply only where it may, as an
   /// exploration path does (mgg::chooseTurnCompliantRoute): `route` runs
   /// through `graph` from where the robot joins it to the goal, after
-  /// `lead_in`, the robot's pose when it is off the first vertex. The slope
-  /// is measured from the map's ground with `slope_from_map` (the global
-  /// graph, whose vertices a metre apart seldom span a plane within the
-  /// robot's length), and from `graph`'s vertices otherwise (a lattice).
+  /// `lead_in`, the robot's pose when it is off the first vertex.
   /// `route_name` names the route in the log. Returns the check the
   /// route's shortcut must keep passing; empty for other robots.
   mgg::PathOkFn applyRouteTurnRule(mgg::GraphManager& graph,
-                                   bool slope_from_map,
                                    const std::vector<mgg::StateVec>& lead_in,
                                    std::vector<mgg::Vertex*>& route,
                                    const char* route_name);
@@ -793,9 +810,6 @@ class PlannerNode : public rclcpp::Node {
 
   std::string map_backend_ = "mola_snapshot";
   mgg::StateVec current_state_ = mgg::StateVec::Zero();
-  /// How far the robot is tilted from level, radians: its odometry's roll
-  /// and pitch (mgg::PathTurnCheck::setRobotTilt).
-  double current_tilt_ = 0.0;
   /// Where the first odometry placed the robot, until it moves
   /// kStandingStartMoveM from there (standingStart()).
   std::optional<Eigen::Vector2d> standing_start_xy_;

@@ -79,23 +79,70 @@ GroundGridSearchResult GroundGridSearch::search(
     StateVec state;
     state << xy.x(), xy.y(), *ground + max_ground_height_, 0;
     if (!state.allFinite() || !window.contains(state.head<3>())) return -1;
-    result.nodes[id].state = state;
+    // A reached cell keeps where it was reached, beside its grid point or not.
+    if (result.nodes[id].parent < 0) result.nodes[id].state = state;
     return id;
+  };
+  const auto check = [&](int from, const StateVec& to,
+                         bool root_edge) -> std::optional<double> {
+    const double radius = root_edge ? options.root_connection_radius_m
+                                    : options.connection_radius_m;
+    if ((to - result.nodes[from].state).head<3>().norm() > radius + 1e-9)
+      return std::nullopt;
+    ++result.checked_edges;
+    const auto cost = checked_edge(result.nodes[from].state, to, root_edge);
+    if (!cost || !std::isfinite(*cost) || *cost < 0) return std::nullopt;
+    ++result.admitted_edges;
+    return cost;
   };
   const auto relax = [&](int from, int to, bool root_edge) {
     if (to < 0 || result.nodes[to].settled) return;
-    const double radius = root_edge ? options.root_connection_radius_m
-                                    : options.connection_radius_m;
-    if ((result.nodes[to].state - result.nodes[from].state).head<3>().norm() > radius + 1e-9)
-      return;
-    ++result.checked_edges;
-    const auto cost = checked_edge(result.nodes[from].state, result.nodes[to].state, root_edge);
-    if (!cost || !std::isfinite(*cost) || *cost < 0) return;
-    ++result.admitted_edges;
+    auto& node = result.nodes[to];
+    auto cost = check(from, node.state, root_edge);
+    // A cell nothing has reached yet may stand beside its grid point, across
+    // the edge: in a tube the lane where the body fits is narrower than the
+    // grid, and the robot stopped at a SubT tube's mouth (2026-10-25).
+    // Steps of an eighth: a bend's lane missed by 1 cm at a quarter
+    // (2026-10-26).
+    if (!cost && node.parent < 0 && (!root_edge || options.nudge_root_edges) &&
+        !(result.exact_goal_id && to == *result.exact_goal_id) &&
+        (node.state - root).head<2>().norm() <= options.nudge_radius_m) {
+      const Eigen::Vector2d along =
+          (node.state - result.nodes[from].state).head<2>().normalized();
+      const Eigen::Vector2d across(-along.y(), along.x());
+      const auto at = [&](double offset) -> std::optional<StateVec> {
+        const Eigen::Vector2d xy = node.state.head<2>() + offset * resolution * across;
+        const auto ground = layer_.observedGroundHeight(xy);
+        if (!ground) return std::nullopt;
+        StateVec state;
+        state << xy.x(), xy.y(), *ground + max_ground_height_, 0;
+        if (!state.allFinite() || !window.contains(state.head<3>())) return std::nullopt;
+        return state;
+      };
+      for (double offset : {.125, -.125, .25, -.25, .375, -.375, .5, -.5}) {
+        const auto state = at(offset);
+        if (!state || !(cost = check(from, *state, root_edge))) continue;
+        // The first place admitted is the one nearest what refused the grid
+        // point; the cell stands mid-way along the run admitted beyond it,
+        // where a lane's next cell can follow (2026-10-26).
+        std::vector<std::pair<StateVec, double>> run{{*state, *cost}};
+        for (double next = offset + std::copysign(.125, offset); std::abs(next) <= .5 + 1e-9;
+             next += std::copysign(.125, offset)) {
+          const auto beyond = at(next);
+          const auto beyond_cost = beyond ? check(from, *beyond, root_edge) : std::nullopt;
+          if (!beyond_cost) break;
+          run.emplace_back(*beyond, *beyond_cost);
+        }
+        node.state = run[run.size() / 2].first;
+        cost = run[run.size() / 2].second;
+        break;
+      }
+    }
+    if (!cost) return;
     const double distance = result.nodes[from].distance + *cost;
-    if (distance < result.nodes[to].distance) {
-      result.nodes[to].distance = distance;
-      result.nodes[to].parent = from;
+    if (distance < node.distance) {
+      node.distance = distance;
+      node.parent = from;
       queue.emplace(distance, to);
     }
   };

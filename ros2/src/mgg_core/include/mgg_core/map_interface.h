@@ -194,6 +194,20 @@ class MapInterface {
                                          bool stop_at_unknown) const {
     return getBoxStatus(center, size, stop_at_unknown);
   }
+  /// The static status of one XY cell's voxels within `height` of `center`:
+  /// the zero-width column query (getStaticStrictBoxStatus when `strict`).
+  /// A backend that records where the returns lie inside its voxels may
+  /// excuse an occupied voxel whose returns all miss `footprint`, the
+  /// body's part of the cell.
+  virtual VoxelStatus getStaticCellStatus(const Eigen::Vector3d& center,
+                                          double height, bool stop_at_unknown,
+                                          bool strict,
+                                          const Eigen::AlignedBox2d& footprint) const {
+    (void)footprint;
+    const Eigen::Vector3d size(0.0, 0.0, height);
+    return strict ? getStaticStrictBoxStatus(center, size)
+                  : getStaticBoxStatus(center, size, stop_at_unknown);
+  }
 
   /// Whether the map has received enough data to be queried meaningfully.
   virtual bool getStatus() const = 0;

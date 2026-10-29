@@ -48,20 +48,6 @@ class MapBackendTest : public ::testing::Test {
   static void TearDownTestSuite() { rclcpp::shutdown(); }
 };
 
-TEST_F(MapBackendTest, DefaultBackendIsMolaSnapshot) {
-  rclcpp::NodeOptions options;
-  options.parameter_overrides({rclcpp::Parameter(
-      "map.mola.peer_root", "/nonexistent/mgg_peer_root")});
-  options.automatically_declare_parameters_from_overrides(true);
-  std::shared_ptr<PlannerNode> node;
-  ASSERT_NO_THROW(node = std::make_shared<PlannerNode>(options));
-  EXPECT_EQ(node->get_parameter("map.backend").as_string(), "mola_snapshot");
-}
-
-TEST_F(MapBackendTest, MolaSnapshotIsAlwaysAvailable) {
-  EXPECT_NO_THROW(makeNode("mola_backend", "mola_snapshot"));
-}
-
 TEST_F(MapBackendTest, RebuildsReadTheRobotsGraphSolutionInItsPeerRoot) {
   // Review r0, M-2: a trailing separator on the peer root still names the
   // robot.

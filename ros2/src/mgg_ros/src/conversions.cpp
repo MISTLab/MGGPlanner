@@ -12,14 +12,6 @@ double yawFromQuaternion(const geometry_msgs::msg::Quaternion& q) {
   return std::atan2(siny_cosp, cosy_cosp);
 }
 
-double tiltFromQuaternion(const geometry_msgs::msg::Quaternion& q) {
-  const double norm2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-  if (!(norm2 > 0.0)) return 0.0;
-  // The z component of the body's z axis in the world frame, R(2, 2).
-  const double up = 1.0 - 2.0 * (q.x * q.x + q.y * q.y) / norm2;
-  return std::acos(std::clamp(up, -1.0, 1.0));
-}
-
 geometry_msgs::msg::Pose toPoseMsg(const mgg::StateVec& state) {
   geometry_msgs::msg::Pose pose;
   pose.position.x = state[0];

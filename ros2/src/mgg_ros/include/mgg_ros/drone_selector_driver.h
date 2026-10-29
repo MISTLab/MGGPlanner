@@ -111,6 +111,8 @@ class DroneSelectorDriver {
   void setCoverageTarget(std::optional<mgg::CoverageCellId> cell,
                          const Eigen::Isometry3d& deployment_from_navigation);
   void clearCoverageTarget();
+  /// DroneSelector::setPreference, under the driver's lock.
+  void setPreference(std::function<bool(const Eigen::Vector3d&)> preferred);
   /// Current rolling observations must certify every segment, including any
   /// connector from the physical pose. A skeleton alone is not a certificate.
   std::vector<mgg::StateVec> certifiedGuidance(

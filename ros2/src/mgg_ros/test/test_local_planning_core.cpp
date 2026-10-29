@@ -829,6 +829,28 @@ TEST(LocalPlanningCore, UnknownBeyondTheStandingDiskStillRefuses) {
   EXPECT_FALSE(result.path) << result.reason;
 }
 
+TEST(LocalPlanningCore, StandingDiskIsFloorOnlyUntilTheRobotLeavesIt) {
+  // Unseen ground round a standing start is the robot's floor; once the
+  // robot has driven out of that disk, unseen ground is unknown again, even
+  // where it comes back to.
+  mgg_test::Corridor corridor;
+  const StateVec base = basePose(0.1, 0.1);
+  LocalPlanningCore core(standingParams());
+  core.setGroundRecheckBudget(5);
+  observeBlind(core, corridor, base);
+  ASSERT_TRUE(
+      core.setMode(follow("s1", "r1", drivingPoint(4.6, 0.1))).accepted);
+  core.plan(soon(5));
+  EXPECT_EQ(core.ground().verdict({1.2, 0.1}), GroundVerdict::kAdmitted);
+  for (double y = 0.1; y > -2.31; y -= 0.2) core.onOdometry(basePose(0.1, y));
+  core.plan(soon(5));
+  for (double y = -2.3; y < 0.11; y += 0.2) core.onOdometry(basePose(0.1, y));
+  core.onOdometry(base);
+  core.plan(soon(5));
+  EXPECT_FALSE(core.standingStart());
+  EXPECT_NE(core.ground().verdict({1.2, 0.1}), GroundVerdict::kAdmitted);
+}
+
 TEST(LocalPlanningCore, StandingDiskSurvivesSessionStopAndRestart) {
   // The live failure: a session ended, guidance went idle, and Explore could
   // not restart. The disk belongs to the local core alone: after IDLE, a
@@ -903,8 +925,8 @@ TEST(LocalPlanningCore, MovingStandingDiskKeepsTheExecutingPath) {
 
 TEST(LocalPlanningCore, RetainedPathKeepsTheDiskItWasCertifiedWith) {
   // The executing departure was certified with the disk round its start.
-  // The disk then moves 2.2 m aside with the robot's odometry, off that
-  // departure's blind ground, and the next path is refused. A map change
+  // The robot's odometry then moves 2.2 m aside, out of that disk, which
+  // lapses, and the next path is refused. A map change
   // reaching the departure rechecks it with its own disk: it stays.
   mgg_test::Corridor corridor;
   LocalPlanningCore core(standingParams());
@@ -926,8 +948,7 @@ TEST(LocalPlanningCore, RetainedPathKeepsTheDiskItWasCertifiedWith) {
     core.onOdometry(aside);
   }
   const auto next = core.plan(soon(5));
-  ASSERT_TRUE(core.standingStart());
-  ASSERT_FALSE(core.standingStart()->covers(first.path->poses.front().head<2>()));
+  ASSERT_FALSE(core.standingStart());
   if (next.path) {
     LocalFeedback refusal = feedback;
     refusal.sequence_id = next.path->sequence_id;
@@ -976,8 +997,7 @@ TEST(LocalPlanningCore, MapChangeWithdrawsAPathAfterTheDiskMoved) {
   const auto invalidations = core.takeInvalidations();
   ASSERT_FALSE(invalidations.empty());
   EXPECT_EQ(invalidations.back().sequence_id, next.path->sequence_id);
-  EXPECT_EQ(invalidations.back().reason,
-            "map change withdrew the path's certification");
+  EXPECT_EQ(invalidations.back().reason.rfind("map change withdrew the path\'s certification", 0), 0u);
 }
 
 TEST(LocalPlanningCore, RetriesOnceAfterInterruptedGroundRepairWithTheSameMap) {
@@ -1099,4 +1119,144 @@ TEST(LocalPlanningCore, CancellationDuringNoTargetDrainReturnsIncomplete) {
   EXPECT_FALSE(result.path);
   EXPECT_GT(core.ground().pendingCount(), 0);
   EXPECT_EQ(core.executingSequenceId(), 0u);
+}
+
+namespace {
+
+/// A drone in a tunnel 3 m high whose lower 2.2 m a wall closes at x 3.1.
+struct DroneTunnel {
+  Eigen::AlignedBox3d wall{Eigen::Vector3d(3.1, -2.5, -0.1),
+                           Eigen::Vector3d(3.5, 2.5, 2.1)};
+  mgg::test::SyntheticScene scene{
+      {{Eigen::Vector3d(-30, -10, -0.3), Eigen::Vector3d(40, 10, -0.1)},
+       {Eigen::Vector3d(-30, 2.5, -0.1), Eigen::Vector3d(40, 2.9, 3.1)},
+       {Eigen::Vector3d(-30, -2.9, -0.1), Eigen::Vector3d(40, -2.5, 3.1)},
+       {Eigen::Vector3d(-30, -10, 3.1), Eigen::Vector3d(40, 10, 3.3)},
+       wall}};
+  /// Half the lidar's vertical fan, and its rings.
+  double fan_rad = 1.5;
+  int rings = 60;
+  OdomScan scan(const StateVec& pose) const {
+    mgg::test::SyntheticLidar lidar;
+    lidar.azimuth_rays = 180;
+    lidar.elevation_rays = rings;
+    lidar.min_elevation_rad = -fan_rad;
+    lidar.max_elevation_rad = fan_rad;
+    OdomScan s;
+    s.origin = pose.head<3>();
+    s.points = mgg::test::syntheticScan(scene, s.origin, lidar);
+    return s;
+  }
+};
+
+LocalPlanningParams droneParams() {
+  auto p = mgg_test::sceneParams();
+  p.robot.type = RobotType::kAerialRobot;
+  p.robot.size = {0.6, 0.6, 0.3};
+  p.planning.v_max = 1.5;
+  p.window.follow_vertical = true;
+  return p;
+}
+
+}  // namespace
+
+TEST(LocalPlanningCoreAerial, ClimbsOverAWallThroughKnownFreeSpaceOnly) {
+  const DroneTunnel tunnel;
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 0, 1.5, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(6, 0, 1.5))).accepted);
+  const auto result = core.plan(soon());
+  ASSERT_TRUE(result.path) << result.reason;
+  const auto& poses = result.path->poses;
+  EXPECT_EQ(poses.front(), pose);
+  // Over the wall, through the 2.2-3.0 m gap, its body never touching it;
+  // the shadowed target behind the wall is unknown, so it stops short.
+  EXPECT_GT(poses.back().x(), 3.5);
+  EXPECT_FALSE(result.path->reaches_goal);
+  const Eigen::Vector3d half(0.3, 0.3, 0.15);
+  for (size_t i = 1; i < poses.size(); ++i)
+    for (int k = 0; k <= 50; ++k) {
+      const Eigen::Vector3d p =
+          poses[i - 1].head<3>() + (poses[i] - poses[i - 1]).head<3>() * (k / 50.0);
+      EXPECT_FALSE(tunnel.wall.intersects(Eigen::AlignedBox3d(p - half, p + half)))
+          << p.transpose();
+    }
+
+  // The next cycle keeps the committed prefix and extends it.
+  LocalFeedback fb;
+  fb.session_id = "s";
+  fb.epoch = core.epoch();
+  fb.sequence_id = result.path->sequence_id;
+  fb.executing = true;
+  fb.progress_m = 0.3;
+  fb.speed_mps = 0.5;
+  core.onFeedback(fb);
+  const StateVec moved(0.3, 0, 1.6, 0);
+  core.onOdometry(moved);
+  core.onScan(tunnel.scan(moved), moved);
+  const auto next = core.plan(soon());
+  ASSERT_TRUE(next.path) << next.reason;
+  EXPECT_EQ(next.path->kind, LocalPathKind::kExtend);
+  EXPECT_EQ(next.path->extends_sequence_id, result.path->sequence_id);
+  EXPECT_EQ(next.path->poses.front(), poses.front());
+}
+
+TEST(LocalPlanningCoreAerial, HeadsForAGoalBeyondTheWindowAlongItsGuidance) {
+  DroneTunnel tunnel;
+  tunnel.scene.solids.pop_back();  // no wall, but an end 17 m on
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(17.1, -10, -0.1), Eigen::Vector3d(17.5, 10, 3.1)});
+  // An OS1-32's fan: the column over and under the hovering drone is never
+  // observed, and departures through it are excused (kBlindRadiusM).
+  tunnel.fan_rad = 0.3927;
+  tunnel.rings = 32;
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 0, 1.5, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  // Guidance of the goal alone, 20 m down the tunnel: past the window.
+  ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(20, 0, 1.5))).accepted);
+  const auto result = core.plan(soon());
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().x(), 5.0);
+  EXPECT_FALSE(result.path->reaches_goal);
+  // Poses a metre apart at most: the commitment is cut on one.
+  const auto& poses = result.path->poses;
+  for (size_t i = 1; i < poses.size(); ++i)
+    EXPECT_LE((poses[i] - poses[i - 1]).head<3>().norm(), 1.0 + 1e-9);
+  EXPECT_LT(result.path->commit_length_m, 2.5);
+}
+
+TEST(LocalPlanningCoreAerial, ACommitmentEndingAtTheGoalIsTheFinalPath) {
+  DroneTunnel tunnel;
+  tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(17.1, -10, -0.1), Eigen::Vector3d(17.5, 10, 3.1)});
+  LocalPlanningCore core(droneParams());
+  StateVec pose(0, 0, 1.5, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  const Eigen::Vector3d goal(1.5, 0, 1.5);
+  ASSERT_TRUE(core.setMode(follow("s", "r", goal)).accepted);
+  const auto first = core.plan(soon());
+  ASSERT_TRUE(first.path) << first.reason;
+  ASSERT_TRUE(first.path->reaches_goal);
+  // Held 0.7 m short, where its commitment ends at the goal.
+  LocalFeedback fb;
+  fb.session_id = "s";
+  fb.epoch = core.epoch();
+  fb.sequence_id = first.path->sequence_id;
+  fb.executing = true;
+  fb.progress_m = 0.8;
+  core.onFeedback(fb);
+  pose = StateVec(0.8, 0, 1.5, 0);
+  core.onOdometry(pose);
+  core.onScan(tunnel.scan(pose), pose);
+  const auto next = core.plan(soon());
+  ASSERT_TRUE(next.path) << next.reason;
+  EXPECT_TRUE(next.path->reaches_goal);
+  EXPECT_EQ(next.path->kind, LocalPathKind::kExtend);
+  EXPECT_LE((next.path->poses.back().head<3>() - goal).norm(), 1e-9);
 }

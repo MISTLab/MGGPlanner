@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace mgg_ros {
 
@@ -34,9 +35,16 @@ void PlannerNode::refreshCoverage() {
   if (solution_changed) {
     coverage_target_cell_.reset();
     coverage_target_position_.reset();
-    coverage_looked_.clear();
-    coverage_visited_.clear();
     tour_planner_->releaseTarget();
+  }
+  // The trail and the cells set aside are in the deployment frame, which a
+  // new solution only corrects; a new map epoch is a new map. Cleared on
+  // every solution, the trail left no frontier within reach of it, and the
+  // robot stood without a target to the end (2026-10-22 trials).
+  if (!coverage_evidence_ || coverage_evidence_->revision.map_epoch != revision.map_epoch) {
+    coverage_looked_.clear();
+    coverage_spent_.clear();
+    coverage_visited_.clear();
   }
   std::set<mgg::CoverageCellId> affected;
   for (const auto& entry : coverage_->cells()) {
@@ -164,8 +172,9 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
   // nothing left in its window is it given a target (OmniPlanner's global
   // re-positioning): the nearest open frontier, routed along the robot's
   // trail. Held until the robot is there or the local planner has refused it
-  // for kTargetRefusedS; either way that cell is not offered again until it
-  // holds a fifth more observed voxels.
+  // for kTargetRefusedS. A cell it reached is not offered again until it
+  // holds a fifth more observed voxels; one it refused, never: a robot stuck
+  // beside it keeps observing it.
   if (layer == mgg::CoverageLayer::kGround) {
     const double now_s = now().seconds();
     const Eigen::Vector3d up(0, 0, planning_params_.max_ground_height);
@@ -176,7 +185,9 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       const bool refused = coverage_refused_since_ &&
           now_s - *coverage_refused_since_ >= kTargetRefusedS;
       if (held != coverage_evidence_->cells.end() && (arrived || refused))
-        coverage_looked_[*coverage_target_cell_] = held->second.observed_voxels;
+        coverage_looked_[*coverage_target_cell_] = arrived
+            ? held->second.observed_voxels : std::numeric_limits<std::uint64_t>::max();
+      if (arrived || refused) coverage_spent_.push_back(*coverage_target_position_);
       if (held == coverage_evidence_->cells.end() || !held->second.frontier_voxels ||
           arrived || refused) {
         coverage_target_cell_.reset();
@@ -185,24 +196,61 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         coverage_local_exhausted_ = false;
       }
     }
+    if (coverage_no_gain_since_ && now_s - *coverage_no_gain_since_ >= kNoGainS)
+      coverage_local_exhausted_ = true;
     if (!coverage_target_cell_ && !coverage_local_exhausted_) return std::nullopt;
     if (!coverage_target_cell_) {
+      // Any frontier this robot's map holds, whoever saw the cell first, that
+      // the trail route reaches: within kTrailReachM of a robot's trail. One
+      // farther off was seen across a wall or a drop; every one a robot was
+      // sent to, it refused (2026-10-21 single-Bunker trials).
+      const auto others = coverageVisited();
+      // How far it lies from the nearest trail point, if within kTrailReachM.
+      const auto trail_gap = [&](const Eigen::Vector3d& surface) -> std::optional<double> {
+        double gap = std::numeric_limits<double>::infinity();
+        for (const auto& own : coverage_visited_)
+          gap = std::min(gap, (own - surface.head<2>()).norm());
+        const Eigen::Vector3d placed = navigation_from_deployment * surface;
+        for (const auto& other : others)
+          gap = std::min(gap, std::hypot(other.x - placed.x(), other.y - placed.y()));
+        if (gap > kTrailReachM) return std::nullopt;
+        return gap;
+      };
+      // The steepest grade it drives, up to 45 degrees (configs written for
+      // drones say 95).
+      const double grade = std::tan(std::clamp(planning_params_.max_inclination, 0.0, M_PI / 4));
       double best = std::numeric_limits<double>::infinity();
       for (const auto& entry : coverage_evidence_->cells) {
-        const auto* cell = coverage_->find(entry.first);
-        if (entry.first.layer != layer || !entry.second.frontier_voxels || !cell ||
-            cell->owner != static_cast<int>(planning_params_.robot_id)) continue;
-        const auto seen = coverage_looked_.find(entry.first);
-        if (seen != coverage_looked_.end() &&
-            double(entry.second.observed_voxels) < 1.2 * double(seen->second)) continue;
+        if (entry.first.layer != layer || !entry.second.frontier_voxels) continue;
+        const auto looked = coverage_looked_.find(entry.first);
+        if (looked != coverage_looked_.end() &&
+            double(entry.second.observed_voxels) < 1.2 * double(looked->second)) continue;
         for (const auto& frontier : entry.second.ground_frontiers) {
-          // ponytail: straight-line 3D distance, so another floor is only
-          // less likely, not excluded; add a floor check if robots chase one.
+          // Only this floor, or off it no steeper than a drivable grade from
+          // the trail: a frontier on the floor of a pit beside the trail drove
+          // the robot to the pit's lip, and over it (2026-10-21 trials); held
+          // to the robot's floor, every frontier down a 16 degree ramp was too
+          // low or too near and the robot never went down (2026-10-22).
+          // ponytail: the trail has no heights, so the robot's stands in.
+          // And beyond the local planner's own view, which found nothing to
+          // gain there: a frontier beside the robot is rubble or a shadow it
+          // already looked at, and robots spent 5 s refusing each in turn.
+          constexpr double kTargetLevelM = 1.5, kTargetNearM = 6.0;
+          const auto gap = trail_gap(frontier.surface);
           const double cost = (frontier.surface - current_deployment).norm();
-          if (cost >= best) continue;
+          // Nor beside a spot a target already ended at: there the local
+          // planner, near, found nothing to gain, so its frontiers lie past
+          // rubble. A pocket's cells, seen more on every visit, were offered
+          // in turn and the robot shuttled among them (2026-10-22).
+          const auto spent = [&](const Eigen::Vector3d& spot) {
+            return (spot - frontier.surface).head<2>().norm() < kSpentM;
+          };
+          const double rise = std::abs(frontier.surface.z() - current_deployment.z());
+          if (cost >= best || cost < kTargetNearM || !gap ||
+              (rise > kTargetLevelM && rise > *gap * grade) ||
+              std::any_of(coverage_spent_.begin(), coverage_spent_.end(), spent)) continue;
           best = cost;
           coverage_target_cell_ = entry.first;
-          coverage_target_from_ = current_deployment;
           coverage_target_position_ = navigation_from_deployment.inverse() *
               (navigation_from_deployment * frontier.surface + up);
         }
@@ -236,6 +284,8 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
     double distance = 0;
     double value_scale = 1;
     bool local = false;
+    // Over open floor (the drone's selector rule).
+    bool open = true;
   };
   // Read the already-certified viewpoint inventory without changing the
   // selector's cell filter or commitment. Local serviceable cells take
@@ -254,6 +304,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
   }
   std::vector<Candidate> candidates;
   const double now_s = now().seconds();
+  const auto visited = droneTrail();
   for (const auto& entry : coverage_->cells()) {
     const auto& cell = entry.second;
     if (entry.first.layer != layer ||
@@ -275,6 +326,13 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
     }
     Candidate candidate;
     candidate.cell = entry.first;
+    if (layer == mgg::CoverageLayer::kAerial) {
+      const Eigen::Vector3d at = navigation_from_deployment * observed->second.target;
+      candidate.open = !mgg::groundExplored(*coverage_evidence_, observed->second.target) &&
+          std::none_of(visited->begin(), visited->end(), [&](const Eigen::Vector2d& point) {
+            return (point - at.head<2>()).norm() < kDroneFrontierSeenM;
+          });
+    }
     candidate.distance = std::numeric_limits<double>::infinity();
     bool retained = false;
     const auto local = local_points.find(entry.first);
@@ -326,6 +384,12 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
     candidate.value_scale = std::max(1.0, std::log1p(candidate.cluster.gain));
     candidates.push_back(candidate);
   }
+  // Open floor first; without any, still a target: a drone without one
+  // gets no goal at all (the authority recheck in answerDronePlanRequest).
+  if (std::any_of(candidates.begin(), candidates.end(),
+                  [](const auto& candidate) { return candidate.open; }))
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+        [](const auto& candidate) { return !candidate.open; }), candidates.end());
   if (std::any_of(candidates.begin(), candidates.end(),
                   [](const auto& candidate) { return candidate.local; }))
     candidates.erase(std::remove_if(candidates.begin(), candidates.end(),

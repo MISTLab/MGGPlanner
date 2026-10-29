@@ -116,6 +116,11 @@ class DroneSelector {
   /// Restrict selection without discarding cached frontier work. The caller
   /// invokes this only when the target scope changes; empty means unrestricted.
   void setEligibility(std::function<bool(const Eigen::Vector3d&)> eligible);
+  /// Viewpoints passing this are chosen before any that do not (unlike
+  /// eligibility, which removes them): where no robot has been yet.
+  void setPreference(std::function<bool(const Eigen::Vector3d&)> preferred) {
+    preferred_ = std::move(preferred);
+  }
   /// A skipped/incomplete driver cycle breaks consecutive completion evidence.
   void withholdCompletion() { empty_cycles_ = 0; }
 
@@ -176,6 +181,7 @@ class DroneSelector {
   SelectorReport report(const MapInterface& map, const StateVec& pose) const;
 
   std::function<bool(const Eigen::Vector3d&)> eligible_;
+  std::function<bool(const Eigen::Vector3d&)> preferred_;
   DroneSelectorParams params_;
   DroneFrontiers frontiers_;
   NoGoZones scouting_;
@@ -184,6 +190,10 @@ class DroneSelector {
   /// Frontier voxel -> the id of the reported cluster holding it.
   std::unordered_map<VoxelKey, uint64_t, VoxelKeyHash> owner_;
   std::unordered_set<VoxelKey, VoxelKeyHash> retired_;
+  // Committed viewpoints a new session dropped unreached, and the radius
+  // round each that is offered no more.
+  std::vector<Eigen::Vector3d> unreached_;
+  static constexpr double kUnreachedRadiusM = 1.5;
   std::vector<Eigen::AlignedBox3d> frontier_pending_;
   bool frontier_complete_ = false;
   /// The map's resolution at the last cycle.
@@ -202,11 +212,6 @@ class DroneSelector {
   /// a cycle has run at a valid pose.
   std::string pose_hold_;
 };
-
-/// Done needs zero aerial and scouting counts, both available (D5), at
-/// least kDroneDoneEmptyCycles empty cycles, and no pending work.
-bool droneDone(std::optional<int> aerial, std::optional<int> scouting,
-               int empty_cycles, bool pending);
 
 }  // namespace mgg
 

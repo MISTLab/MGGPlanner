@@ -118,24 +118,26 @@ class ProjectionMismatchSpace : public OpenSpace {
   VoxelStatus getVoxelStatus(const Eigen::Vector3d& p) const override {
     return p.z() <= 0.0 ? VoxelStatus::kOccupied : VoxelStatus::kFree;
   }
-  VoxelStatus getStrictBoxStatus(const Eigen::Vector3d& center,
-                                 const Eigen::Vector3d&) const override {
-    if (std::abs(center.x() - 0.5) < 1e-9 &&
+  // The strict endpoint check reads the body's columns one by one: those
+  // standing at the projected endpoint (0.5, 0, 0.5) are unknown.
+  VoxelStatus getBoxStatus(const Eigen::Vector3d& center,
+                           const Eigen::Vector3d& size,
+                           bool stop_at_unknown) const override {
+    if (stop_at_unknown && size.head<2>().isZero() &&
+        std::abs(center.x() - 0.5) < 0.15 &&
         std::abs(center.z() - 0.5) < 1e-9) {
-      return VoxelStatus::kUnknown;
+      return endpoint_;
     }
-    return VoxelStatus::kFree;
+    return OpenSpace::getBoxStatus(center, size, stop_at_unknown);
   }
+
+ protected:
+  VoxelStatus endpoint_ = VoxelStatus::kUnknown;
 };
 
 class OccupiedProjectionMismatchSpace : public ProjectionMismatchSpace {
  public:
-  VoxelStatus getStrictBoxStatus(const Eigen::Vector3d& center,
-                                 const Eigen::Vector3d& size) const override {
-    const VoxelStatus base =
-        ProjectionMismatchSpace::getStrictBoxStatus(center, size);
-    return base == VoxelStatus::kUnknown ? VoxelStatus::kOccupied : base;
-  }
+  OccupiedProjectionMismatchSpace() { endpoint_ = VoxelStatus::kOccupied; }
 };
 
 /// A sparse sensor map has known ground at the candidate but does not prove
@@ -1338,8 +1340,11 @@ TEST(GridGraph, LazyGroundDijkstraMatchesFullyEvaluatedEightNeighbourGraph) {
 TEST(GridGraph, HeadingAlignedBodyAndCrossNudgeEnterANarrowNorthPassage) {
   // A long body fits northwards, not map-aligned. With the second mouth
   // offset, only the +0.1 m centre-line retry fits the same full-size body.
+  // The local planner's strict endpoint check turns the body too.
+  for (const bool strict : {false, true})
   for (double offset : {0.0, 0.15}) {
     SCOPED_TRACE(offset);
+    SCOPED_TRACE(strict);
     std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
     for (int x = -30; x < 30; ++x) {
       for (int y = -30; y < 80; ++y) {
@@ -1363,6 +1368,7 @@ TEST(GridGraph, HeadingAlignedBodyAndCrossNudgeEnterANarrowNorthPassage) {
     ExpandContext ctx;
     ctx.map = &map; ctx.robot = &robot; ctx.planning = &planning;
     ctx.ground = &ground; ctx.robot_box_size = robot.getPlanningSize();
+    ctx.strict_projected_endpoint = strict;
     GraphManager graph;
     const StateVec root(0, 0, 0.4, M_PI / 2);
     graph.addVertex(new Vertex(0, root));
@@ -1376,6 +1382,50 @@ TEST(GridGraph, HeadingAlignedBodyAndCrossNudgeEnterANarrowNorthPassage) {
     int offers = result.merged_duplicates;
     for (int count : result.rejected) offers += count;
     EXPECT_LE(offers, 8);
+    double reach = 0;
+    for (const auto& entry : graph.vertices_map_)
+      reach = std::max(reach, entry.second->state.y());
+    EXPECT_GT(reach, 2.0);
+  }
+}
+
+TEST(GridGraph, CrossNudgeEntersAPassageBetweenRocksTheBodyClears) {
+  // Rocks lower than the body's underside, refused by the footprint plane
+  // alone. With the mouth offset, only a nudge across fits between them.
+  for (double offset : {0.0, 0.2}) {
+    SCOPED_TRACE(offset);
+    std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+    for (int x = -30; x < 30; ++x) {
+      for (int y = -30; y < 80; ++y) {
+        const double px = (x + 0.5) * 0.05;
+        const double py = (y + 0.5) * 0.05;
+        tops[{x, y}] = py > 0.8 && std::abs(px - offset) > 0.45 ? 0.12 : 0.0;
+      }
+    }
+    mgg_test::TerrainFixture map(0.05, tops);
+    RobotParams robot;
+    robot.type = RobotType::kGroundRobot;
+    robot.size = Eigen::Vector3d(1.2, 0.6, 0.3);
+    PlanningParams planning;
+    planning.max_ground_height = 0.4;
+    planning.max_step_height = 0.15;
+    planning.max_footprint_step = 0.05;
+    planning.edge_length_min = 0.05;
+    planning.edge_length_max = 0.6;
+    planning.edge_overshoot = 0;
+    planning.min_observed_ground_fraction = 0;
+    mgg::GroundProjection ground(map, planning);
+    ExpandContext ctx;
+    ctx.map = &map; ctx.robot = &robot; ctx.planning = &planning;
+    ctx.ground = &ground; ctx.robot_box_size = robot.getPlanningSize();
+    GraphManager graph;
+    const StateVec root(0, 0, 0.4, M_PI / 2);
+    graph.addVertex(new Vertex(0, root));
+    GridGraphParams grid;
+    grid.min_val = Eigen::Vector3d::Zero();
+    grid.max_val = Eigen::Vector3d(2.8, 0, 0);
+    grid.resolution = Eigen::Vector3d::Constant(0.4);
+    buildGridGraph(graph, root, grid, ctx, M_PI / 2);
     double reach = 0;
     for (const auto& entry : graph.vertices_map_)
       reach = std::max(reach, entry.second->state.y());
@@ -1521,32 +1571,6 @@ TEST(GridGraph, DirectShortcutFallsBackWhenTheStartTurnHasNoRoom) {
   GraphManager graph;
   const auto result = mgg::routeOverLocalLattice(graph, StateVec(0,0,.5,M_PI/2),
       StateVec(2,0,.5,0), grid, ctx);
-  ASSERT_TRUE(result.routed);
-  EXPECT_GT(graph.getNumVertices(), 2);
-}
-
-TEST(GridGraph, DirectShortcutFallsBackForASharpStartTurnOnASlope) {
-  OffsetObstacle map(-3.0, .25);
-  PlanningParams planning;
-  planning.max_ground_height = .5;
-  planning.max_step_height = .1;
-  planning.min_observed_ground_fraction = 0;
-  planning.path_clearance_margin = 0;
-  planning.edge_length_max = .6;
-  planning.edge_length_min = 0;
-  planning.edge_overshoot = 0;
-  RobotParams robot;
-  robot.size = Eigen::Vector3d(.2,.2,.2);
-  mgg::GroundProjection ground(map, planning, true);
-  ExpandContext ctx;
-  ctx.map=&map; ctx.ground=&ground; ctx.robot=&robot; ctx.planning=&planning;
-  ctx.robot_box_size=robot.getPlanningSize(); ctx.allow_unknown_lattice_body=true;
-  GridGraphParams grid;
-  grid.min_val=Eigen::Vector3d(-2,-2,0); grid.max_val=Eigen::Vector3d(2,2,0);
-  grid.resolution=Eigen::Vector3d::Constant(.4);
-  GraphManager graph;
-  const auto result = mgg::routeOverLocalLattice(graph, StateVec(0,0,.5,0),
-      StateVec(0,2,1.0,0), grid, ctx);
   ASSERT_TRUE(result.routed);
   EXPECT_GT(graph.getNumVertices(), 2);
 }

@@ -101,9 +101,18 @@ nlohmann::json localPlanPayload(const LocalPlanResult& result,
                       {"checks_complete", result.checks_complete},
                       {"reason", result.reason}};
   j.update(localPlanProfilePayload(result.profile));
+  if (result.explore_choice)
+    j["explore_choice"] = {{"gain", (*result.explore_choice)[0]},
+                           {"dx", (*result.explore_choice)[1]},
+                           {"dy", (*result.explore_choice)[2]},
+                           {"points_with_gain", (*result.explore_choice)[3]}};
   if (!result.blocked_cause.empty()) {
     j["blocked_cause"] = result.blocked_cause;
     if (!result.reverse_attempt.empty()) j["reverse_attempt"] = result.reverse_attempt;
+    const auto& e = result.profile.refused_edges;
+    j["refused_edges"] = {{"other", e[0]}, {"steep", e[1]}, {"occupied", e[2]},
+                          {"unknown", e[3]}, {"hanging", e[4]}, {"cross_slope", e[5]},
+                          {"footprint_plane", e[6]}, {"ground_unobserved", e[7]}};
     const auto& r = result.profile.root_edges;
     j["root_edges"] = {{"tried", r.tried}, {"admitted", r.admitted},
                        {"prefix", r.prefix}, {"pending", r.pending},
@@ -121,6 +130,8 @@ nlohmann::json localPlanPayload(const LocalPlanResult& result,
     j["candidate_refusals"] = {{"unrouted", refused.unrouted},
                                {"too_short", refused.too_short},
                                {"uncertified", refused.uncertified}};
+    if (!refused.uncertified_by.empty())
+      j["candidate_refusals"]["uncertified_by"] = refused.uncertified_by;
   }
   if (!result.path) {
     j["outcome"] = result.status == LocalStatus::kWaitingForMap ? "waiting_for_map"

@@ -25,6 +25,20 @@ bool sameGain(const mgg::VolumetricGain& a, const mgg::VolumetricGain& b) {
 
 }  // namespace
 
+std::shared_ptr<const std::vector<Eigen::Vector2d>> PlannerNode::droneTrail() const {
+  constexpr std::size_t kRecentPoints = 5;
+  auto trail = std::make_shared<std::vector<Eigen::Vector2d>>();
+  for (const auto& other : coverageVisited()) trail->emplace_back(other.x, other.y);
+  if (const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt) {
+    const Eigen::Isometry3d navigation_from_deployment =
+        (active->deployment_from_component * active->component_from_navigation).inverse();
+    for (std::size_t i = 0; i + kRecentPoints < coverage_visited_.size(); ++i)
+      trail->push_back((navigation_from_deployment * Eigen::Vector3d(
+          coverage_visited_[i].x(), coverage_visited_[i].y(), 0)).head<2>());
+  }
+  return trail;
+}
+
 bool PlannerNode::droneExplorationV2() const {
   return robot_params_.type == mgg::RobotType::kAerialRobot;
 }
@@ -62,18 +76,34 @@ bool PlannerNode::answerDronePlanRequest(
   const bool coverage_mode = static_cast<bool>(coverage_);
   if (coverage_mode) {
     coverage_target = selectCoverageTarget(coverage_route);
+  }
+  // The selector chooses among every viewpoint in its window. Holding it to
+  // the coverage target's one 4 m cell gave it only goals a metre or two
+  // long, and walked the drone cell by cell in the tour's order, back into
+  // the start room. The target is the fallback below, when the selector
+  // has nothing.
+  selector_driver_->clearCoverageTarget();
+  // Prefer viewpoints no robot has been near (droneTrail) over floor the
+  // fleet has not explored (mgg::groundExplored on the shared map's coverage
+  // evidence, so what the ground robots saw counts). A preference, not a
+  // filter: filtering left the drone hovering at the start, where every
+  // robot's trail runs, or turning back and forth between local goals and
+  // the coverage target. The coverage target, open floor first, is the
+  // fallback when the window has nothing.
+  noteCoverageVisited();
+  {
+    const auto trail = droneTrail();
     const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
-    if (coverageComplete()) {
-      // Completion needs genuinely empty local observations, not an empty
-      // target-cell filter hiding useful viewpoints in the rest of the window.
-      selector_driver_->clearCoverageTarget();
-    } else if (coverage_target && coverage_target_cell_ && active && coverageSkeletonReady()) {
-      selector_driver_->setCoverageTarget(coverage_target_cell_,
-          active->deployment_from_component * active->component_from_navigation);
-    } else {
-      selector_driver_->setCoverageTarget(std::nullopt, Eigen::Isometry3d::Identity());
-    }
-  } else selector_driver_->clearCoverageTarget();
+    const auto evidence = active ? coverage_evidence_ : nullptr;
+    const Eigen::Isometry3d placement = active
+        ? Eigen::Isometry3d(active->deployment_from_component * active->component_from_navigation)
+        : Eigen::Isometry3d::Identity();
+    selector_driver_->setPreference([trail, evidence, placement](const Eigen::Vector3d& position) {
+      for (const auto& point : *trail)
+        if ((point - position.head<2>()).norm() < kDroneVisitedM) return false;
+      return !evidence || !mgg::groundExplored(*evidence, placement * position);
+    });
+  }
   const auto answer = selector_driver_->answer(current_state_,
       {request->session_id, request->request_id, request->continuation}, stamp);
   if (answer.goal) {

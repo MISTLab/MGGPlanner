@@ -1,10 +1,13 @@
 #ifndef MGG_CORE_LOCAL_PLANNER_H_
 #define MGG_CORE_LOCAL_PLANNER_H_
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <optional>
+#include <string>
 
 #include "mgg_core/certification_cache.h"
 #include "mgg_core/ground_layer.h"
@@ -28,6 +31,8 @@ struct CandidateRefusals {
   std::size_t too_short = 0;
   /// Its route did not pass the final certificate.
   std::size_t uncertified = 0;
+  /// The certificate's refusing step for each of those (lastRefusal).
+  std::map<std::string, std::size_t> uncertified_by;
 };
 struct LocalPlanInputs {
   /// Expensive nested geometry timers are opt-in for offline diagnosis.
@@ -51,6 +56,9 @@ struct LocalPlanInputs {
   /// gain, so robots may share a tunnel but prefer the branch nobody took.
   std::vector<Eigen::Vector3d> visited_by_others;
   double goal_tolerance_m = 0.2;
+  /// The ground search's cell. A stopped robot with no way on searches once
+  /// more at the map's own resolution, within 4 m (LocalPlanner::search).
+  double grid_resolution_m = 0.4;
   NoGoZones no_go_zones;
   BrakingBounds braking;
   /// The driver's cycle deadline, capped by kLocalPlanningBudgetS.
@@ -83,6 +91,9 @@ struct LocalPlanProfile {
         refused_terrain = 0, hanging_departure = 0, departure_segment = 0;
     int status[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   } root_edges;
+  /// Attribution only: why any lattice edge of the search was refused,
+  /// indexed by ProjectedEdgeStatus; [0] counts refusals it does not name.
+  int refused_edges[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   void finish(double cycle_ms) {
     other_ms = std::max(0.0, cycle_ms - ground_ms - lattice_ms -
                                 dijkstra_ms - certification_ms);
@@ -104,6 +115,9 @@ struct LocalPlanResult {
   // Attribution only: a backing-out escape was tried and found "no_track"
   // to follow or was "refused" by certification. Empty when not tried.
   std::string reverse_attempt;
+  // Attribution only, when exploring without a target: the chosen point's
+  // gain, its offset from the robot, and how many points had any gain.
+  std::optional<std::array<double, 4>> explore_choice;
   double cycle_ms = 0;
   LocalPlanProfile profile;
   // Driver exposes this cap through its feedback/control boundary. It does
@@ -131,9 +145,24 @@ class LocalPlanner {
   // the commitment; failing only pathStillCertified withdraws the suffix.
   bool commitmentStillCertified(const LocalPathPlan&, double progress_m);
   // Node calls for every odometry sample, not only each planning cycle.
-  void recordPose(const StateVec& pose) { track_.add(pose); }
+  void recordPose(const StateVec& pose) {
+    track_.add(pose);
+    // The direction of travel, low-pass filtered and updated every 0.75 m
+    // driven (OmniPlanner's exploring direction): which way "onward" is,
+    // whichever end of the body leads.
+    if (!travel_from_) travel_from_ = pose.head<2>();
+    const Eigen::Vector2d moved = pose.head<2>() - *travel_from_;
+    if (moved.norm() >= 0.75) {
+      travel_ = (0.7 * travel_ + 0.3 * moved.normalized());
+      travel_from_ = pose.head<2>();
+    }
+  }
+  /// The certification check that refused the last path checked ("" if none).
+  const char* lastRefusal() const { return certify_refusal_; }
   void reset() {
     track_.clear();
+    travel_.setZero();
+    travel_from_.reset();
     cache_.flushAll();
   }
   /// The robot stands in the standing disk (StandingStart, which the v2
@@ -159,22 +188,24 @@ class LocalPlanner {
   /// The segment lies on ground the robot has driven and nothing occupied
   /// stands in the body's sweep along it.
   bool drivenEdgeClear(const StateVec& from, const StateVec& to) const;
+  /// The body less a map cell each side: a cell straddling the outline of a
+  /// body that stands or drove there is not something in its way.
+  Eigen::Vector3d bareBody() const;
   /// Whether the planning footprint at `position` (driving height), facing
-  /// `heading`, stays off every column the ground layer exports as refused.
+  /// `heading`, stays off every column the ground layer exports as refused,
+  /// and `drop_margin` clear of a drop.
   bool footprintOffRefusedTerrain(const Eigen::Vector3d& position,
-                                  double heading) const;
+                                  double heading, double drop_margin = 0) const;
   /// No planning footprint along the path, at most a map cell apart and
   /// turning on the spot at its vertices included, overlaps a column the
-  /// ground layer exports as refused.
+  /// ground layer exports as refused, nor comes within kDropMarginM of a
+  /// drop (nor nearer one than its first pose stands).
   bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
   Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
   /// Whether a root at `pose` departs as a hanging root: in the standing
   /// start's disk, where the lidar sees neither the ground nor the body
   /// band near the robot, whether or not some ground under it is observed.
   bool hangingRoot(const StateVec& pose) const;
-  /// Where too little ground is observed to measure the slope, the standing
-  /// start's disk is level: its unobserved ground is the robot's floor.
-  SlopeFn standingSlope() const;
   /// A path's last pose may not stop in the standing start's disk.
   bool standingArrivalAdmissible(const StateVec& end, double tolerance) const;
   const MapInterface& map_;
@@ -185,9 +216,19 @@ class LocalPlanner {
   std::optional<StandingStart> standing_;
   DependencyHalos halos_;
   RecentTrack track_;
+  /// The follower swings the body this far off a path reversing round a
+  /// turn: 0.45-0.55 m, twice over a pit's lip (SubT, 2026-10-22).
+  static constexpr double kDropMarginM = 0.6;
+  /// How far a blocked robot looks for unseen ground to turn to, and how far
+  /// off its heading that ground may lie before it turns: inside the forward
+  /// camera's 75 degree view.
+  static constexpr double kLookRangeM = 3.0;
+  static constexpr double kLookToleranceRad = 0.5;
   NoGoZones zones_;
   uint64_t sequence_ = 0;
   const char* certify_refusal_ = "";
+  Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
+  std::optional<Eigen::Vector2d> travel_from_;
 };
 }  // namespace mgg
 #endif

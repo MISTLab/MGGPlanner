@@ -9,6 +9,13 @@ void RecentTrack::add(const StateVec& pose) {
     poses_.back() = pose;
     return;
   }
+  // The way back, loops cut out: back where it has been, the track resumes
+  // from there. A robot that had shuffled to and fro backed along a track
+  // that folded over itself, and its executor lost its place on it.
+  const auto again = std::find_if(poses_.begin(), poses_.end(), [&](const StateVec& p) {
+    return (pose - p).head<3>().norm() < kLoopM;
+  });
+  if (again != poses_.end() && again + 1 != poses_.end()) poses_.erase(again + 1, poses_.end());
   poses_.push_back(pose);
   double length = 0;
   for (size_t i = poses_.size() - 1; i > 0; --i) {

@@ -26,6 +26,7 @@
 
 #include <Eigen/Geometry>
 
+#include "mgg_core/aerial_local_planner.h"
 #include "mgg_core/certification_cache.h"
 #include "mgg_core/ground_layer.h"
 #include "mgg_core/local_planner.h"
@@ -140,7 +141,9 @@ struct LocalCallbackProfile {
 
 class LocalPlanningCore {
  public:
-  /// Throws std::invalid_argument unless params.robot is a ground robot.
+  /// A ground robot plans on the certified ground layer, an aerial one in
+  /// known free space (AerialLocalPlanner). Throws std::invalid_argument
+  /// for invalid params.
   explicit LocalPlanningCore(const LocalPlanningParams& params);
 
   /// Integrates one scan with the robot at base pose `robot`.
@@ -219,7 +222,8 @@ class LocalPlanningCore {
   std::uint64_t suffixWithdrawals() const { return suffix_withdrawals_; }
   /// The standing disk applied now, in the odometry frame: legacy's
   /// standing start, round where the robot was at the last planning cycle,
-  /// of radius hanging_root_edge_length_max. The ground layer seeds it as
+  /// of radius hanging_root_edge_length_max, until the robot has left the
+  /// disk round where it stood when the local map began. The ground layer seeds it as
   /// ground and the planner departs from a hanging root across it; observed
   /// drops, steps and occupied space still block. nullopt before the first
   /// cycle or with a zero radius.
@@ -238,6 +242,7 @@ class LocalPlanningCore {
     std::optional<StandingStart> standing;
   };
   StateVec anchorOf(const StateVec& base) const;
+  LocalPlanResult planOnce(const LocalPlanInputs& in);
   double floorUnder(const StateVec& anchor) const;
   /// Places the window on `anchor`; resets on a jump. Returns the change.
   MapChange place(const StateVec& anchor, bool* reset);
@@ -276,6 +281,7 @@ class LocalPlanningCore {
   GroundLayer layer_;
   CertificationCache cache_;
   LocalPlanner planner_;
+  std::optional<AerialLocalPlanner> aerial_;
   FrameLookup lookup_;
   double ground_recheck_s_;
 
@@ -289,6 +295,10 @@ class LocalPlanningCore {
   std::optional<LocalGuidance> guidance_;
   std::optional<LocalGuidance> early_guidance_;
   std::optional<StandingStart> standing_;
+  /// Where the robot stood when the local map last began, and whether it
+  /// has driven out of the standing disk there (applyStandingDisk).
+  std::optional<Eigen::Vector2d> start_;
+  bool departed_ = false;
   NoGoZones zones_;
   std::string zones_frame_;
 

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include "mgg_ros/planner_node.h"
+#include "mgg_ros/param_loader.h"
 
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -37,10 +38,24 @@ void PlannerNode::setupGuidance() {
             (request->mode != request->EXPLORE || request->session_id != previous.session_id))
           emitCoverageProgress(previous.session_id, false);
         guidance_target_.reset();
+        // A new mode starts from where the robot is now: a target held from
+        // before the operator drove it elsewhere would pull it back.
+        coverage_target_cell_.reset();
+        coverage_target_position_.reset();
+        coverage_refused_since_.reset();
+        coverage_local_exhausted_ = false;
+        coverage_no_gain_since_.reset();
         // Graph maintenance waits for the first exploration or objective mode.
         if (request->mode != request->IDLE) ++planner_trigger_count_;
         guidanceTick();
       }, rclcpp::ServicesQoS(), callback_group_);
+  if (declareOrGet<std::string>(this, "explore.target_source", std::string()) == "omniplanner")
+    external_target_sub_ = create_subscription<mgg_msgs::msg::GlobalGuidance>(
+        "omniplanner/target", rclcpp::QoS(1).reliable().transient_local(),
+        [this](mgg_msgs::msg::GlobalGuidance::ConstSharedPtr msg) {
+          const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
+          external_target_ = *msg;
+        }, options);
   guidance_timer_ = create_timer(std::chrono::seconds(1),
       [this] { guidanceTick(); }, callback_group_);
 }
@@ -51,32 +66,17 @@ void PlannerNode::onLocalPlannerStatus(
   if (msg->status != msg->BLOCKED) coverage_refused_since_.reset();
   const std::string no_gain = ": no_gain";
   if (msg->reason.size() >= no_gain.size() && msg->reason.compare(
-          msg->reason.size() - no_gain.size(), no_gain.size(), no_gain) == 0)
-    coverage_local_exhausted_ = true;
+          msg->reason.size() - no_gain.size(), no_gain.size(), no_gain) == 0) {
+    if (!coverage_no_gain_since_) coverage_no_gain_since_ = now().seconds();
+  } else {
+    coverage_no_gain_since_.reset();
+  }
   if (!objectiveRouteIsGuidance() || !guidance_target_ ||
       !guidance_.setsTargetAside(*msg)) return;
   // A held ground target outlives single refusals; selection drops it once
-  // they have lasted kTargetRefusedS. A stopped robot told there is nothing
-  // nearer to drive to has arrived as far as it can: that drops it now.
+  // they have lasted kTargetRefusedS, whatever the cause.
   if (coverage_ && coverage_target_cell_) {
-    const std::string& why = msg->reason;
-    const auto ends = [&](const std::string& tail) {
-      return why.size() >= tail.size() &&
-          why.compare(why.size() - tail.size(), tail.size(), tail) == 0;
-    };
-    const bool stopped = applied_odometry_ && std::hypot(
-        applied_odometry_->twist.twist.linear.x, applied_odometry_->twist.twist.linear.y) < 0.05;
-    // Only after it has driven toward this target: a robot that cannot move
-    // at all would otherwise close every cell it is offered, one a second.
-    bool driven = false;
-    if (mola_map_)
-      if (const auto active = mola_map_->activeRequest())
-        driven = ((active->deployment_from_component * active->component_from_navigation *
-            current_state_.head<3>()) - coverage_target_from_).head<2>().norm() > kTargetArrivedM;
-    if (stopped && driven && (ends(": no_goal") || ends(": at_goal")))
-      coverage_refused_since_ = now().seconds() - kTargetRefusedS;
-    else if (!coverage_refused_since_)
-      coverage_refused_since_ = now().seconds();
+    if (!coverage_refused_since_) coverage_refused_since_ = now().seconds();
     return;
   }
   setTourClusterAside(*guidance_target_, tour_params_.route_retry_s);
@@ -118,7 +118,34 @@ void PlannerNode::guidanceTick() {
         request->map_epoch = mapping_snapshot_.epoch;
         request->goal.orientation.w = 1;
         bool have_target = false;
-        if (mode.mode == mode.EXPLORE && coverage_) {
+        std::vector<geometry_msgs::msg::Point> external_route;
+        if (mode.mode == mode.EXPLORE && external_target_sub_) {
+          // OmniPlanner chooses; MGG routes and its local planner drives.
+          // OmniPlanner sets aside the targets the robot makes no progress to.
+          reason = "waiting for an OmniPlanner target";
+          if (external_target_ && external_target_->kind == external_target_->TARGET) {
+            const auto& frame = external_target_->header.frame_id;
+            const auto transform = frame.empty() || frame == world_frame_
+                ? geometry_msgs::msg::TransformStamped()
+                : tf_buffer_->lookupTransform(world_frame_, frame, tf2::TimePointZero);
+            const auto toWorld = [&](const geometry_msgs::msg::Point& point) {
+              if (frame.empty() || frame == world_frame_) return point;
+              geometry_msgs::msg::Point out;
+              tf2::doTransform(point, out, transform);
+              return out;
+            };
+            // Without a global route MGG falls back to OmniPlanner's own path:
+            // its waypoints lead the local grid round bends that the target
+            // alone, seen in a straight line, would aim into a wall.
+            external_route.clear();
+            for (const auto& point : external_target_->route) external_route.push_back(toWorld(point));
+            request->goal.position = toWorld(external_target_->target);
+            if (coverage_) request->objective = request->NAVIGATE;
+            reason = "OmniPlanner target";
+            have_target = true;
+          }
+          complete = external_target_ && external_target_->kind == external_target_->COMPLETE;
+        } else if (mode.mode == mode.EXPLORE && coverage_) {
           guidance_target_ = selectCoverageTarget(route);
           reason = guidance_target_ ? "committed coverage cell" :
               "waiting for reachable coverage work";
@@ -175,7 +202,8 @@ void PlannerNode::guidanceTick() {
           if (response->status == response->SUCCEEDED) {
             for (const auto& pose : response->path) route.push_back(pose.position);
           }
-          if (route.empty() && mode.mode == mode.EXPLORE && guidance_target_ &&
+          if (route.empty() && mode.mode == mode.EXPLORE &&
+              (guidance_target_ || external_target_sub_) &&
               (response->status == response->SUCCEEDED ||
                response->status == response->UNREACHABLE ||
                response->status == response->BLOCKED) &&
@@ -187,8 +215,13 @@ void PlannerNode::guidanceTick() {
             // route. The rolling grid owns local reachability and motion
             // certification; a failed global route must not starve it.
             // Only a matching local BLOCKED report sets the target aside.
-            route.push_back(request->goal.position);
-            reason += "; target-only guidance; global route unavailable";
+            if (external_route.size() > 1) {
+              route = external_route;
+              reason += "; OmniPlanner's path; global route unavailable";
+            } else {
+              route.push_back(request->goal.position);
+              reason += "; target-only guidance; global route unavailable";
+            }
           }
           // Stale authority, cancellation and missing observations remain
           // NONE. None of these failures is evidence of global completion.
