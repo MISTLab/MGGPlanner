@@ -1260,3 +1260,76 @@ TEST(LocalPlanningCoreAerial, ACommitmentEndingAtTheGoalIsTheFinalPath) {
   EXPECT_EQ(next.path->kind, LocalPathKind::kExtend);
   EXPECT_LE((next.path->poses.back().head<3>() - goal).norm(), 1e-9);
 }
+
+TEST(LocalPlanningCoreAerial, RoundsAWallsEndWithoutCuttingItsCorner) {
+  // A wall from the tunnel's side to y 0.25, full height; the target behind
+  // it. A diagonal grid step past its end sweeps the body over the corner:
+  // the search must not take one the published path's check refuses.
+  for (double y0 = -0.4; y0 <= 0.0 + 1e-9; y0 += 0.05) {
+    DroneTunnel tunnel;
+    tunnel.scene.solids.pop_back();
+    tunnel.scene.solids.push_back(
+        {Eigen::Vector3d(1.5, 0.25, -0.1), Eigen::Vector3d(1.9, 2.5, 3.1)});
+    LocalPlanningCore core(droneParams());
+    const StateVec pose(0, y0, 1.5, 0);
+    core.onOdometry(pose);
+    for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+    ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(3.0, 1.5, 1.5))).accepted);
+    const auto result = core.plan(soon());
+    EXPECT_TRUE(result.path) << "start y " << y0 << ": " << result.reason;
+  }
+}
+
+TEST(LocalPlanningCoreAerial, FliesOntoAnExplorationViewpoint) {
+  // A viewpoint 1.5 m off is not reached yet: the selector retires it only
+  // within 1 m, so a ground robot's 2 m arrival would hold the drone short.
+  DroneTunnel tunnel;
+  tunnel.scene.solids.pop_back();
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 0, 1.5, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  auto request = follow("s", "r", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
+  LocalGuidance guidance;
+  guidance.session_id = "s";
+  guidance.sequence_id = 1;
+  guidance.kind = GuidanceKind::kTarget;
+  guidance.target = Eigen::Vector3d(1.5, 0, 1.5);
+  guidance.route = {pose.head<3>(), guidance.target};
+  core.setGuidance(guidance);
+  const auto result = core.plan(soon());
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_TRUE(result.path->reaches_goal);
+  EXPECT_LT((result.path->poses.back().head<3>() - guidance.target).norm(), 0.5);
+}
+
+TEST(LocalPlanningCoreAerial, NeverRefusesItsOwnSearch) {
+  // Pillars at odd offsets in the tunnel: whatever the search finds, its
+  // published pieces pass the same sweep check; it never refuses itself.
+  int refused = 0, planned = 0;
+  for (int seed = 0; seed < 60; ++seed) {
+    DroneTunnel tunnel;
+    tunnel.scene.solids.pop_back();
+    for (int k = 0; k < 10; ++k) {
+      const double x = 1.0 + k * 0.55 + 0.13 * ((seed * 7 + k * 3) % 5);
+      const double y = -2.0 + 0.37 * ((seed * 5 + k * 11) % 11);
+      tunnel.scene.solids.push_back(
+          {Eigen::Vector3d(x, y, -0.1), Eigen::Vector3d(x + 0.23, y + 0.31, 3.1)});
+    }
+    LocalPlanningCore core(droneParams());
+    const StateVec pose(0, 0.05 * seed - 0.3, 1.5, 0);
+    core.onOdometry(pose);
+    for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+    ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(7.0, 0.3, 1.5))).accepted);
+    const auto result = core.plan(soon());
+    if (result.path) ++planned;
+    if (result.reason.rfind("route refused", 0) == 0) {
+      ++refused;
+      ADD_FAILURE() << "seed " << seed << ": " << result.reason;
+    }
+  }
+  EXPECT_EQ(refused, 0);
+  EXPECT_GT(planned, 30);
+}

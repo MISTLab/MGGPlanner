@@ -145,6 +145,16 @@ void PlannerNode::guidanceTick() {
             have_target = true;
           }
           complete = external_target_ && external_target_->kind == external_target_->COMPLETE;
+        } else if (mode.mode == mode.EXPLORE && droneExplorationV2()) {
+          // A drone's next goal is its viewpoint selector's, as an EGO-flown
+          // drone's request gets it; the aerial local planner flies there.
+          auto plan_request = std::make_shared<mgg_msgs::srv::PlannerSrv::Request>();
+          plan_request->session_id = mode.session_id;
+          auto plan_response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
+          onPlanRequestImpl(plan_request, plan_response);
+          for (const auto& pose : plan_response->path) route.push_back(pose.position);
+          complete = plan_response->status == kStatusComplete;
+          reason = route.empty() ? "waiting for a viewpoint" : "selector viewpoint";
         } else if (mode.mode == mode.EXPLORE && coverage_) {
           guidance_target_ = selectCoverageTarget(route);
           reason = guidance_target_ ? "committed coverage cell" :

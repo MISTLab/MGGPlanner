@@ -269,6 +269,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
   // A* over a grid anchored on the root, two voxels a step, within the
   // window less half the body.
   const double step = 2 * map_.getResolution();
+  const bool straight_covered = step < body_.minCoeff();
   const Eigen::Vector3d origin = root.head<3>();
   Eigen::Array3i low, size;
   for (int a = 0; a < 3; ++a) {
@@ -328,6 +329,10 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
           if (state[j] == kUnchecked)
             state[j] = bodyClear(centre(n), first) ? kClear : kBlocked;
           if (state[j] == kBlocked) continue;
+          // A diagonal step sweeps the body past both cells' boxes (a wall's
+          // corner); a straight one shorter than the body stays inside them.
+          if ((std::abs(dx) + std::abs(dy) + std::abs(dz) > 1 || !straight_covered) &&
+              !sweepClear(centre(c), centre(n), first)) continue;
           const float g = cost[i] + static_cast<float>(
               step * std::sqrt(double(dx * dx + dy * dy + dz * dz)));
           if (g >= cost[j]) continue;
@@ -361,23 +366,45 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       sweepClear(raw.back(), *aim, first))
     raw.push_back(*aim);
   // String-pulled: from each kept point, the farthest point clear to it.
+  // At most a metre apart: the commitment ends on a pose (committedPrefix
+  // rounds out), so a long straight would commit the drone to all of it.
+  // The pieces are checked as certify checks them: sampled sweeps of a whole
+  // and of its pieces need not agree.
+  const auto piecesOf = [](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+    const int n = static_cast<int>(std::ceil((b - a).norm() / 1.0));
+    std::vector<Eigen::Vector3d> out;
+    for (int k = 1; k <= n; ++k) out.push_back(k == n ? b : (a + (b - a) * (double(k) / n)).eval());
+    return out;
+  };
+  const auto piecesClear = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+    Eigen::Vector3d at = a;
+    for (const auto& p : piecesOf(a, b)) {
+      if (!sweepClear(at, p, first)) return false;
+      at = p;
+    }
+    return true;
+  };
   std::vector<StateVec> poses{root};
   for (size_t from = 0; from + 1 < raw.size();) {
-    size_t to = from + 1;
-    for (size_t j = raw.size() - 1; j > from + 1; --j)
-      if (sweepClear(raw[from], raw[j], first)) {
+    size_t to = raw.size();
+    for (size_t j = raw.size() - 1; j > from; --j)
+      if (piecesClear(raw[from], raw[j])) {
         to = j;
         break;
       }
-    // At most a metre apart: the commitment ends on a pose (committedPrefix
-    // rounds out), so a long straight would commit the drone to all of it.
-    const int pieces = static_cast<int>(std::ceil((raw[to] - raw[from]).norm() / 1.0));
-    for (int k = 1; k <= pieces; ++k) {
+    if (to == raw.size()) break;  // not even the next cell: the path ends here
+    for (const auto& p : piecesOf(raw[from], raw[to])) {
       StateVec pose;
-      pose << raw[from] + (raw[to] - raw[from]) * (double(k) / pieces), 0;
+      pose << p, 0;
       poses.push_back(pose);
     }
     from = to;
+  }
+  if (poses.size() == 1) {
+    result.status = LocalStatus::kBlocked;
+    result.reason = "no certified local route";
+    result.checks_complete = complete;
+    return result;
   }
   headings(poses);
   auto path = identity;

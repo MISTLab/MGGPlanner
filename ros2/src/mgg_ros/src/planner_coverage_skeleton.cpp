@@ -252,14 +252,19 @@ bool PlannerNode::coverageObjectiveRoute(const Eigen::Vector3d& goal,
   const Eigen::Vector3d matching_goal = goal.allFinite()
       ? physicalAnchorAtDrivingHeight(mgg::StateVec(goal.x(), goal.y(), goal.z(), 0)).head<3>().eval()
       : goal;
+  // A drone's home is recorded landed, on its pad; its goal is a hover over it.
+  const auto atHome = [&](const Eigen::Vector3d& end) {
+    const Eigen::Vector3d delta = navigation_from_deployment * end - matching_goal;
+    return (robot_params_.type == mgg::RobotType::kAerialRobot
+        ? delta.head<2>().norm() : delta.norm()) <= .5;
+  };
   mgg::CoverageRoute selected;
   if (require_home || !goal.allFinite()) {
     if (home.status != mgg::CoverageRouteStatus::kReached || home.points.empty() ||
-        (goal.allFinite() &&
-         (navigation_from_deployment * home.points.back() - matching_goal).norm() > .5)) return false;
+        (goal.allFinite() && !atHome(home.points.back()))) return false;
     selected = home;
   } else if (home.status == mgg::CoverageRouteStatus::kReached && !home.points.empty() &&
-      (navigation_from_deployment * home.points.back() - matching_goal).norm() <= .5) {
+      atHome(home.points.back())) {
     selected = home;
   } else {
     std::optional<mgg::CoveragePortalId> source;

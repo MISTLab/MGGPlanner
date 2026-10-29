@@ -604,8 +604,9 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     in.coarse_route = transformed(*guidance_T, guidance_->route);
     // An exploration target is a frontier, seen from as near as the planner
     // counts it visited (PlannerNode::kTargetArrivedM). Driven onto, a pit's
-    // lip took the robot over it (2026-10-21 trials).
-    in.goal_tolerance_m = 2.0;
+    // lip took the robot over it (2026-10-21 trials). A drone's is a
+    // viewpoint its selector retires only within retire_radius_m (1 m).
+    in.goal_tolerance_m = aerial_ ? 0.5 : 2.0;
   }
 
   // This robot's own trail is kept here, so exploring does not wait on the

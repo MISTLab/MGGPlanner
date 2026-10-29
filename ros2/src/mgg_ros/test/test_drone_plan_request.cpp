@@ -40,6 +40,14 @@ struct DroneCoverageTestPeer {
         node.coverage_->setClaim(id, owner, cell.claim_version + 1);
   }
   static auto viewpoints(PlannerNode& node) { return node.selector_driver_->validatedViewpoints(); }
+  static void exploreGuidance(PlannerNode& node, const std::string& session) {
+    mgg_msgs::srv::SetLocalPlannerMode::Request mode;
+    mode.session_id = session;
+    mode.request_id = "explore";
+    mode.mode = mode.EXPLORE;
+    ASSERT_TRUE(node.guidance_.setMode(mode));
+    node.guidanceTick();
+  }
   static bool admitted(PlannerNode& node, const mgg::StateVec& endpoint) {
     return node.selector_driver_->explorationEndpointAdmissible(endpoint, node.now());
   }
@@ -439,6 +447,34 @@ TEST_F(DronePlanRequest, LocalAndFarGoalIds) {
   EXPECT_GT(next->goal_id, local->goal_id);
 }
 
+TEST_F(DronePlanRequest, ExploreGuidanceIsTheSelectorsGoal) {
+  using namespace std::chrono_literals;
+  auto node = droneNode();
+  PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 2}, {5, 5, 5});  // the planner's map
+  observeRoom(*node);
+  auto listener = std::make_shared<rclcpp::Node>("drone_guidance_listener");
+  std::optional<mgg_msgs::msg::GlobalGuidance> got;
+  auto sub = listener->create_subscription<mgg_msgs::msg::GlobalGuidance>(
+      "global_guidance", rclcpp::QoS(1).reliable().transient_local(),
+      [&](mgg_msgs::msg::GlobalGuidance::ConstSharedPtr msg) { got = *msg; });
+  pose(*node);
+  DroneCoverageTestPeer::exploreGuidance(*node, "s1");
+  const auto until = std::chrono::steady_clock::now() + 500ms;
+  while (std::chrono::steady_clock::now() < until && !got) {
+    rclcpp::spin_some(listener);
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_TRUE(got);
+  EXPECT_EQ(got->kind, got->TARGET) << got->reason;
+  ASSERT_EQ(got->route.size(), 2u);
+  // The same goal an EGO-flown drone's request is handed (the commitment).
+  const auto res = request(*node, "s1", "r2");
+  ASSERT_EQ(res->path.size(), 2u);
+  EXPECT_NEAR(got->route.back().x, res->path.back().position.x, 1e-6);
+  EXPECT_NEAR(got->route.back().y, res->path.back().position.y, 1e-6);
+  EXPECT_NEAR(got->route.back().z, res->path.back().position.z, 1e-6);
+}
+
 TEST_F(DronePlanRequest, PendingWithoutFarChain) {
   auto node = droneNode(true);
   auto res = request(*node);
@@ -816,6 +852,94 @@ TEST_F(DronePlanRequest, AerialNavigateAfterTakeoffDoesNotFlyBackDownToThePad) {
   // Not back to the pad or the climb under the drone: on towards the goal.
   for (const auto& pose : response->path) EXPECT_GT(pose.position.z,1.0);
   EXPECT_LT(response->path.front().position.x,kPose.x()-1);
+  EXPECT_NEAR(response->path.back().position.x,-8,1e-9);
+}
+
+TEST_F(DronePlanRequest, AerialNavigateHomeRetracesTheFlownTrail) {
+  // Home is recorded landed, on the pad; the way back is to a hover over it.
+  using Service=mgg_msgs::srv::PlanObjective;
+  auto node=droneNode(true);
+  MolaFloorProduct product(-10,2,-2,2,{}, {},1,0,false,
+      [](int,int){return std::vector<int>{6};});
+  auto provider=product.serve();
+  auto authority=product.request();
+  authority.coverage_revision=mgg::CoverageRevision{"deployment:test",authority.epoch,7,0,3,1};
+  provider->requestSnapshot(authority);
+  for(int i=0;i<400&&!provider->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(provider->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node,std::move(provider));
+  PlannerNodeTestPeer::serveMap(*node,authority.component_id,authority.epoch);
+  observeRoom(*node);
+  // Up from the pad at (-8, -1), over to y 1.5, then along x to the drone.
+  std::vector<Eigen::Vector3d> flown{{-8,-1,0},{-8,-1,1.2}};
+  for(double y=-.5;y<=1.5;y+=.5) flown.emplace_back(-8,y,kPose.z());
+  for(double x=-7.5;x<kPose.x();x+=.5) flown.emplace_back(x,1.5,kPose.z());
+  flown.emplace_back(kPose.x(),1.5,kPose.z());
+  flown.push_back(kPose.head<3>());
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,flown,true));
+  pose(*node);
+  auto request=std::make_shared<Service::Request>();
+  request->objective=Service::Request::NAVIGATE;
+  request->component_id=authority.component_id;
+  request->map_epoch=authority.epoch;
+  request->goal.position.x=-8;
+  request->goal.position.y=-1;
+  request->goal.position.z=1.2;
+  request->goal.orientation.w=1;
+  auto response=std::make_shared<Service::Response>();
+  PlannerNodeTestPeer::objective(*node,request,response);
+  ASSERT_EQ(response->status,Service::Response::SUCCEEDED)<<response->reason;
+  // Back round the corner it flew, not straight across.
+  bool corner=false;
+  for (const auto& pose : response->path)
+    corner |= std::abs(pose.position.x+8)<.3 && std::abs(pose.position.y-1.5)<.3;
+  EXPECT_TRUE(corner);
+  // The whole trail, to where it began on the pad, then the hover goal.
+  ASSERT_GE(response->path.size(),2u);
+  const auto& pad=response->path[response->path.size()-2].position;
+  EXPECT_NEAR(pad.x,-8,.1);
+  EXPECT_NEAR(pad.y,-1,.1);
+  EXPECT_LT(pad.z,.5);
+  EXPECT_NEAR(response->path.back().position.z,1.2,1e-9);
+}
+
+TEST_F(DronePlanRequest, AerialNavigateHomeCutsTheLoopsOfItsTrail) {
+  // Out east past where the drone is now, then back: the way home does not
+  // retrace the way back so far, out to the turn and back again.
+  using Service=mgg_msgs::srv::PlanObjective;
+  auto node=droneNode(true);
+  MolaFloorProduct product(-10,2,-2,2,{}, {},1,0,false,
+      [](int,int){return std::vector<int>{6};});
+  auto provider=product.serve();
+  auto authority=product.request();
+  authority.coverage_revision=mgg::CoverageRevision{"deployment:test",authority.epoch,7,0,3,1};
+  provider->requestSnapshot(authority);
+  for(int i=0;i<400&&!provider->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(provider->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node,std::move(provider));
+  PlannerNodeTestPeer::serveMap(*node,authority.component_id,authority.epoch);
+  observeRoom(*node);
+  const double out=kPose.y()-.3;  // the way out, 0.3 m beside the way back
+  std::vector<Eigen::Vector3d> flown{{-8,out,0},{-8,out,1.2}};
+  for(double x=-7.5;x<=1.8;x+=.5) flown.emplace_back(x,out,kPose.z());
+  for(double x=1.6;x>kPose.x();x-=.5) flown.emplace_back(x,kPose.y(),kPose.z());
+  flown.push_back(kPose.head<3>());
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,flown,true));
+  pose(*node);
+  auto request=std::make_shared<Service::Request>();
+  request->objective=Service::Request::NAVIGATE;
+  request->component_id=authority.component_id;
+  request->map_epoch=authority.epoch;
+  request->goal.position.x=-8;
+  request->goal.position.y=out;
+  request->goal.position.z=1.2;
+  request->goal.orientation.w=1;
+  auto response=std::make_shared<Service::Response>();
+  PlannerNodeTestPeer::objective(*node,request,response);
+  ASSERT_EQ(response->status,Service::Response::SUCCEEDED)<<response->reason;
+  for (const auto& pose : response->path) EXPECT_LT(pose.position.x,kPose.x()+.5);
   EXPECT_NEAR(response->path.back().position.x,-8,1e-9);
 }
 

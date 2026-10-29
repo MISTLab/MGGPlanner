@@ -4932,19 +4932,25 @@ void PlannerNode::onObjectiveRequestImpl(
     if (aerial_navigate) {
       // The route starts at the last portal the drone passed, its take-off
       // pad at first, and EGO would fly back down to it: fly on from the
-      // end of the route segment nearest the drone.
+      // end of the route segment nearest the drone. Of segments about as
+      // near, the last: a route home retraces the trail, which runs through
+      // here again wherever the drone has looped (its way back so far too).
+      constexpr double kRejoinM = 0.75;
       const Eigen::Vector3d at = current_state_.head<3>();
       std::size_t from = 0;
       double nearest = std::numeric_limits<double>::infinity();
+      std::vector<double> distances;
       for (std::size_t i = 0; i + 1 < guidance.size(); ++i) {
         const Eigen::Vector3d a(guidance[i].x, guidance[i].y, guidance[i].z);
         const Eigen::Vector3d ab =
             Eigen::Vector3d(guidance[i + 1].x, guidance[i + 1].y, guidance[i + 1].z) - a;
         const double t = ab.squaredNorm() < 1e-12
             ? 0.0 : std::clamp((at - a).dot(ab) / ab.squaredNorm(), 0.0, 1.0);
-        const double distance = (a + t * ab - at).norm();
-        if (distance < nearest) { nearest = distance; from = i + 1; }
+        distances.push_back((a + t * ab - at).norm());
+        nearest = std::min(nearest, distances.back());
       }
+      for (std::size_t i = 0; i < distances.size(); ++i)
+        if (distances[i] <= nearest + kRejoinM) from = i + 1;
       guidance.erase(guidance.begin(), guidance.begin() + from);
       // EGO flies the guidance as given; nothing after this keeps it out of
       // a no-go zone.
