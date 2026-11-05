@@ -1552,6 +1552,38 @@ TEST(LocalPlanner, NoBodyOverThePitsLip) {
   EXPECT_TRUE(drive(-42.9, -43.6)) << planner.lastRefusal();
 }
 
+// Among SubT rocks every path from where a robot stood, its way back
+// included, was refused for terrain under its own footprint, and it stood
+// 254 s (2026-11-05). What lies under the body refuses no way off it; the
+// rest of a drop, and the ground a way on needs, still refuse.
+TEST(LocalPlanner, LeavesRefusedTerrainItStandsOn) {
+  mgg_test::LocalScene s;
+  // Seen through from x = 0.4: the body, to x = 0.5, is 0.1 m over it.
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(0.4, -20), Eigen::Vector2d(20, 20));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  ASSERT_EQ(s.layer.verdict({0.5, 0.1}), GroundVerdict::kRefusedDrop);
+  // Where it stands, as the node marks every pose.
+  s.layer.markDriven({0, 0, 0.5}, 0, s.robot.getPlanningSize().head<2>());
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  in.target = Eigen::Vector3d(-5, 0, 0.5);
+  const auto away = planner.plan(in, {});
+  ASSERT_TRUE(away.path) << away.reason << " / " << away.blocked_cause;
+  for (const auto& pose : away.path->poses)
+    EXPECT_LE(pose.x(), 1e-6) << pose.transpose();
+  const auto certified = [&](const StateVec& to) {
+    LocalPathPlan path;
+    path.poses = {StateVec(0, 0, 0.5, 0), to};
+    path.reverse = {false, false};
+    return planner.pathStillCertified(path, 0);
+  };
+  EXPECT_TRUE(certified(StateVec(-0.6, 0, 0.5, 0))) << planner.lastRefusal();
+  EXPECT_FALSE(certified(StateVec(0.2, 0, 0.5, 0))) << "further over the drop";
+  EXPECT_FALSE(certified(StateVec(-0.4, -0.4, 0.5, 0))) << "its nose swung over the drop beside";
+}
+
 // The SubT start gate: a strip of ground the robot never saw, beside it and
 // out of the camera's view, closed the only way on (2026-10-23).
 TEST(LocalPlanner, TurnsToLookAtUnseenGroundThatBlocksIt) {

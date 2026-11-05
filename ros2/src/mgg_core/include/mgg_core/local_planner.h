@@ -193,13 +193,16 @@ class LocalPlanner {
   Eigen::Vector3d bareBody() const;
   /// Whether the planning footprint at `position` (driving height), facing
   /// `heading`, stays off every column the ground layer exports as refused,
-  /// and `drop_margin` clear of a drop.
+  /// and `drop_margin` clear of a drop, bar those under the footprint at
+  /// `standing`, where the robot stands, while it comes no nearer them.
   bool footprintOffRefusedTerrain(const Eigen::Vector3d& position,
-                                  double heading, double drop_margin = 0) const;
+                                  double heading, double drop_margin = 0,
+                                  const StateVec* standing = nullptr) const;
   /// No planning footprint along the path, at most a map cell apart and
   /// turning on the spot at its vertices included, overlaps a column the
   /// ground layer exports as refused, nor comes within kDropMarginM of a
-  /// drop (nor nearer one than its first pose stands).
+  /// drop (nor nearer one than its first pose stands), bar the columns
+  /// under its first pose's footprint while it comes no nearer them.
   bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
   Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
   /// Whether a root at `pose` departs as a hanging root: in the standing

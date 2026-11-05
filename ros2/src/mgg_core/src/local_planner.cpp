@@ -146,7 +146,7 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
     // both ends of the turn.
     if (!room(path.poses.front())) return refuse("turn");
     for (const auto& p : path.poses) {
-      if (!footprintOffRefusedTerrain(p.head<3>(), p[3]))
+      if (!footprintOffRefusedTerrain(p.head<3>(), p[3], 0, &path.poses.front()))
         return refuse("footprint_on_refused_terrain");
       auto at = path;
       at.poses = {p};
@@ -264,28 +264,35 @@ Eigen::Vector3d LocalPlanner::bareBody() const {
   return body;
 }
 bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
-                                              double heading, double drop_margin) const {
+                                              double heading, double drop_margin,
+                                              const StateVec* standing) const {
   const Eigen::Vector3d body = position + robot_.offsetForHeading(heading);
+  std::optional<StateVec> under = standing ? std::optional<StateVec>(*standing) : std::nullopt;
+  if (under) under->head<3>() += robot_.offsetForHeading((*under)[3]);
   return !layer_.refusedUnder(body.head<2>(), heading,
-                              robot_.getPlanningSize().head<2>(), drop_margin);
+                              robot_.getPlanningSize().head<2>(), drop_margin,
+                              under ? &*under : nullptr);
 }
 bool LocalPlanner::footprintsOffRefusedTerrain(
     const LocalPathPlan& path) const {
   if (path.poses.empty()) return true;
   // The body's heading: the first pose's, then each segment's travel
   // (reversed when reversing). Turning on the spot sweeps those between.
-  double heading = path.poses.front()[3];
+  const StateVec& start = path.poses.front();
+  double heading = start[3];
+  // What lies under the body where it stands refuses no way off it, only a
+  // way further onto it (refusedUnder): every path among SubT rocks, its way
+  // back included, was refused on footprint terrain from where the robot
+  // stood, and it stood 254 s (2026-11-05).
   // A robot already nearer a drop than the margin keeps the clearance it has:
   // the margin is room for the follower, not a trap.
   // ponytail: the lattice search still routes with no margin, so a route
   // along a lip is refused here, not avoided; add it there if that stalls.
   double margin = kDropMarginM;
   while (margin > 0 &&
-         !footprintOffRefusedTerrain(path.poses.front().head<3>(), heading, margin))
+         !footprintOffRefusedTerrain(start.head<3>(), heading, margin, &start))
     margin -= map_.getResolution() / 2;
   margin = std::max(0.0, margin);
-  if (!footprintOffRefusedTerrain(path.poses.front().head<3>(), heading, margin))
-    return false;
   // A robot that reverses sets off with whichever end of its body already
   // points along the path, as the turn check measures it (certify): facing
   // back down a SubT tube, the half turn on the spot this swept for a path
@@ -311,7 +318,7 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     const int turns =
         static_cast<int>(std::ceil(std::abs(turn) / (M_PI / 12)));
     for (int k = 1; k <= turns; ++k)
-      if (!footprintOffRefusedTerrain(a, heading + turn * k / turns, margin))
+      if (!footprintOffRefusedTerrain(a, heading + turn * k / turns, margin, &start))
         return false;
     heading = travel;
     // At most a map cell apart along the segment.
@@ -319,7 +326,7 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
         1, static_cast<int>(std::ceil(length / map_.getResolution())));
     for (int k = 1; k <= samples; ++k)
       if (!footprintOffRefusedTerrain(a + step * (double(k) / samples),
-                                      heading, margin))
+                                      heading, margin, &start))
         return false;
   }
   return true;
@@ -626,7 +633,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
             if (layer_.pending(dependency(a, b))) return false;
           }
           // Routes keep the body off refused terrain, as certification
-          // does, so the search goes round a refused ring.
+          // does, so the search goes round a refused ring; what lies under
+          // the robot where it stands refuses no way off it.
           const Eigen::Vector3d step = edge[i] - edge[i - 1];
           const double heading = std::atan2(step.y(), step.x());
           const int samples = std::max(
@@ -634,7 +642,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
           for (int k = i == 1 ? 0 : 1; k <= samples; ++k) {
             ProfileScope timed_footprint(in.profile_grid ? &profile.edge_refused_footprints : nullptr);
             if (!footprintOffRefusedTerrain(
-                    edge[i - 1] + step * (double(k) / samples), heading))
+                    edge[i - 1] + step * (double(k) / samples), heading, 0, &in.pose))
               return false;
           }
         }

@@ -81,9 +81,13 @@ class GroundLayer {
   /// Whether a footprint of `size` centred at `at`, facing `heading`,
   /// overlaps a column exported as refused (occupancy 100): Nav2's costmap
   /// would put that footprint on lethal terrain. A drop counts within
-  /// `drop_margin` of the footprint too.
+  /// `drop_margin` of the footprint too. A column under the same footprint
+  /// at `standing` (its centre, and heading in [3]), where the robot stands,
+  /// counts only once the footprint's centre comes nearer it: the robot is
+  /// on it, and may leave it, but not go further onto it.
   bool refusedUnder(const Eigen::Vector2d& at, double heading,
-                    const Eigen::Vector2d& size, double drop_margin = 0) const;
+                    const Eigen::Vector2d& size, double drop_margin = 0,
+                    const StateVec* standing = nullptr) const;
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
   Eigen::Vector2d origin() const { return origin_; }
