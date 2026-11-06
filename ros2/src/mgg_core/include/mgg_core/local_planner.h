@@ -22,6 +22,9 @@ namespace mgg {
 inline constexpr double kLocalPlanningPeriodS = 0.5;
 inline constexpr double kLocalPlanningBudgetS = 0.3;
 inline constexpr double kMaxPathM = 10;
+/// Unknown ground this near a robot's trail is not new: its lidar covered it.
+/// The local planner's gain ignores it, and global ground targets begin past it.
+inline constexpr double kTrailSeenM = 6.0;
 /// Why the routed candidates of one search were not published. Telemetry,
 /// not policy.
 struct CandidateRefusals {

@@ -1,6 +1,7 @@
 #include "mgg_ros/planner_node.h"
 #include "mgg_ros/coverage_events.h"
 #include "mgg_ros/exploration_event.h"
+#include "mgg_core/local_planner.h"
 
 #include <algorithm>
 #include <cmath>
@@ -200,12 +201,15 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       coverage_local_exhausted_ = true;
     if (!coverage_target_cell_ && !coverage_local_exhausted_) return std::nullopt;
     if (!coverage_target_cell_) {
-      // Any frontier this robot's map holds, whoever saw the cell first, that
-      // the trail route reaches: within kTrailReachM of a robot's trail. One
-      // farther off was seen across a wall or a drop; every one a robot was
-      // sent to, it refused (2026-10-21 single-Bunker trials).
+      // Any frontier this robot's map holds, whoever saw the cell first,
+      // between kTrailSeenM and kFrontierReachM of a robot's trail. Nearer,
+      // the local planner already counts its ground as seen: every target
+      // there was a hole or shadow beside the trail that gained nothing, and
+      // robots drove from one to the next for minutes while the ways on, left
+      // 7-15 m off at junctions, were never offered (2026-11-05 trials).
+      // Farther, it was seen across a wall or a drop (2026-10-21 trials).
       const auto others = coverageVisited();
-      // How far it lies from the nearest trail point, if within kTrailReachM.
+      // How far it lies from the nearest trail point, if within that band.
       const auto trail_gap = [&](const Eigen::Vector3d& surface) -> std::optional<double> {
         double gap = std::numeric_limits<double>::infinity();
         for (const auto& own : coverage_visited_)
@@ -213,7 +217,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         const Eigen::Vector3d placed = navigation_from_deployment * surface;
         for (const auto& other : others)
           gap = std::min(gap, std::hypot(other.x - placed.x(), other.y - placed.y()));
-        if (gap > kTrailReachM) return std::nullopt;
+        if (gap < mgg::kTrailSeenM || gap > kFrontierReachM) return std::nullopt;
         return gap;
       };
       // The steepest grade it drives, up to 45 degrees (configs written for
@@ -232,10 +236,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
           // to the robot's floor, every frontier down a 16 degree ramp was too
           // low or too near and the robot never went down (2026-10-22).
           // ponytail: the trail has no heights, so the robot's stands in.
-          // And beyond the local planner's own view, which found nothing to
-          // gain there: a frontier beside the robot is rubble or a shadow it
-          // already looked at, and robots spent 5 s refusing each in turn.
-          constexpr double kTargetLevelM = 1.5, kTargetNearM = 6.0;
+          constexpr double kTargetLevelM = 1.5;
           const auto gap = trail_gap(frontier.surface);
           const double cost = (frontier.surface - current_deployment).norm();
           // Nor beside a spot a target already ended at: there the local
@@ -246,7 +247,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
             return (spot - frontier.surface).head<2>().norm() < kSpentM;
           };
           const double rise = std::abs(frontier.surface.z() - current_deployment.z());
-          if (cost >= best || cost < kTargetNearM || !gap ||
+          if (cost >= best || !gap ||
               (rise > kTargetLevelM && rise > *gap * grade) ||
               std::any_of(coverage_spent_.begin(), coverage_spent_.end(), spent)) continue;
           best = cost;

@@ -819,20 +819,20 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   std::vector<Candidate> candidates;
   // Exploration gain of standing at `p`: of 16 rays over the ground grid, the
   // ones that run off observed ground into unknown (or out of the window)
-  // before a refused column. Unknown within kSeenM of a trail is not new: a
+  // before a refused column. Unknown within kTrailSeenM of a trail is not new: a
   // ray passes through it, so holes and shadows where robots have been do
   // not hide what lies beyond. A ray that only ever met unknown along
   // another robot's trail counts kOthersGain: worth following, less than a
   // way nobody has taken.
   // ponytail: a 2D count on the ground grid, not OmniPlanner's 3D voxel
   // rays; upgrade if overhead structure hides or fakes gain.
-  // kSeenM: a robot's lidar has covered the ground this near its trail; a
+  // kTrailSeenM: a robot's lidar has covered the ground this near its trail; a
   // room is then done once robots have crossed it, corners included.
   // kMinGain: a few rays are niches, shadows, or leaks through a wall's
   // unmapped gaps beside ground already driven; chasing two or three kept a
   // robot shuttling along a done corridor for 13 minutes, never handing over
   // to a global target. A way on, seen from near it, spans more.
-  constexpr double kGainRangeM = 8.0, kSeenM = 6.0, kOthersGain = 0.3, kMinGain = 4.0;
+  constexpr double kGainRangeM = 8.0, kOthersGain = 0.3, kMinGain = 4.0;
   // `fresh`, if given, counts the rays to ground nobody has been near.
   const auto gain = [&](const Eigen::Vector3d& p, double* fresh = nullptr) {
     double rays = 0;
@@ -865,7 +865,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
                                        Eigen::Vector3d(step, step, 0.4), true) ==
                          VoxelStatus::kFree) break;
         const auto near = [&](const Eigen::Vector3d& seen) {
-          return (seen.head<2>() - at).norm() < kSeenM;
+          return (seen.head<2>() - at).norm() < kTrailSeenM;
         };
         open = true;
         if (std::any_of(in.visited.begin(), in.visited.end(), near)) continue;

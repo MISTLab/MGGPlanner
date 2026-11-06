@@ -174,6 +174,9 @@ class PlannerNode : public rclcpp::Node {
   /// goal, then the goal. False when the robot is not within kTrailReachM of
   /// that graph.
   static constexpr double kTrailReachM = 6.0;
+  /// A ground frontier farther than this from every trail was seen across a
+  /// wall or a drop, past the lidar's reach over floor: never a target.
+  static constexpr double kFrontierReachM = 15.0;
   bool coverageTrailRoute(const Eigen::Vector3d& goal,
                           std::vector<geometry_msgs::msg::Point>& route) const;
   // The local planner last reported no exploration gain in its window.
