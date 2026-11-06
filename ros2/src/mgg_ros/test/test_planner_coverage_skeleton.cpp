@@ -478,6 +478,30 @@ TEST_F(PlannerCoverageSkeleton, GroundGivesUpATargetItComesNoNearerTo) {
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
 }
 
+TEST_F(PlannerCoverageSkeleton, GroundKeepsATargetItStalledOnTheWayTo) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(14, 0, 0)},
+      Eigen::Vector3d(-8, 0, .3));
+  std::vector<Eigen::Vector2d> trail;
+  for (double x = -8; x <= 6; x += 2) trail.emplace_back(x, 0);
+  trail.emplace_back(7.5, 0);
+  CoverageSkeletonTestPeer::visited(*rig.node, trail);
+  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  // Wedged on its own trail, 22 m short of it: released, not given up.
+  CoverageSkeletonTestPeer::at(*rig.node, 110);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(again);
+  EXPECT_EQ(again->position, target->position);
+}
+
 TEST_F(PlannerCoverageSkeleton, CompletionRequiresSealedObservedRoomAndCurrentAuthority) {
   SkeletonRig rig(true);
   CoverageSkeletonTestPeer::coverage(*rig.node);

@@ -175,21 +175,26 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
   // trail. Held until the robot is there or has stalled: come no nearer to
   // it along its route for kTargetStalledS, whatever the local planner
   // reports. A cell it reached is not offered again until it holds a fifth
-  // more observed voxels; one it stalled short of, never: a robot stuck
-  // beside it keeps observing it.
+  // more observed voxels; one it stalled within kFrontierReachM of, on the
+  // last leg the local planner finds alone, never: a robot stuck beside it
+  // keeps observing it. Stalled farther, on its own trail, the robot is in
+  // trouble, not the target: kept for later, it was the last frontier a
+  // robot wedged for 30 s had left (SubT, 2026-11-06).
   if (layer == mgg::CoverageLayer::kGround) {
     const double now_s = now().seconds();
     const Eigen::Vector3d up(0, 0, planning_params_.max_ground_height);
     if (coverage_target_cell_ && coverage_target_position_) {
       const auto held = coverage_evidence_->cells.find(*coverage_target_cell_);
-      const bool arrived = (navigation_from_deployment * *coverage_target_position_ -
-          current_state_.head<3>()).head<2>().norm() <= kTargetArrivedM;
+      const double gap = (navigation_from_deployment * *coverage_target_position_ -
+          current_state_.head<3>()).head<2>().norm();
+      const bool arrived = gap <= kTargetArrivedM;
       const bool stalled = coverage_progress_ &&
           now_s - coverage_progress_->since_s >= kTargetStalledS;
-      if (held != coverage_evidence_->cells.end() && (arrived || stalled))
+      const bool done = arrived || (stalled && gap <= kFrontierReachM);
+      if (held != coverage_evidence_->cells.end() && done)
         coverage_looked_[*coverage_target_cell_] = arrived
             ? held->second.observed_voxels : std::numeric_limits<std::uint64_t>::max();
-      if (arrived || stalled) coverage_spent_.push_back(*coverage_target_position_);
+      if (done) coverage_spent_.push_back(*coverage_target_position_);
       if (held == coverage_evidence_->cells.end() || !held->second.frontier_voxels ||
           arrived || stalled) {
         coverage_target_cell_.reset();

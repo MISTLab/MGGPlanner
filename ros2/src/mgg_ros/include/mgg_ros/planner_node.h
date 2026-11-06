@@ -153,9 +153,10 @@ class PlannerNode : public rclcpp::Node {
   std::optional<mgg::CoverageCellId> coverage_target_cell_;
   std::optional<Eigen::Vector3d> coverage_target_position_;
   static constexpr double kTargetArrivedM = 2.0;
-  // A held ground target is given up once the robot has come no nearer to
-  // it, along its route, by kTargetProgressM for kTargetStalledS: blocked,
-  // or driving back and forth short of it (a dead end's last 3 m, 2026-11-06).
+  // A held ground target is dropped once the robot has come no nearer to it,
+  // along its route, by kTargetProgressM for kTargetStalledS: blocked, or
+  // driving back and forth short of it (a dead end's last 3 m, 2026-11-06).
+  // Within kFrontierReachM of it, it is never offered again.
   static constexpr double kTargetStalledS = 10.0, kTargetProgressM = 0.5;
   struct TargetProgress {
     double route_m = 0;  // Its route's length from the robot, at its shortest.
