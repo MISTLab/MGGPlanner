@@ -620,10 +620,20 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   ctx.edge_verdicts = &cache_.edges();
   ctx.stop_at_unknown = true;
   ctx.strict_projected_endpoint = true;
+  // A lattice edge is part of a route, not a whole one: from inside a zone
+  // it may lead outward and end still inside (blocksEdge); the route is held
+  // to leaving it by certification (pathAdmissible). Every 0.6 m root edge
+  // of a robot that a tilt retreat left 0.5 m from the zone's centre, 2.2 m
+  // reach, ended inside it, and the robot never moved again (2026-11-05).
+  const auto zones_open = [&](const std::vector<Eigen::Vector3d>& edge) {
+    for (size_t i = 1; i < edge.size(); ++i)
+      if (in.no_go_zones.blocksEdge(edge[i - 1], edge[i], in.pose.head<3>())) return false;
+    return true;
+  };
   ctx.projected_edge_admissible =
       [&](const std::vector<Eigen::Vector3d>& edge) {
         ProfileScope timed(in.profile_grid ? &profile.edge_admissibility : nullptr);
-        if (!in.no_go_zones.pathAdmissible(edge)) return false;
+        if (!zones_open(edge)) return false;
         for (size_t i = 1; i < edge.size(); ++i) {
           StateVec a, b;
           a << edge[i - 1], 0;
@@ -715,8 +725,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     // What the robot has driven over stays traversable: only something now
     // standing in the way, or a keep-out zone, refuses such an edge.
-    if (drivenEdgeClear(from, to) &&
-        in.no_go_zones.pathAdmissible({from.head<3>(), to.head<3>()})) {
+    if (drivenEdgeClear(from, to) && zones_open({from.head<3>(), to.head<3>()})) {
       if (root_edge) ++root_edges.admitted;
       return (to.head<3>() - from.head<3>()).norm();
     }

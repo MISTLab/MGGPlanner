@@ -1584,6 +1584,29 @@ TEST(LocalPlanner, LeavesRefusedTerrainItStandsOn) {
   EXPECT_FALSE(certified(StateVec(-0.4, -0.4, 0.5, 0))) << "its nose swung over the drop beside";
 }
 
+// Its tilt retreat left a Bunker 0.5 m from where it tripped, in the no-go
+// zone (2.2 m reach) round it: every root edge ended inside the zone, and
+// it stood there to the end (SubT, 2026-11-05). It leaves outward.
+TEST(LocalPlanner, LeavesANoGoZoneItStandsIn) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  const Eigen::Vector2d centre(-0.5, 0);
+  in.no_go_zones.set({centre}, 2.2);
+  ASSERT_TRUE(in.no_go_zones.inside(in.pose.head<3>()));
+  const auto out = planner.plan(in, {});
+  ASSERT_TRUE(out.path) << out.reason << " / " << out.blocked_cause;
+  EXPECT_TRUE(planner.pathStillCertified(*out.path, 0)) << planner.lastRefusal();
+  double from_centre = 0;
+  for (const auto& pose : out.path->poses) {
+    const double d = (pose.head<2>() - centre).norm();
+    EXPECT_GE(d, from_centre - 1e-6) << pose.transpose();
+    from_centre = std::max(from_centre, d);
+  }
+  EXPECT_GT(from_centre, 2.2);
+}
+
 // The SubT start gate: a strip of ground the robot never saw, beside it and
 // out of the camera's view, closed the only way on (2026-10-23).
 TEST(LocalPlanner, TurnsToLookAtUnseenGroundThatBlocksIt) {
