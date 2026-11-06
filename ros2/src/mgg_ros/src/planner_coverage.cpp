@@ -172,9 +172,10 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
   // Ground: the local planner explores on its own. Only when it reports
   // nothing left in its window is it given a target (OmniPlanner's global
   // re-positioning): the nearest open frontier, routed along the robot's
-  // trail. Held until the robot is there or the local planner has refused it
-  // for kTargetRefusedS. A cell it reached is not offered again until it
-  // holds a fifth more observed voxels; one it refused, never: a robot stuck
+  // trail. Held until the robot is there or has stalled: come no nearer to
+  // it along its route for kTargetStalledS, whatever the local planner
+  // reports. A cell it reached is not offered again until it holds a fifth
+  // more observed voxels; one it stalled short of, never: a robot stuck
   // beside it keeps observing it.
   if (layer == mgg::CoverageLayer::kGround) {
     const double now_s = now().seconds();
@@ -183,17 +184,16 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       const auto held = coverage_evidence_->cells.find(*coverage_target_cell_);
       const bool arrived = (navigation_from_deployment * *coverage_target_position_ -
           current_state_.head<3>()).head<2>().norm() <= kTargetArrivedM;
-      const bool refused = coverage_refused_since_ &&
-          now_s - *coverage_refused_since_ >= kTargetRefusedS;
-      if (held != coverage_evidence_->cells.end() && (arrived || refused))
+      const bool stalled = coverage_progress_ &&
+          now_s - coverage_progress_->since_s >= kTargetStalledS;
+      if (held != coverage_evidence_->cells.end() && (arrived || stalled))
         coverage_looked_[*coverage_target_cell_] = arrived
             ? held->second.observed_voxels : std::numeric_limits<std::uint64_t>::max();
-      if (arrived || refused) coverage_spent_.push_back(*coverage_target_position_);
+      if (arrived || stalled) coverage_spent_.push_back(*coverage_target_position_);
       if (held == coverage_evidence_->cells.end() || !held->second.frontier_voxels ||
-          arrived || refused) {
+          arrived || stalled) {
         coverage_target_cell_.reset();
         coverage_target_position_.reset();
-        coverage_refused_since_.reset();
         coverage_local_exhausted_ = false;
       }
     }
@@ -201,6 +201,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       coverage_local_exhausted_ = true;
     if (!coverage_target_cell_ && !coverage_local_exhausted_) return std::nullopt;
     if (!coverage_target_cell_) {
+      coverage_progress_.reset();
       // Any frontier this robot's map holds, whoever saw the cell first,
       // between kTrailSeenM and kFrontierReachM of a robot's trail. Nearer,
       // the local planner already counts its ground as seen: every target
@@ -271,6 +272,15 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       target.x = cluster.position.x(); target.y = cluster.position.y(); target.z = cluster.position.z();
       route.assign(1, target);
     }
+    double route_m = 0;
+    Eigen::Vector2d along = current_state_.head<2>();
+    for (const auto& point : route) {
+      const Eigen::Vector2d next(point.x, point.y);
+      route_m += (next - along).norm();
+      along = next;
+    }
+    if (!coverage_progress_ || route_m < coverage_progress_->route_m - kTargetProgressM)
+      coverage_progress_ = TargetProgress{route_m, now_s};
     return cluster;
   }
   const auto source_position = coverageSkeletonPortalPosition(*source);

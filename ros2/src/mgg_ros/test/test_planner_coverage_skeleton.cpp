@@ -40,6 +40,11 @@ struct CoverageSkeletonTestPeer {
   static void ageNoGain(PlannerNode& node, double seconds) {
     if (node.coverage_no_gain_since_) *node.coverage_no_gain_since_ -= seconds;
   }
+  static void at(PlannerNode& node, double seconds) {
+    auto* clock = node.get_clock()->get_clock_handle();
+    ASSERT_EQ(rcl_enable_ros_time_override(clock), RCL_RET_OK);
+    ASSERT_EQ(rcl_set_ros_time_override(clock, rcl_time_point_value_t(seconds * 1e9)), RCL_RET_OK);
+  }
   static void aerial(PlannerNode& node) { node.robot_params_.type = mgg::RobotType::kAerialRobot; }
   static auto homeStatus(const PlannerNode& node) { return nlohmann::json::parse(node.coverage_home_last_status_); }
   static void groundReferenceOffset(PlannerNode& node, double offset) {
@@ -435,6 +440,42 @@ TEST_F(PlannerCoverageSkeleton, GroundTargetWaitsUntilNoGainHasStood) {
   CoverageSkeletonTestPeer::localStatus(*rig.node, no_gain);
   CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
   EXPECT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
+}
+
+TEST_F(PlannerCoverageSkeleton, GroundGivesUpATargetItComesNoNearerTo) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  // A frontier 6.5 m past the trail's end, at a dead end's floor the robot
+  // drives towards but never within kTargetArrivedM of.
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(14, 0, 0)},
+      Eigen::Vector3d(0, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {7.5, 0}});
+  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  // Held while the robot comes nearer along its route, however slowly.
+  for (int i = 1; i <= 4; ++i) {
+    const double x = std::min(2.0 * i, 7.5);
+    CoverageSkeletonTestPeer::at(*rig.node, 100 + 9 * i);
+    CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(x, 0, .3));
+    const auto held = CoverageSkeletonTestPeer::target(*rig.node, route);
+    ASSERT_TRUE(held) << "at x = " << x;
+    EXPECT_EQ(held->position, target->position);
+  }
+  // Then back and forth short of it, moving all the time (SubT, 2026-11-06:
+  // 517 s over the same 3 m): held kTargetStalledS, then given up for good.
+  for (int s = 1; s < 10; ++s) {
+    CoverageSkeletonTestPeer::at(*rig.node, 136 + s);
+    CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(s % 2 ? 6 : 7.5, 0, .3));
+    ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route)) << s << " s";
+  }
+  CoverageSkeletonTestPeer::at(*rig.node, 146);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
 }
 
 TEST_F(PlannerCoverageSkeleton, CompletionRequiresSealedObservedRoomAndCurrentAuthority) {

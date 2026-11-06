@@ -153,7 +153,15 @@ class PlannerNode : public rclcpp::Node {
   std::optional<mgg::CoverageCellId> coverage_target_cell_;
   std::optional<Eigen::Vector3d> coverage_target_position_;
   static constexpr double kTargetArrivedM = 2.0;
-  static constexpr double kTargetRefusedS = 5.0;  // Transient refusals clear within 4 s.
+  // A held ground target is given up once the robot has come no nearer to
+  // it, along its route, by kTargetProgressM for kTargetStalledS: blocked,
+  // or driving back and forth short of it (a dead end's last 3 m, 2026-11-06).
+  static constexpr double kTargetStalledS = 10.0, kTargetProgressM = 0.5;
+  struct TargetProgress {
+    double route_m = 0;  // Its route's length from the robot, at its shortest.
+    double since_s = 0;  // When that was last shortened by kTargetProgressM.
+  };
+  std::optional<TargetProgress> coverage_progress_;
   // This robot's trail in the deployment frame, a point every kVisitedStepM;
   // sent to the other robots; theirs go to the local planner.
   static constexpr double kVisitedStepM = 2.0;
@@ -186,12 +194,9 @@ class PlannerNode : public rclcpp::Node {
   // robot 20 m back to an old frontier (2026-10-22 trials).
   std::optional<double> coverage_no_gain_since_;
   static constexpr double kNoGainS = 1.0;
-  // When the local planner first reported the held ground target blocked;
-  // cleared by any other status.
-  std::optional<double> coverage_refused_since_;
   // Cells the robot stood at a stand of, with their observed voxels then.
   std::map<mgg::CoverageCellId, std::uint64_t> coverage_looked_;
-  // Where held ground targets ended, arrived or refused (deployment frame):
+  // Where held ground targets ended, arrived or stalled (deployment frame):
   // no frontier within kSpentM of one is offered again.
   std::vector<Eigen::Vector3d> coverage_spent_;
   static constexpr double kSpentM = 4.0;

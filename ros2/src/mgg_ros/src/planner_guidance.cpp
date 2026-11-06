@@ -42,7 +42,6 @@ void PlannerNode::setupGuidance() {
         // before the operator drove it elsewhere would pull it back.
         coverage_target_cell_.reset();
         coverage_target_position_.reset();
-        coverage_refused_since_.reset();
         coverage_local_exhausted_ = false;
         coverage_no_gain_since_.reset();
         // Graph maintenance waits for the first exploration or objective mode.
@@ -63,7 +62,6 @@ void PlannerNode::setupGuidance() {
 void PlannerNode::onLocalPlannerStatus(
     mgg_msgs::msg::LocalPlannerStatus::ConstSharedPtr msg) {
   const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
-  if (msg->status != msg->BLOCKED) coverage_refused_since_.reset();
   const std::string no_gain = ": no_gain";
   if (msg->reason.size() >= no_gain.size() && msg->reason.compare(
           msg->reason.size() - no_gain.size(), no_gain.size(), no_gain) == 0) {
@@ -73,12 +71,9 @@ void PlannerNode::onLocalPlannerStatus(
   }
   if (!objectiveRouteIsGuidance() || !guidance_target_ ||
       !guidance_.setsTargetAside(*msg)) return;
-  // A held ground target outlives single refusals; selection drops it once
-  // they have lasted kTargetRefusedS, whatever the cause.
-  if (coverage_ && coverage_target_cell_) {
-    if (!coverage_refused_since_) coverage_refused_since_ = now().seconds();
-    return;
-  }
+  // A held coverage target outlives refusals; a ground one is dropped by
+  // selection once the robot has come no nearer to it for kTargetStalledS.
+  if (coverage_ && coverage_target_cell_) return;
   setTourClusterAside(*guidance_target_, tour_params_.route_retry_s);
   coverage_target_cell_.reset();
   coverage_target_position_.reset();
