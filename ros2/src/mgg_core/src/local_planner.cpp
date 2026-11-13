@@ -165,13 +165,14 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   bool all_driven = path.poses.size() > 1;
   for (size_t i = 1; all_driven && i < path.poses.size(); ++i)
     all_driven = drivenEdgeClear(path.poses[i - 1], path.poses[i]);
-  // A robot that reverses drives either way round: a path may set off
-  // backwards as readily as forwards, so the first turn is measured from
-  // whichever end of the body already points along it. One that does not
-  // turns on the spot to face the path first.
+  // A path marked reverse may be driven either way round (the controller
+  // reverses toward whichever end it faces), so its first turn is measured
+  // from whichever end of the body already points along it. A forward path
+  // that sets off behind the robot is certified for the turn on the spot it
+  // will make, not for backing out: the controller never reverses on it.
   if (!(reversing && all_driven) &&
       !turns.admissible(points(path), path.poses.front()[3]) &&
-      (!planning_.departure_reverse_allowed ||
+      (!reversing || !planning_.departure_reverse_allowed ||
        !turns.admissible(points(path), path.poses.front()[3] + M_PI)))
     return refuse("turn");
   path.edge_dependencies.clear();
@@ -293,10 +294,11 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
          !footprintOffRefusedTerrain(start.head<3>(), heading, margin, &start))
     margin -= map_.getResolution() / 2;
   margin = std::max(0.0, margin);
-  // A robot that reverses sets off with whichever end of its body already
-  // points along the path, as the turn check measures it (certify): facing
-  // back down a SubT tube, the half turn on the spot this swept for a path
-  // on up it caught the tube's wall foot (2026-10-26).
+  // A path marked reverse sets off with whichever end of its body already
+  // points along it, as the turn check measures it (certify): facing back
+  // down a SubT tube, the half turn on the spot this swept for a path on up
+  // it caught the tube's wall foot (2026-10-26). A forward path sweeps the
+  // turn on the spot it will make.
   double flip = 0.0;
   bool first = true;
   for (size_t i = 1; i < path.poses.size(); ++i) {
@@ -304,11 +306,9 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     const Eigen::Vector3d step = path.poses[i].head<3>() - a;
     const double length = step.head<2>().norm();
     if (length < 1e-9) continue;
-    double travel = std::atan2(step.y(), step.x()) +
-                    (i - 1 < path.reverse.size() && path.reverse[i - 1]
-                         ? M_PI
-                         : 0.0);
-    if (first && planning_.departure_reverse_allowed &&
+    const bool reversed = i - 1 < path.reverse.size() && path.reverse[i - 1];
+    double travel = std::atan2(step.y(), step.x()) + (reversed ? M_PI : 0.0);
+    if (first && reversed && planning_.departure_reverse_allowed &&
         std::abs(std::remainder(travel + M_PI - heading, 2 * M_PI)) <
             std::abs(std::remainder(travel - heading, 2 * M_PI)))
       flip = M_PI;
@@ -937,10 +937,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     for (const auto& state : route) route_points.push_back(state.head<3>());
     // Geometric Dijkstra does not decide whether heading-dependent turns
     // are safe. Retain the same map-based turn and final path certificates.
-    // Either end of the body may lead where it reverses (see certify).
-    if (route.size() < 2 || (!turns.admissible(route_points, root[3]) &&
-                             (!planning_.departure_reverse_allowed ||
-                              !turns.admissible(route_points, root[3] + M_PI)))) {
+    // A route is driven forwards: its first turn is the turn on the spot
+    // from the robot's heading (see certify).
+    if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
       ++refusals.unrouted;
       continue;
     }
@@ -997,12 +996,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   // Reverse is an escape to the first turn refuge, never a new reverse plan
   // through unexplored space. Validate all of it against today's map.
-  // ponytail: only where the robot cannot turn. Backing out of any pocket
-  // (every route refused, or no admissible first step) was tried and is
-  // off: the simulated controller reports a reverse path reached the moment
-  // it gets one, so the robot sat still while reporting that it was moving.
-  // Re-enable once the executor drives reverse paths.
-  if (planning_.departure_reverse_allowed && !room(in.pose)) {
+  // Where no forward path is certified, the robot backs out along its own
+  // track to the first place it can turn: a forward path is certified for
+  // the turn on the spot onto it, and with its nose over a drop a robot
+  // has none (SubT rocks, 2026-11-05). The executor drives a path marked
+  // reverse backwards (SwarmDeck FollowReversePath).
+  if (planning_.departure_reverse_allowed) {
     auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
     result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
     auto path = identity;

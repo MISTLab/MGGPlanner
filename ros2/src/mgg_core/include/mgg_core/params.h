@@ -278,10 +278,11 @@ struct PlanningParams {
   /// scout Task 15).
   /// Not an upstream parameter.
   double aerial_viewpoint_clearance_margin = 0.65;
-  /// Whether the ground robot's controller drives backwards: a boxed-in
-  /// robot with no room to turn in place may then back straight out, and a
-  /// path may set off with either end of the body leading. Without it every
-  /// path is led by the front. Not an upstream parameter.
+  /// Whether the ground robot's controller drives a path marked reverse
+  /// backwards: a robot with no certified forward path may then back out
+  /// along its own track, and a path marked reverse may set off with either
+  /// end of the body leading. A forward path is always led by the front,
+  /// turning on the spot onto it. Not an upstream parameter.
   bool departure_reverse_allowed = true;
   /// A ground robot never drives or turns onto space it has not observed
   /// (operator decision after run 5, 2026-09-25). At every pose of an edge

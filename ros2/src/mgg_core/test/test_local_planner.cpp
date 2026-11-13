@@ -184,8 +184,9 @@ TEST(LocalPlanner, CertificationNotFallback) {
   ASSERT_TRUE(groundShortcutSegmentAdmissible(
       ctx, sharp.poses.front().head<3>(), sharp.poses.back().head<3>(), true));
   ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, sharp.poses.front()));
-  // No room to spin, and no need: the robot drives off backwards.
-  EXPECT_TRUE(planner.pathStillCertified(sharp, 0));
+  // No room to spin: refused, though translation is clear. A forward path
+  // is certified for the turn on the spot the controller makes onto it.
+  EXPECT_FALSE(planner.pathStillCertified(sharp, 0));
   s.map.narrow = false;
   s.cache.flushAll();
   ASSERT_TRUE(roomToTurn(s.map, s.robot, s.planning, sharp.poses.front()));
@@ -653,8 +654,9 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
     LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot,
                          s.sensor);
     planner.setStandingStart(standing);
-    // The turn about is refused, but the robot may set off backwards.
-    EXPECT_TRUE(planner.pathStillCertified(turn, 0));
+    // The turn about is refused, and with it the path: the controller turns
+    // on the spot onto a forward path, it does not back along it.
+    EXPECT_FALSE(planner.pathStillCertified(turn, 0));
   }
   // The same unseen column wholly in the disk passes; made occupied, it
   // blocks the turn.
@@ -672,7 +674,7 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
     s.cache.flushAll();
     EXPECT_FALSE(roomToTurn(s.map, s.robot, s.planning, at, &standing,
                             StandingTurnBody::kWholeCellInDisk));
-    EXPECT_TRUE(planner.pathStillCertified(turn, 0));  // Backwards, as above.
+    EXPECT_FALSE(planner.pathStillCertified(turn, 0));  // No room, as above.
   }
 }
 
@@ -948,8 +950,10 @@ TEST(LocalPlanner, APathOnFromItsOwnTrackCertifiesTheTrackAsDriven) {
   EXPECT_LT(result.path->poses.back().x(), 0.0);
 }
 
-TEST(LocalPlanner, FacingBackItSetsOffReversedNotTurningOnTheSpot) {
+TEST(LocalPlanner, AForwardPathBehindTheRobotIsCertifiedForTheTurnNotForBackingOut) {
   // Kerbs either side of a passage the 0.4 m body fits but cannot turn in.
+  // The controller turns on the spot to a forward path behind the robot and
+  // reverses only on a path marked reverse.
   mgg_test::LocalScene s;
   s.planning.departure_reverse_allowed = true;
   for (double side : {-1.0, 1.0})
@@ -964,10 +968,9 @@ TEST(LocalPlanner, FacingBackItSetsOffReversedNotTurningOnTheSpot) {
   LocalPathPlan on;
   for (double x = 0; x <= 2.0001; x += 0.4) on.poses.push_back(StateVec(x, 0, .5, M_PI));
   on.reverse.assign(on.poses.size(), false);
+  EXPECT_FALSE(planner.pathStillCertified(on, 0));
+  on.reverse.assign(on.poses.size(), true);
   EXPECT_TRUE(planner.pathStillCertified(on, 0));
-  s.planning.departure_reverse_allowed = false;
-  LocalPlanner forward_only(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
-  EXPECT_FALSE(forward_only.pathStillCertified(on, 0));
 }
 
 TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
@@ -1563,25 +1566,33 @@ TEST(LocalPlanner, LeavesRefusedTerrainItStandsOn) {
   s.layer.reset({0, 0, 0.5}, 0);
   s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
   ASSERT_EQ(s.layer.verdict({0.5, 0.1}), GroundVerdict::kRefusedDrop);
-  // Where it stands, as the node marks every pose.
-  s.layer.markDriven({0, 0, 0.5}, 0, s.robot.getPlanningSize().head<2>());
+  // Where it stands, as the node marks every pose, having driven in along +x.
+  for (double x = -2.0; x <= 1e-9; x += 0.1)
+    s.layer.markDriven({x, 0, 0.5}, 0, s.robot.getPlanningSize().head<2>());
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  for (double x = -2.0; x <= 1e-9; x += 0.1) planner.recordPose({x, 0, 0.5, 0});
   auto in = s.inputs();
   in.speed_mps = 0;
   in.target = Eigen::Vector3d(-5, 0, 0.5);
+  // It has no room to turn with its nose over the drop, so it backs out
+  // the way it came.
   const auto away = planner.plan(in, {});
-  ASSERT_TRUE(away.path) << away.reason << " / " << away.blocked_cause;
+  ASSERT_TRUE(away.path) << away.reason << " / " << away.blocked_cause << " / "
+                         << away.reverse_attempt;
+  EXPECT_TRUE(away.path->reverse.front());
   for (const auto& pose : away.path->poses)
     EXPECT_LE(pose.x(), 1e-6) << pose.transpose();
-  const auto certified = [&](const StateVec& to) {
+  const auto certified = [&](const StateVec& to, bool reverse) {
     LocalPathPlan path;
     path.poses = {StateVec(0, 0, 0.5, 0), to};
-    path.reverse = {false, false};
+    path.reverse = {reverse, reverse};
     return planner.pathStillCertified(path, 0);
   };
-  EXPECT_TRUE(certified(StateVec(-0.6, 0, 0.5, 0))) << planner.lastRefusal();
-  EXPECT_FALSE(certified(StateVec(0.2, 0, 0.5, 0))) << "further over the drop";
-  EXPECT_FALSE(certified(StateVec(-0.4, -0.4, 0.5, 0))) << "its nose swung over the drop beside";
+  EXPECT_TRUE(certified(StateVec(-0.6, 0, 0.5, 0), true)) << planner.lastRefusal();
+  EXPECT_FALSE(certified(StateVec(-0.6, 0, 0.5, 0), false)) << "turning over the drop";
+  EXPECT_FALSE(certified(StateVec(0.2, 0, 0.5, 0), false)) << "further over the drop";
+  EXPECT_FALSE(certified(StateVec(-0.4, -0.4, 0.5, 0), true))
+      << "its nose swung over the drop beside";
 }
 
 // Its tilt retreat left a Bunker 0.5 m from where it tripped, in the no-go
