@@ -245,16 +245,19 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       // robots drove from one to the next for minutes while the ways on, left
       // 7-15 m off at junctions, were never offered (2026-11-05 trials).
       // Farther, it was seen across a wall or a drop (2026-10-21 trials).
-      const auto others = coverageVisited();
+      // A drone's trail is seen, not driven: a frontier within kTrailSeenM
+      // of it is not offered, and it puts no frontier within reach.
+      const auto driven = peerPoints(true), flown = peerPoints(false);
       // How far it lies from the nearest trail point, if within that band.
       const auto trail_gap = [&](const Eigen::Vector3d& surface) -> std::optional<double> {
         double gap = std::numeric_limits<double>::infinity();
         for (const auto& own : coverage_visited_)
           gap = std::min(gap, (own - surface.head<2>()).norm());
-        const Eigen::Vector3d placed = navigation_from_deployment * surface;
-        for (const auto& other : others)
-          gap = std::min(gap, std::hypot(other.x - placed.x(), other.y - placed.y()));
+        for (const auto& other : driven)
+          gap = std::min(gap, (other - surface.head<2>()).norm());
         if (gap < mgg::kTrailSeenM || gap > kFrontierReachM) return std::nullopt;
+        for (const auto& over : flown)
+          if ((over - surface.head<2>()).norm() < mgg::kTrailSeenM) return std::nullopt;
         return gap;
       };
       // The steepest grade it drives, up to 45 degrees (configs written for

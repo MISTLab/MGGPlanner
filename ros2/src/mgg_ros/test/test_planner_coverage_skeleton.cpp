@@ -1424,5 +1424,64 @@ TEST_F(PlannerCoverageSkeleton, ATargetStalledBesideARobotIsReleasedAndHeldBackW
   ASSERT_TRUE(again);
   EXPECT_EQ(again->position, target->position);
 }
+
+TEST_F(PlannerCoverageSkeleton, APeersPositionHeadingPointAndTheLineBetweenCountAsItsTrailInTheLocalGain) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  const std::vector<Eigen::Vector2d> trail{{0, 5}, {2, 5}};
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, trail, {{4, 5}}, {{12, 5}});
+  auto others = CoverageSkeletonTestPeer::others(*rig.node);
+  // Its trail, where it is, its heading point and the line between.
+  for (const double x : {0, 2, 4, 6, 8, 10, 12}) EXPECT_TRUE(among(others, x, 5)) << x;
+  EXPECT_EQ(others.size(), 7u);
+  // To a heading point beyond the lidar's reach over floor, the two ends only.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, trail, {{4, 5}}, {{24, 5}});
+  others = CoverageSkeletonTestPeer::others(*rig.node);
+  EXPECT_TRUE(among(others, 4, 5));
+  EXPECT_TRUE(among(others, 24, 5));
+  EXPECT_EQ(others.size(), 4u);
+  // Not heard from for kPeerIntentS: its trail stays, the rest lapses.
+  CoverageSkeletonTestPeer::at(*rig.node, 105.5);
+  others = CoverageSkeletonTestPeer::others(*rig.node);
+  EXPECT_TRUE(among(others, 2, 5));
+  EXPECT_EQ(others.size(), 2u);
+}
+
+TEST_F(PlannerCoverageSkeleton, ADronesTrailIsSeenNotDriven) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::sample(*rig.node, 4, 0, .2, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  const Eigen::Vector3d start(11, 1, .3);
+  // A frontier 8 m from the drone's trail and 29 m from the robot's own, and
+  // one farther from the robot but within reach of its own trail: the
+  // drone's trail is not ground to reach a frontier from.
+  const Eigen::Vector3d reached(-23, -5, .4);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(11, 30, .4), reached},
+                                               start);
+  CoverageSkeletonTestPeer::visited(*rig.node, {{-10, 0}, {-8, 0}, {-6, 0}, {-4, 0}, {-2, 0},
+      {0, 0}, {2, 0}, {4, 0}, {6, 0}, {8, 0}, {10, 1}, {11, 1}});
+  CoverageSkeletonTestPeer::peer(*rig.node, 6, 3, {{12, 14}, {11, 22}}, {{20, 12}}, {{6, -20}});
+  std::vector<geometry_msgs::msg::Point> route;
+  const auto within = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(within);
+  EXPECT_NEAR((within->position - reached).head<2>().norm(), 0, .5);
+  // It reaches the local planner with the ground robots' trails.
+  const auto others = CoverageSkeletonTestPeer::others(*rig.node);
+  EXPECT_TRUE(among(others, 12, 14));
+  EXPECT_TRUE(among(others, 20, 12));
+  EXPECT_TRUE(among(others, 6, -20));
+  // Of two frontiers the nearer lies 5 m from the drone's trail: seen. The
+  // other is this robot's.
+  const Eigen::Vector3d flown(12, 9, .4), left(2, 9, .4);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {flown, left}, start);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  EXPECT_NEAR((target->position - left).head<2>().norm(), 0, .5);
+}
 }  // namespace mgg_ros
 

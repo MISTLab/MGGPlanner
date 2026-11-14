@@ -172,9 +172,12 @@ class PlannerNode : public rclcpp::Node {
   };
   std::optional<TargetProgress> coverage_progress_;
   // This robot's trail in the deployment frame, a point every kVisitedStepM;
-  // sent to the other robots; theirs go to the local planner.
+  // sent to the other robots.
   static constexpr double kVisitedStepM = 2.0;
   std::vector<Eigen::Vector2d> coverage_visited_;
+  /// What the local planner counts as another robot's trail in its gain
+  /// (navigation frame): the other robots' trails, and where each is, its
+  /// heading point and the line between.
   std::vector<geometry_msgs::msg::Point> coverageVisited() const;
   // What a robot tells the others beside its trail: where it is and its
   // heading point (the ground target it holds, else the end of its latest
@@ -201,6 +204,9 @@ class PlannerNode : public rclcpp::Node {
   /// The other robots' trails in the deployment frame. Driven: the ground
   /// robots', ground a robot can route over. Otherwise the drone's.
   std::vector<Eigen::Vector2d> peerPoints(bool driven) const;
+  /// Where each peer is, its heading point and the line between (a point
+  /// every kVisitedStepM, to a heading point within kFrontierReachM).
+  std::vector<Eigen::Vector2d> peerLive() const;
   /// This robot's position and heading point in the deployment frame.
   std::optional<Eigen::Vector2d> coveragePosition() const;
   std::optional<Eigen::Vector2d> coverageHeading() const;

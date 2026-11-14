@@ -379,6 +379,22 @@ std::vector<Eigen::Vector2d> PlannerNode::peerPoints(bool driven) const {
   return points;
 }
 
+std::vector<Eigen::Vector2d> PlannerNode::peerLive() const {
+  std::vector<Eigen::Vector2d> points;
+  for (const auto& peer : peerIntents()) {
+    points.push_back(peer.at);
+    // The line between too, a point every kVisitedStepM, so that no robot
+    // slips in between: only to a heading point within the lidar's reach
+    // over floor. To one farther the way is not the straight line.
+    const Eigen::Vector2d to = peer.heading - peer.at;
+    for (double along = kVisitedStepM; to.norm() <= kFrontierReachM && along < to.norm();
+         along += kVisitedStepM)
+      points.push_back(peer.at + to.normalized() * along);
+    if (to.norm() > 0) points.push_back(peer.heading);
+  }
+  return points;
+}
+
 std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
   std::vector<geometry_msgs::msg::Point> visited;
   if (!mola_map_ || !coverage_) return visited;
@@ -396,8 +412,11 @@ std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
       visited.push_back(point);
     }
   };
-  // The ground robots' only: what the drone flew over is not yet counted.
+  // The other robots' trails, the drone's too, and where each is and is
+  // heading: all count as seen in the local planner's gain.
   add(peerPoints(true));
+  add(peerPoints(false));
+  add(peerLive());
   return visited;
 }
 

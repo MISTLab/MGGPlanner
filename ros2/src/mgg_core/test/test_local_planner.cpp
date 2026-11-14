@@ -856,6 +856,92 @@ TEST(LocalPlanner, ExploringWithoutATargetDrivesTowardUnvisitedUnknown) {
   EXPECT_EQ(done.blocked_cause, "no_gain");
 }
 
+namespace {
+// A tunnel along x, 4 m wide, from the window's edge at x = -8 to `end`, and
+// 3 m side tunnels off it to the window's edge: each its centre's x and its
+// side (+1 towards +y, -1 towards -y).
+void tunnels(mgg_test::LocalScene& s, const std::vector<std::pair<double, int>>& branches,
+             double end = 8) {
+  for (const int side : {1, -1}) {
+    double from = -8;
+    const auto wall = [&](double to) {
+      if (to > from)
+        s.map.solids.emplace_back(Eigen::Vector3d(from, side > 0 ? 2 : -8, .3),
+                                  Eigen::Vector3d(to, side > 0 ? 8 : -2, .8));
+    };
+    for (const auto& branch : branches) {
+      if (branch.second != side) continue;
+      wall(branch.first - 1.5);
+      from = branch.first + 1.5;
+    }
+    wall(8);
+  }
+  if (end < 8)
+    s.map.solids.emplace_back(Eigen::Vector3d(end, -2, .3), Eigen::Vector3d(8, 2, .8));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  s.cache.flushAll();
+}
+// Exploring from the origin, having driven up the tunnel from -x.
+LocalPlanInputs exploringUpTheTunnel(const mgg_test::LocalScene& s, LocalPlanner& planner) {
+  planner.reset();
+  for (double x = -3; x <= 0.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
+  auto in = s.inputs();
+  in.target.reset();
+  in.coarse_route.clear();
+  in.explore = true;
+  for (double x = -14; x <= 0; x += 1) in.visited.push_back({x, 0, .5});
+  return in;
+}
+// Where another robot is, its heading point and the line between, as the
+// global planner hands them to the local one.
+void otherRobot(LocalPlanInputs& in, const Eigen::Vector3d& at, const Eigen::Vector3d& heading) {
+  in.visited_by_others.push_back(at);
+  for (double along = 2; along < (heading - at).norm(); along += 2)
+    in.visited_by_others.push_back(at + (heading - at).normalized() * along);
+  in.visited_by_others.push_back(heading);
+}
+}  // namespace
+
+TEST(LocalPlanner, ExploringAtAJunctionTakesTheBranchAnotherRobotIsNotHeadingFor) {
+  for (const int side : {1, -1}) {
+    SCOPED_TRACE(side);
+    mgg_test::LocalScene s;
+    // The tunnel ends in a T: a branch each way at x = 4.
+    tunnels(s, {{4, 1}, {4, -1}}, 5.5);
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+    auto in = exploringUpTheTunnel(s, planner);
+    // Another robot beside this one, heading into one branch.
+    otherRobot(in, {2, double(side), .5}, {4, 9.0 * side, .5});
+    const auto result = planner.plan(in, {});
+    ASSERT_TRUE(result.path) << result.reason;
+    EXPECT_LT(result.path->poses.back().y() * side, -1);
+    EXPECT_EQ(result.reason, "certified local path");
+  }
+}
+
+TEST(LocalPlanner, ExploringBehindALeaderTurnsOffInsteadOfChasingItsTip) {
+  mgg_test::LocalScene s;
+  // The tunnel runs on past a side branch at x = 3.
+  tunnels(s, {{3, 1}});
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = exploringUpTheTunnel(s, planner);
+  // The leader drove the same tunnel; its trail's last point is at x = 2.
+  for (double x = -14; x <= 2; x += 2) in.visited_by_others.push_back({x, 0, .5});
+  // Knowing only the trail, the follower drives on past the leader's tip.
+  const auto chasing = planner.plan(in, {});
+  ASSERT_TRUE(chasing.path) << chasing.reason;
+  EXPECT_GT(chasing.path->poses.back().x(), 4.5);
+  // Told that the leader is 6 m ahead and heading on: into the branch.
+  in = exploringUpTheTunnel(s, planner);
+  for (double x = -14; x <= 2; x += 2) in.visited_by_others.push_back({x, 0, .5});
+  otherRobot(in, {6, 0, .5}, {16, 0, .5});
+  const auto turned = planner.plan(in, {});
+  ASSERT_TRUE(turned.path) << turned.reason;
+  EXPECT_GT(turned.path->poses.back().y(), 2);
+  EXPECT_EQ(turned.reason, "certified local path");
+}
+
 TEST(LocalPlanner, ExploringFindsNoGainOverADropItSawThrough) {
   mgg_test::LocalScene s;
   // Ahead the floor ends: seen through where it would be, its bottom unseen.
