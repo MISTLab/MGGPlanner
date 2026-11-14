@@ -1656,7 +1656,7 @@ TEST(LocalPlanner, BacksOutBesideAWallWhicheverWayTheMapIsTurned) {
     }
     s.layer.reset({0, 0, 0.5}, 0);
     s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
-    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     // It drove in drifting to one side, until its outline reached a wall cell.
     constexpr double kOff = 0.41;
     for (double along = -3; along <= 1e-9; along += 0.05) {
@@ -1692,7 +1692,7 @@ TEST(LocalPlanner, NoEdgeOutOfItsPoseIsBoxedInNotNothingToGain) {
   s.map.solids.emplace_back(Eigen::Vector3d(.6, -8, -.5), Eigen::Vector3d(8, 8, 2));
   s.layer.reset({0, 0, 0.5}, 0);
   s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 0;
   const auto to_target = planner.plan(in, {});
