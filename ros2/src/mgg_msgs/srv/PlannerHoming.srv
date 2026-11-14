@@ -1,5 +1,0 @@
-# Request the planner get the shortest path to go home.
-std_msgs/Header header
----
-# Return shortest path to go home.
-geometry_msgs/Pose[] path

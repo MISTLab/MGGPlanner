@@ -1,7 +1,14 @@
 # mgg_msgs: what changed from planner_msgs
 
-`mgg_msgs` merges the ROS 1 `planner_msgs` and `planner_semantic_msgs`
-packages. 41 interfaces: **16 msg, 24 srv, 1 action**.
+`mgg_msgs` merged the ROS 1 `planner_msgs` and `planner_semantic_msgs`
+packages: 41 interfaces (**16 msg, 24 srv, 1 action**) at the time of the
+port. This file records that conversion.
+
+The package has since dropped every ported interface that no node, adapter or
+tool uses (13 msg, 23 srv and the `PathFollower` action) and gained the
+interfaces of the local planner, guidance and tours. `CMakeLists.txt` is the
+list of what exists now; re-running `tools/port_msgs.py` would bring the
+dropped interfaces back and must not be done over this directory.
 
 The conversion is scripted, not hand-edited, so it can be re-run against the
 ROS 1 tree while both exist. Every change below was driven by an actual
