@@ -375,6 +375,8 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
     for (const auto& [source, peer] : coverage_attempts_->peers) {
       if (peer.snapshot.value("deployment_frame", std::string{}) !=
           coverage_->revision().deployment_frame) continue;
+      // A drone's trail (robot type 3) is not ground a robot can drive.
+      if (peer.snapshot.value("robot_type", 0u) == 3u) continue;
       const auto trail = peer.snapshot.find("trail");
       if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
       const auto heights = peer.snapshot.find("trail_z");
