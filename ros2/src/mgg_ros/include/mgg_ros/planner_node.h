@@ -152,18 +152,21 @@ class PlannerNode : public rclcpp::Node {
       std::vector<geometry_msgs::msg::Point>& route);
   std::optional<mgg::CoverageCellId> coverage_target_cell_;
   std::optional<Eigen::Vector3d> coverage_target_position_;
+  // How near a stall must be to the held target to give it up for good:
+  // kFrontierReachM, or as far as the target lay from the trails.
+  double coverage_target_reach_m_ = 0;
   // Attribution only. Why the last search for a ground target offered no
-  // frontier: how many were another robot's (or held back behind one), too
-  // near or too far from the trails, in a cell already looked at, beside a
-  // spent spot, off this floor. And what the last selection cost.
-  struct TargetRefusals { int claimed = 0, seen_or_beyond = 0, looked = 0, spent = 0, level = 0; };
+  // frontier: how many were another robot's (or held back behind one), in a
+  // cell already looked at, beside a spent spot, off this floor. And what
+  // the last selection cost.
+  struct TargetRefusals { int claimed = 0, looked = 0, spent = 0, level = 0; };
   std::optional<TargetRefusals> coverage_refused_;
   double coverage_select_ms_ = 0;
   static constexpr double kTargetArrivedM = 2.0;
   // A held ground target is dropped once the robot has come no nearer to it,
   // along its route, by kTargetProgressM for kTargetStalledS: blocked, or
   // driving back and forth short of it (a dead end's last 3 m, 2026-11-06).
-  // Within kFrontierReachM of it, it is never offered again.
+  // On the last leg to it, it is never offered again.
   static constexpr double kTargetStalledS = 10.0, kTargetProgressM = 0.5;
   struct TargetProgress {
     double route_m = 0;  // Its route's length from the robot, at its shortest.
@@ -229,7 +232,8 @@ class PlannerNode : public rclcpp::Node {
   /// that graph.
   static constexpr double kTrailReachM = 6.0;
   /// A ground frontier farther than this from every trail was seen across a
-  /// wall or a drop, past the lidar's reach over floor: never a target.
+  /// wall or a drop, past the lidar's reach over floor: a target only when
+  /// no frontier lies between kTrailSeenM and this far from a trail.
   static constexpr double kFrontierReachM = 15.0;
   bool coverageTrailRoute(const Eigen::Vector3d& goal,
                           std::vector<geometry_msgs::msg::Point>& route) const;
