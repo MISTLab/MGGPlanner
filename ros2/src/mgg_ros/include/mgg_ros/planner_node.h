@@ -23,6 +23,8 @@
 #include "mgg_ros/global_guidance.h"
 #include "mgg_core/coverage_grid.h"
 #include "mgg_core/coverage_skeleton.h"
+#include "mgg_core/flown_graph.h"
+#include "mgg_core/passed_views.h"
 #include <deque>
 #include "mgg_core/coverage_evidence.h"
 
@@ -168,15 +170,28 @@ class PlannerNode : public rclcpp::Node {
   static constexpr double kVisitedStepM = 2.0;
   std::vector<Eigen::Vector2d> coverage_visited_;
   std::vector<geometry_msgs::msg::Point> coverageVisited() const;
-  /// Where the robots have been, in the navigation frame: the ground
-  /// robots' trails and the drone's own, bar its last stretch (it is still
-  /// there).
+  /// Where the robots have been, in the navigation frame: the other
+  /// robots' trails and the drone's own, bar its last 4 m.
   std::shared_ptr<const std::vector<Eigen::Vector2d>> droneTrail() const;
-  /// The drone prefers viewpoints this far from any trail. A coverage
-  /// target with its frontier this near one is not over open floor: had it
+  /// A viewpoint this near a trail is not a goal. A coverage target with its
+  /// frontier kDroneFrontierSeenM near one is not over open floor: had it
   /// been resolvable, the robot would have resolved it (a dead end's floor,
   /// rubble at the start), and it would draw the drone back for ever.
   static constexpr double kDroneVisitedM = 4.0, kDroneFrontierSeenM = 6.0;
+  /// Where the drone has flown (deployment frame): its way home, to a
+  /// Navigate goal, and back to the open viewpoints it has passed.
+  mgg::FlownGraph drone_flown_;
+  mgg::PassedViews drone_passed_;
+  /// Odometry positions not yet in drone_flown_, kept by the odometry
+  /// callback (coverage_odometry_mutex_).
+  std::deque<Eigen::Vector3d> drone_flown_pending_;
+  /// The deployment frame and map epoch drone_flown_ is in.
+  std::string drone_flown_frame_;
+  /// Moves the pending positions into drone_flown_. False without a placement.
+  bool refreshDroneFlown();
+  /// The way along drone_flown_ to `goal` (navigation frame), `goal` last.
+  bool droneFlownRoute(const Eigen::Vector3d& goal,
+                       std::vector<geometry_msgs::msg::Point>& route);
   void noteCoverageVisited();
   /// A route to `goal` (navigation frame) over every robot's trail: the
   /// shortest path on the graph of all trail points to the one nearest the

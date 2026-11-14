@@ -44,6 +44,8 @@ add_library(${PROJECT_NAME}
   src/local_path.cpp
   src/local_planner.cpp
   src/aerial_local_planner.cpp
+  src/flown_graph.cpp
+  src/passed_views.cpp
   src/rolling_ground_search.cpp
   src/coverage_grid.cpp
   src/coverage_skeleton.cpp
@@ -162,6 +164,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_dirty_region ${PROJECT_NAME})
   ament_add_gtest(test_certification_cache test/test_certification_cache.cpp)
   target_link_libraries(test_certification_cache ${PROJECT_NAME})
+  ament_add_gtest(test_flown_graph test/test_flown_graph.cpp)
+  target_link_libraries(test_flown_graph ${PROJECT_NAME})
+  ament_add_gtest(test_passed_views test/test_passed_views.cpp)
+  target_link_libraries(test_passed_views ${PROJECT_NAME})
 endif()
 
 ament_package()

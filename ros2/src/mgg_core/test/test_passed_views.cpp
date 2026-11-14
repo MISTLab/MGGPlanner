@@ -1,0 +1,93 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+
+#include "mgg_core/passed_views.h"
+
+namespace {
+using mgg::FlownGraph;
+using mgg::PassedViews;
+using Eigen::Vector3d;
+
+void fly(FlownGraph& trail, const Vector3d& from, const Vector3d& to) {
+  const int steps = static_cast<int>(std::ceil((to - from).norm() / 0.1));
+  for (int i = 0; i <= steps; ++i) trail.add(from + (to - from) * (double(i) / steps));
+}
+
+const auto kNowhere = [](const Vector3d&) { return false; };
+
+// The drone's window: 10 m round it in x and y.
+auto windowAt(const Vector3d& drone) {
+  return [drone](const Vector3d& p) {
+    return std::abs(p.x() - drone.x()) <= 10 && std::abs(p.y() - drone.y()) <= 10;
+  };
+}
+
+TEST(PassedViews, TheWayBackLeadsAlongTheTrailToTheNearestViewpointLeftBehind) {
+  // East along a tunnel past two side openings, to a dead end at x = 60.
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  PassedViews passed;
+  const Vector3d near_branch(40, 6, 1.5), far_branch(10, 6, 1.5), here(60, 0, 1.5);
+  passed.update({far_branch}, kNowhere, kNowhere);
+  passed.update({near_branch}, kNowhere, kNowhere);
+  const auto way = passed.wayBack(flown, here, 0.0, windowAt(here));
+  ASSERT_GE(way.size(), 3u);
+  EXPECT_EQ(way.back(), near_branch);
+  for (std::size_t i = 0; i + 1 < way.size(); ++i) EXPECT_NEAR(way[i].y(), 0, 1e-9);
+  EXPECT_NEAR(way[way.size() - 2].x(), 40, FlownGraph::kStepM);
+}
+
+TEST(PassedViews, WhatTheWindowSettlesIsReplacedByWhatTheSelectorOffersThere) {
+  PassedViews passed;
+  const Vector3d resolved(5, 6, 1.5), kept(30, 6, 1.5);
+  passed.update({resolved, kept}, kNowhere, kNowhere);
+  EXPECT_EQ(passed.size(), 2u);
+  // Back at x = 5 the selector offers nothing: that frontier is seen.
+  passed.update({}, windowAt({5, 0, 1.5}), kNowhere);
+  EXPECT_EQ(passed.size(), 1u);
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  EXPECT_EQ(passed.wayBack(flown, {60, 0, 1.5}, 0.0, windowAt({60, 0, 1.5})).back(), kept);
+}
+
+TEST(PassedViews, AViewpointARobotCoversIsForgotten) {
+  PassedViews passed;
+  passed.update({{30, 6, 1.5}}, kNowhere, kNowhere);
+  passed.update({}, kNowhere, [](const Vector3d& p) { return p.x() > 20; });
+  EXPECT_EQ(passed.size(), 0u);
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  EXPECT_TRUE(passed.wayBack(flown, {60, 0, 1.5}, 0.0, kNowhere).empty());
+}
+
+TEST(PassedViews, KeepsItsTargetAndForgetsItOnceTheDroneComesNoNearer) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  PassedViews passed;
+  const Vector3d a(20, 14, 1.5), b(42, 14, 1.5);
+  passed.update({a, b}, kNowhere, kNowhere);
+  // From x = 34, b is the nearer; it stays the target though a becomes nearer.
+  EXPECT_EQ(passed.wayBack(flown, {34, 0, 1.5}, 0.0, kNowhere).back(), b);
+  EXPECT_EQ(passed.wayBack(flown, {28, 0, 1.5}, 1.0, kNowhere).back(), b);
+  // At the trail's nearest point to b, blocked: 10 s without coming nearer.
+  double t = 2.0;
+  for (; t < 11.5; t += 1.0)
+    EXPECT_EQ(passed.wayBack(flown, {42, 0, 1.5}, t, kNowhere).back(), b) << t;
+  for (; t < 13.0; t += 1.0) passed.wayBack(flown, {42, 0, 1.5}, t, kNowhere);
+  EXPECT_EQ(passed.wayBack(flown, {42, 0, 1.5}, t, kNowhere).back(), a);
+  EXPECT_EQ(passed.size(), 1u);
+}
+
+TEST(PassedViews, TimeOnOtherGoalsIsNotTimeStalled) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  PassedViews passed;
+  const Vector3d b(42, 14, 1.5);
+  passed.update({b}, kNowhere, kNowhere);
+  EXPECT_EQ(passed.wayBack(flown, {50, 0, 1.5}, 0.0, kNowhere).back(), b);
+  // 30 s on a goal of the selector's, no nearer to b; then asked again.
+  EXPECT_EQ(passed.wayBack(flown, {50, 0, 1.5}, 30.0, kNowhere).back(), b);
+  EXPECT_EQ(passed.size(), 1u);
+}
+}  // namespace

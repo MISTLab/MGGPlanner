@@ -326,6 +326,30 @@ TEST(DroneSelector, PrefersAGoalAtLeastTheMinimumDistanceAway) {
   EXPECT_EQ(fallback.goal->state, hop.goal->state);
 }
 
+TEST(DroneSelector, AViewpointWhereARobotHasBeenIsNotAGoal) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  // A robot has been through the east half: door A's viewpoints, the best
+  // by score, are not goals; door B's is.
+  selector.setOpen([](const Eigen::Vector3d& p) { return p.x() < -1.0; });
+  const SelectorAnswer west = selector.answer(map, kStart, false, clock.advance(0.1));
+  ASSERT_TRUE(west.goal);
+  EXPECT_LT(west.goal->state.x(), -1.0);
+  // A robot heads for door B too: the commitment is dropped, and with
+  // nothing open there is no goal. (As a preference, the selector then
+  // took the best of the rest: back along the trail, for ever.)
+  selector.setOpen([](const Eigen::Vector3d&) { return false; });
+  const SelectorAnswer none_open = selector.answer(map, kStart, false, clock.advance(0.1));
+  EXPECT_FALSE(none_open.goal);
+  EXPECT_NE(none_open.report.status, LocalStatus::kMoving);
+  // Open again (the robot turned away): a goal again.
+  selector.setOpen([](const Eigen::Vector3d&) { return true; });
+  EXPECT_TRUE(selector.answer(map, kStart, false, clock.advance(0.1)).goal);
+}
+
 TEST(DroneSelector, BenignFrontierGrowthRecertifiesExactCommittedEndpoint) {
   RollingVoxelMap map(selectorWindow());
   observe(map, Room{});

@@ -10,6 +10,7 @@
 #include "mgg_core/global_graph.h"
 #include "mgg_ros/conversions.h"
 #include "mgg_ros/exploration_event.h"
+#include "mgg_ros/local_path_conversions.h"
 
 namespace mgg_ros {
 namespace {
@@ -27,7 +28,14 @@ bool sameGain(const mgg::VolumetricGain& a, const mgg::VolumetricGain& b) {
 }  // namespace
 
 std::shared_ptr<const std::vector<Eigen::Vector2d>> PlannerNode::droneTrail() const {
-  constexpr std::size_t kRecentPoints = 5;
+  // Its own trail counts bar its last two points, 4 m of trail: a goal just
+  // ahead is not yet somewhere it has been. (Barring five points, 10 m,
+  // left a dead end open for the first 10 m of the way back, and the drone
+  // turned round into it three times. Barring the points within 4 m of the
+  // drone instead opened the holes beside its old trail again whenever it
+  // came back past them: 36 turns in 10 minutes. SubT single-drone runs,
+  // 2026-11-14.)
+  constexpr std::size_t kRecentPoints = 2;
   auto trail = std::make_shared<std::vector<Eigen::Vector2d>>();
   for (const auto& other : coverageVisited()) trail->emplace_back(other.x, other.y);
   if (const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt) {
@@ -42,6 +50,53 @@ std::shared_ptr<const std::vector<Eigen::Vector2d>> PlannerNode::droneTrail() co
 
 bool PlannerNode::droneExplorationV2() const {
   return robot_params_.type == mgg::RobotType::kAerialRobot;
+}
+
+bool PlannerNode::refreshDroneFlown() {
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active) return false;
+  const std::string frame = active->coverage_revision
+      ? active->coverage_revision->deployment_frame + "#" +
+            std::to_string(active->coverage_revision->map_epoch)
+      : std::string();
+  if (frame != drone_flown_frame_) {
+    // A new deployment frame or map epoch: the old places are not in it.
+    drone_flown_.clear();
+    drone_passed_.clear();
+    drone_flown_frame_ = frame;
+  }
+  std::deque<Eigen::Vector3d> pending;
+  {
+    std::lock_guard<std::mutex> lock(coverage_odometry_mutex_);
+    pending.swap(drone_flown_pending_);
+  }
+  const Eigen::Isometry3d deployment_from_navigation =
+      active->deployment_from_component * active->component_from_navigation;
+  for (const auto& position : pending) drone_flown_.add(deployment_from_navigation * position);
+  return true;
+}
+
+bool PlannerNode::droneFlownRoute(const Eigen::Vector3d& goal,
+                                  std::vector<geometry_msgs::msg::Point>& route) {
+  route.clear();
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active || !refreshDroneFlown()) return false;
+  const Eigen::Isometry3d deployment_from_navigation =
+      active->deployment_from_component * active->component_from_navigation;
+  const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
+  const auto way = drone_flown_.route(deployment_from_navigation * current_state_.head<3>(),
+                                      deployment_from_navigation * goal);
+  if (way.empty()) return false;
+  const auto add = [&](const Eigen::Vector3d& placed) {
+    geometry_msgs::msg::Point point;
+    point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
+    route.push_back(point);
+  };
+  // From the drone, not from the trail's node nearest it: it is within a
+  // step of it, and flying to it first would be flying back.
+  for (std::size_t i = 1; i < way.size(); ++i) add(navigation_from_deployment * way[i]);
+  add(goal);
+  return true;
 }
 
 bool PlannerNode::explorationEndpointProgress(const Eigen::Vector3d& endpoint) const {
@@ -72,106 +127,90 @@ bool PlannerNode::answerDronePlanRequest(
   }
   refreshCoverage();
   refreshCoverageSkeleton();
-  std::vector<geometry_msgs::msg::Point> coverage_route;
-  std::optional<mgg::FrontierCluster> coverage_target;
   const bool coverage_mode = static_cast<bool>(coverage_);
-  if (coverage_mode) {
-    coverage_target = selectCoverageTarget(coverage_route);
-  }
-  // The selector chooses among every viewpoint in its window. Holding it to
-  // the coverage target's one 4 m cell gave it only goals a metre or two
-  // long, and walked the drone cell by cell in the tour's order, back into
-  // the start room. The target is the fallback below, when the selector
-  // has nothing.
-  selector_driver_->clearCoverageTarget();
-  // Prefer viewpoints no robot has been near (droneTrail) over floor the
-  // fleet has not explored (mgg::groundExplored on the shared map's coverage
-  // evidence, so what the ground robots saw counts). A preference, not a
-  // filter: filtering left the drone hovering at the start, where every
-  // robot's trail runs, or turning back and forth between local goals and
-  // the coverage target. The coverage target, open floor first, is the
-  // fallback when the window has nothing.
+  // An identified request (the EGO adapter's) still commits a coverage
+  // cell: its attempt feedback and the failure retries below are booked
+  // against it. The cell no longer leads the drone anywhere.
+  std::vector<geometry_msgs::msg::Point> coverage_route;
+  const auto coverage_target = coverage_mode && !request->request_id.empty()
+      ? selectCoverageTarget(coverage_route) : std::nullopt;
+  // A viewpoint is a goal only where no robot has been or is heading
+  // (droneTrail). A filter: as a preference, the holes and shadows beside
+  // the drone's own trail were its goals whenever its window held nothing
+  // else, and it flew the same tunnel back and forth for the rest of the
+  // run (SubT, 2026-11-14).
   noteCoverageVisited();
-  {
-    const auto trail = droneTrail();
-    const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
-    const auto evidence = active ? coverage_evidence_ : nullptr;
-    const Eigen::Isometry3d placement = active
-        ? Eigen::Isometry3d(active->deployment_from_component * active->component_from_navigation)
-        : Eigen::Isometry3d::Identity();
-    selector_driver_->setPreference([trail, evidence, placement](const Eigen::Vector3d& position) {
-      for (const auto& point : *trail)
-        if ((point - position.head<2>()).norm() < kDroneVisitedM) return false;
-      return !evidence || !mgg::groundExplored(*evidence, placement * position);
-    });
-  }
+  const auto trail = droneTrail();
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  const Eigen::Isometry3d deployment_from_navigation = active
+      ? Eigen::Isometry3d(active->deployment_from_component * active->component_from_navigation)
+      : Eigen::Isometry3d::Identity();
+  const std::function<bool(const Eigen::Vector3d&)> open = [trail](const Eigen::Vector3d& position) {
+    for (const auto& point : *trail)
+      if ((point - position.head<2>()).norm() < kDroneVisitedM) return false;
+    return true;
+  };
+  selector_driver_->setOpen(open);
   const auto answer = selector_driver_->answer(current_state_,
       {request->session_id, request->request_id, request->continuation}, stamp);
+  // The open viewpoints the window leaves behind are remembered. With
+  // nothing open in its window, the drone flies back along its own trail to
+  // the nearest of them.
+  const auto snapshot = selector_driver_->frontierSnapshot();
+  std::size_t open_views = 0;
+  std::vector<Eigen::Vector3d> way_back;
+  if (active && refreshDroneFlown()) {
+    const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
+    std::vector<Eigen::Vector3d> offered;
+    for (const auto& view : snapshot.viewpoints)
+      if (open(view.state.head<3>()))
+        offered.push_back(deployment_from_navigation * view.state.head<3>());
+    open_views = offered.size();
+    const auto in_window = [&](const Eigen::Vector3d& position) {
+      return snapshot.window.contains(navigation_from_deployment * position);
+    };
+    drone_passed_.update(offered, [&](const Eigen::Vector3d& position) {
+      const Eigen::Vector3d placed = navigation_from_deployment * position;
+      return snapshot.window.contains(placed) &&
+          std::none_of(snapshot.pending_regions.begin(), snapshot.pending_regions.end(),
+              [&](const auto& region) { return region.contains(placed); });
+    }, [&](const Eigen::Vector3d& position) {
+      return !open(navigation_from_deployment * position);
+    });
+    if (!answer.goal)
+      for (const auto& point : drone_passed_.wayBack(drone_flown_,
+               deployment_from_navigation * current_state_.head<3>(), stamp.seconds(), in_window))
+        way_back.push_back(navigation_from_deployment * point);
+  }
   if (answer.goal) {
     best_path_ = {current_state_, answer.goal->state};
     response->goal_id = answer.goal_id;
-  } else if (coverage_mode && coverage_target && coverageSkeletonReady() && map_->getStatus()) {
-    // Skeleton points guide the next endpoint; EGO owns the transfer.
-    // Each endpoint still needs current observed-ground band and dwell checks.
-    std::vector<mgg::StateVec> sampled{current_state_};
-    double remaining = 20.0;
-    for (const auto& point : coverage_route) {
-      const Eigen::Vector3d end(point.x, point.y, point.z);
-      const mgg::StateVec start = sampled.back();
-      const Eigen::Vector3d delta = end - start.head<3>();
-      const double length = delta.norm();
-      if (!std::isfinite(length)) { sampled.clear(); break; }
-      if (length < 1e-9) continue;
-      const double keep = std::min(length, remaining);
-      const int steps = std::max(1, static_cast<int>(std::ceil(keep / .5)));
-      for (int i = 1; i <= steps; ++i) {
-        mgg::StateVec next = start;
-        next.head<3>() += delta * (keep * i / steps / length);
-        next[3] = std::atan2(delta.y(), delta.x());
-        sampled.push_back(next);
-      }
-      remaining -= keep;
-      if (remaining <= 1e-9) break;
+  } else if (coverage_mode && way_back.size() >= 2 && map_->getStatus()) {
+    // From the drone, not from the trail's node nearest it (it is within a
+    // step of it). The whole way, the viewpoint its end: guidance whose
+    // target moved with the drone was a new route every second. An
+    // identified request (the EGO adapter's) gets kFarLegM of it at a time:
+    // EGO plans its trajectory to the end of what it is given.
+    constexpr double kFarLegM = 20.0;
+    const double leg = request->request_id.empty()
+        ? std::numeric_limits<double>::infinity() : kFarLegM;
+    best_path_ = {current_state_};
+    double ahead = 0.0;
+    for (std::size_t i = 1; i < way_back.size() && ahead < leg; ++i) {
+      const Eigen::Vector3d step = way_back[i] - best_path_.back().head<3>();
+      if (step.norm() < 1e-6) continue;
+      ahead += step.norm();
+      best_path_.emplace_back(way_back[i].x(), way_back[i].y(), way_back[i].z(),
+                              std::atan2(step.y(), step.x()));
     }
-    // Retain the skeleton's actual turns as endpoint guidance. Each emitted
-    // goal needs admission, but EGO owns the transfer between goals. An
-    // inadmissible turn limits the prefix; it cannot be skipped to a farther goal.
-    std::vector<std::size_t> turns;
-    std::vector<mgg::StateVec> prefix{current_state_};
-    std::size_t limit = sampled.size();
-    for (std::size_t i = 1; i + 1 < sampled.size(); ++i) {
-      const Eigen::Vector3d before = sampled[i].head<3>() - sampled[i-1].head<3>();
-      const Eigen::Vector3d after = sampled[i+1].head<3>() - sampled[i].head<3>();
-      if (before.dot(after) > 0 &&
-          before.cross(after).norm() <= 1e-9 * before.norm() * after.norm()) continue;
-      auto proposal = prefix;
-      proposal.push_back(sampled[i]);
-      std::vector<Eigen::Vector3d> transfer;
-      for (const auto& state : proposal) transfer.push_back(state.head<3>());
-      if (!selector_driver_->explorationEndpointAdmissible(sampled[i], stamp) ||
-          !no_go_.pathAdmissible(transfer) || !scoutingPathAdmissible(proposal)) {
-        limit = i;
-        break;
-      }
-      turns.push_back(i);
-      prefix.push_back(sampled[i]);
-    }
-    for (std::size_t end = limit; end > 1;) {
-      --end;
-      const auto& point = sampled[end];
-      std::vector<mgg::StateVec> goal{current_state_};
-      for (const auto turn : turns) if (turn < end) goal.push_back(sampled[turn]);
-      goal.push_back(point);
-      std::vector<Eigen::Vector3d> transfer;
-      for (const auto& state : goal) transfer.push_back(state.head<3>());
-      if (!explorationEndpointProgress(point.head<3>()) ||
-          !selector_driver_->explorationEndpointAdmissible(point, stamp) ||
-          !no_go_.pathAdmissible(transfer) || !scoutingPathAdmissible(goal)) continue;
-      if (coverageSkeletonReady()) {
-        best_path_ = std::move(goal);
-        response->goal_id = selector_driver_->allocateGoalId();
-      }
-      break;
+    if (best_path_.size() < 2 || !no_go_.pathAdmissible([&] {
+          std::vector<Eigen::Vector3d> points;
+          for (const auto& state : best_path_) points.push_back(state.head<3>());
+          return points;
+        }())) {
+      best_path_.clear();
+    } else {
+      response->goal_id = selector_driver_->allocateGoalId();
     }
   } else if (!coverage_mode && map_->getStatus()) {
     refreshSelectorFrontiers(selector_driver_->frontierSnapshot());
@@ -212,10 +251,25 @@ bool PlannerNode::answerDronePlanRequest(
       }
     }
   }
-  // Recheck authority after selector work; an asynchronous map update must
-  // not serialize a local goal under a withdrawn coverage placement.
-  if (coverage_mode && !coverageComplete() &&
-      (!coverage_target || !coverageSkeletonReady())) best_path_.clear();
+  {
+    // What the drone was sent to, and why.
+    nlohmann::json payload = {
+        {"source", answer.goal ? "viewpoint" : best_path_.empty() ? "none" :
+            coverage_mode ? "passed_view" : "roadmap"},
+        {"selector", {mgg::statusName(answer.report.status), answer.report.reason}},
+        {"views", {open_views, snapshot.viewpoints.size()}},
+        {"passed_views", drone_passed_.size()}, {"flown_nodes", drone_flown_.nodes().size()},
+        {"pose", {current_state_.x(), current_state_.y(), current_state_.z()}},
+        {"stamp", stamp.seconds()}};
+    if (!best_path_.empty()) {
+      const Eigen::Vector3d goal = !answer.goal && coverage_mode
+          ? way_back.back() : Eigen::Vector3d(best_path_.back().head<3>());
+      payload["goal"] = {goal.x(), goal.y(), goal.z()};
+      if (answer.goal) payload["gain"] = answer.goal->gain;
+    }
+    RCLCPP_INFO(get_logger(), "%s", explorationEventLine("drone_goal",
+        robotIdFromNamespace(get_namespace(), get_name()), payload, stamp.seconds()).c_str());
+  }
   if (best_path_.empty()) {
     // A complete local search and failed certified approach may make this
     // cell unusable for now. Try another cell without asserting unreachability.

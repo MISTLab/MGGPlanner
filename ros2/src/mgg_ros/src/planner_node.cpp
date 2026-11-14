@@ -4895,8 +4895,8 @@ void PlannerNode::onObjectiveRequestImpl(
     response->reason = leg.reason;
     return;
   }
-  // A drone navigates as a ground robot does, over guidance, but along its
-  // own flown skeleton: the fleet's trails are 2-D, at no height it can fly.
+  // A drone navigates as a ground robot does, over guidance, but along the
+  // space it has flown: the fleet's trails are 2-D, at no height it can fly.
   const bool aerial_navigate = droneExplorationV2() &&
       request->objective == Service::Request::NAVIGATE;
   if ((objectiveRouteIsGuidance() || aerial_navigate) && coverage_) {
@@ -4915,8 +4915,10 @@ void PlannerNode::onObjectiveRequestImpl(
     }
     refreshCoverageSkeleton();
     std::vector<geometry_msgs::msg::Point> guidance;
-    // Navigate anywhere any robot has been; home keeps its anchored route.
-    if (!(request->objective == Service::Request::NAVIGATE && !aerial_navigate &&
+    // A drone: the shortest way along its own flown trail. A ground robot:
+    // anywhere any robot has been; home keeps its anchored route.
+    if (aerial_navigate ? !droneFlownRoute(goal, guidance) :
+        !(request->objective == Service::Request::NAVIGATE &&
           coverageTrailRoute(goal, guidance)) &&
         !coverageObjectiveRoute(goal, guidance,
         request->objective == Service::Request::RETURN_HOME) &&
@@ -4925,35 +4927,14 @@ void PlannerNode::onObjectiveRequestImpl(
           coverageTrailRoute(Eigen::Vector3d::Constant(
               std::numeric_limits<double>::quiet_NaN()), guidance))) {
       response->status = Service::Response::BLOCKED;
-      response->reason = "anchored skeleton/home guidance unavailable";
+      response->reason = aerial_navigate ? "no flown way to the goal"
+          : "anchored skeleton/home guidance unavailable";
       return;
     }
     if (aerial_navigate) {
-      // The route starts at the last portal the drone passed, its take-off
-      // pad at first, and EGO would fly back down to it: fly on from the
-      // end of the route segment nearest the drone. Of segments about as
-      // near, the last: a route home retraces the trail, which runs through
-      // here again wherever the drone has looped (its way back so far too).
-      constexpr double kRejoinM = 0.75;
-      const Eigen::Vector3d at = current_state_.head<3>();
-      std::size_t from = 0;
-      double nearest = std::numeric_limits<double>::infinity();
-      std::vector<double> distances;
-      for (std::size_t i = 0; i + 1 < guidance.size(); ++i) {
-        const Eigen::Vector3d a(guidance[i].x, guidance[i].y, guidance[i].z);
-        const Eigen::Vector3d ab =
-            Eigen::Vector3d(guidance[i + 1].x, guidance[i + 1].y, guidance[i + 1].z) - a;
-        const double t = ab.squaredNorm() < 1e-12
-            ? 0.0 : std::clamp((at - a).dot(ab) / ab.squaredNorm(), 0.0, 1.0);
-        distances.push_back((a + t * ab - at).norm());
-        nearest = std::min(nearest, distances.back());
-      }
-      for (std::size_t i = 0; i < distances.size(); ++i)
-        if (distances[i] <= nearest + kRejoinM) from = i + 1;
-      guidance.erase(guidance.begin(), guidance.begin() + from);
-      // EGO flies the guidance as given; nothing after this keeps it out of
-      // a no-go zone.
-      std::vector<Eigen::Vector3d> points{at};
+      // Whoever flies the guidance flies it as given; nothing after this
+      // keeps it out of a no-go zone.
+      std::vector<Eigen::Vector3d> points{current_state_.head<3>()};
       for (const auto& point : guidance) points.emplace_back(point.x, point.y, point.z);
       if (!no_go_.pathAdmissible(points)) {
         response->status = Service::Response::BLOCKED;
@@ -4969,7 +4950,7 @@ void PlannerNode::onObjectiveRequestImpl(
     }
     response->status = Service::Response::SUCCEEDED;
     response->reason = aerial_navigate
-        ? "anchored skeleton guidance; EGO owns the motion"
+        ? "the drone's flown trail; its local planner or EGO owns the motion"
         : "anchored skeleton guidance; rolling local planner certifies motion";
     return;
   }

@@ -70,6 +70,16 @@ struct DroneCoverageTestPeer {
     return node.coverage_->find(id);
   }
   static bool committed(const PlannerNode& node) { return node.coverage_target_cell_.has_value(); }
+  /// Open viewpoints the drone left behind (deployment frame).
+  static void passed(PlannerNode& node, const std::vector<Eigen::Vector3d>& views) {
+    const auto never = [](const Eigen::Vector3d&) { return false; };
+    node.drone_passed_.update(views, never, never);
+  }
+  /// Trail points of the drone's own, older than its last 4 m.
+  static void visited(PlannerNode& node, const std::vector<Eigen::Vector2d>& points) {
+    node.coverage_visited_.insert(node.coverage_visited_.begin(), points.begin(), points.end());
+    for (int i = 0; i < 2; ++i) node.coverage_visited_.push_back(node.current_state_.head<2>());
+  }
   static bool homeTrail(PlannerNode& node, const mgg::MolaSnapshotRequest& request,
                         const std::vector<Eigen::Vector3d>& points, bool incremental = false) {
     node.robot_params_.coverage_type=3;
@@ -807,7 +817,8 @@ TEST_F(DronePlanRequest, AerialNavigateFollowsItsFlownSkeletonToTheGoalAndAvoids
       continue;
     }
     ASSERT_EQ(response->status,Service::Response::SUCCEEDED)<<response->reason;
-    EXPECT_EQ(response->reason,"anchored skeleton guidance; EGO owns the motion");
+    EXPECT_EQ(response->reason,
+        "the drone's flown trail; its local planner or EGO owns the motion");
     ASSERT_GE(response->path.size(),2u);
     // Along the flown trail at its height, not straight across, then the goal.
     for (std::size_t i=0;i+1<response->path.size();++i)
@@ -890,17 +901,18 @@ TEST_F(DronePlanRequest, AerialNavigateHomeRetracesTheFlownTrail) {
   auto response=std::make_shared<Service::Response>();
   PlannerNodeTestPeer::objective(*node,request,response);
   ASSERT_EQ(response->status,Service::Response::SUCCEEDED)<<response->reason;
-  // Back round the corner it flew, not straight across.
+  // Back round the corner it flew (within a node's spacing), not straight across.
   bool corner=false;
   for (const auto& pose : response->path)
-    corner |= std::abs(pose.position.x+8)<.3 && std::abs(pose.position.y-1.5)<.3;
+    corner |= std::hypot(pose.position.x+8,pose.position.y-1.5)<1.0;
   EXPECT_TRUE(corner);
-  // The whole trail, to where it began on the pad, then the hover goal.
+  // To the hover over the pad, at the height it flew: not down onto the
+  // pad and up again.
   ASSERT_GE(response->path.size(),2u);
-  const auto& pad=response->path[response->path.size()-2].position;
-  EXPECT_NEAR(pad.x,-8,.1);
-  EXPECT_NEAR(pad.y,-1,.1);
-  EXPECT_LT(pad.z,.5);
+  for (const auto& pose : response->path) EXPECT_GT(pose.position.z,1.0);
+  const auto& over=response->path[response->path.size()-2].position;
+  EXPECT_NEAR(over.x,-8,.1);
+  EXPECT_NEAR(over.y,-1,.1);
   EXPECT_NEAR(response->path.back().position.z,1.2,1e-9);
 }
 
@@ -1059,9 +1071,9 @@ TEST_F(DronePlanRequest, ServiceableLocalCellsPreemptUnusableHeightAndKeepFarFal
   EXPECT_FALSE(DroneCoverageTestPeer::coverageComplete(*node));
 }
 
-TEST_F(DronePlanRequest, CoverageExplorationHandsAdmittedCornerGoalToEgoWithoutBodySweep) {
+TEST_F(DronePlanRequest, WithNothingOpenInItsWindowTheDroneFliesBackAlongItsTrailToAViewpointItPassed) {
   auto node = droneNode(true);
-  MolaFloorProduct product(6, 6.2, 1.5, 1.7);
+  MolaFloorProduct product(-1, 6, -1, 4);
   auto installed = product.serve();
   auto* map = installed.get();
   auto authority = product.request();
@@ -1071,133 +1083,48 @@ TEST_F(DronePlanRequest, CoverageExplorationHandsAdmittedCornerGoalToEgoWithoutB
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   ASSERT_TRUE(map->coverageEvidence());
   PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
-  observeRoom(*node, true);
-  // A finite wall blocks the straight connector; the room remains open
-  // around its ends for EGO to plan the transfer.
-  std::vector<Eigen::Vector3d> wall;
-  for (int y=-5;y<=5;++y) for(int z=0;z<15;++z)
-    wall.emplace_back(.5, cell(y), cell(z));
-  auto& driver = PlannerNodeTestPeer::selector(*node);
-  pose(*node);
-  const auto stamp = node->now();
-  driver.onScanOrigin(origin(kPose.head<3>(), kFrame, stamp));
-  driver.onScanPoints(cloud(wall, kFrame, stamp));
-  for(int i=0;i<50;++i) { pose(*node); driver.tick(node->now()); }
-  ASSERT_TRUE(DroneCoverageTestPeer::viewpoints(*node).empty());
-  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority, {kPose.head<3>()}));
-  const auto portals = DroneCoverageTestPeer::skeleton(*node).portals().size();
-  const auto response = request(*node, "corner", "1");
-  ASSERT_EQ(response->status, response->FORWARD);
-  ASSERT_EQ(response->path.size(), 2u);
-  EXPECT_GT(response->goal_id, 0u);
-  const auto& p = response->path.back().position;
-  const mgg::StateVec endpoint(p.x,p.y,p.z,0);
-  EXPECT_GT(endpoint.x(), 1.6);
-  EXPECT_TRUE(DroneCoverageTestPeer::admitted(*node, endpoint));
-  EXPECT_TRUE(DroneCoverageTestPeer::certify(*node, {kPose,endpoint}).empty());
-  EXPECT_EQ(DroneCoverageTestPeer::skeleton(*node).portals().size(), portals);
-}
-
-TEST_F(DronePlanRequest, CoverageFarGuidanceCapsThreeDimensionalArcAtTwentyMeters) {
-  auto node = droneNode(true);
-  MolaFloorProduct product(8.2, 8.4, 1.5, 1.7);
-  auto installed = product.serve();
-  auto* map = installed.get();
-  auto authority = product.request();
-  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
-  map->requestSnapshot(authority);
-  for (int i=0;i<400&&!map->coverageEvidence();++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  ASSERT_TRUE(map->coverageEvidence());
-  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  // A closed room round the drone: its window holds no viewpoint. It flew
+  // here along y from 30 m east, past an opening it left behind there.
   observeRoom(*node, true);
   pose(*node);
-  // A recorded detour inside the observed room has more than 20 m of
-  // travel, although its endpoint is close in Euclidean distance.
-  const std::vector<Eigen::Vector3d> corners{
-      {4.1,1.7,1.7}, {3.7,1.7,1.7}, {3.7,-1.7,1.7},
-      {-.9,.5,1.5}, {-4.9,-1.7,1.7}, {-4.9,.1,1.7}, kPose.head<3>()};
-  std::vector<Eigen::Vector3d> trail{corners.front()};
-  for (std::size_t i=1;i<corners.size();++i) {
-    const auto delta=corners[i]-corners[i-1];
-    const int steps=std::max(1,static_cast<int>(std::ceil(delta.norm()/.5)));
-    for(int j=1;j<=steps;++j) trail.push_back(corners[i-1]+delta*(double(j)/steps));
-  }
-  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,trail));
-  DroneCoverageTestPeer::claimExceptX(*node,2);
+  std::vector<Eigen::Vector3d> flown;
+  for (double x=30.1;x>kPose.x();x-=.5) flown.emplace_back(x,kPose.y(),kPose.z());
+  flown.push_back(kPose.head<3>());
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,flown));
+  // Nothing in the window, nothing left behind: no goal.
+  EXPECT_TRUE(request(*node,"back","0")->path.empty());
+  const Eigen::Vector3d passed(30.1,kPose.y()+5,kPose.z());
+  DroneCoverageTestPeer::passed(*node,{passed});
   ASSERT_TRUE(DroneCoverageTestPeer::viewpoints(*node).empty());
-  std::vector<geometry_msgs::msg::Point> route;
-  ASSERT_TRUE(DroneCoverageTestPeer::selectedRoute(*node,route));
-  double uncapped=0;
-  Eigen::Vector3d previous=kPose.head<3>();
-  for(const auto& p:route) {
-    const Eigen::Vector3d next(p.x,p.y,p.z);
-    uncapped+=(next-previous).norm(); previous=next;
-  }
-  ASSERT_GT(uncapped,20.);
-  const auto response=request(*node,"arc-cap","1");
+  const auto response=request(*node,"back","1");
   ASSERT_EQ(response->status,response->FORWARD);
-  double sent_length=0;
+  EXPECT_GT(response->goal_id,0u);
+  // Along the trail, not straight at the viewpoint, 20 m of it at a time.
+  ASSERT_GT(response->path.size(),3u);
+  double length=0;
   for(std::size_t i=1;i<response->path.size();++i) {
     const auto& a=response->path[i-1].position;
     const auto& b=response->path[i].position;
-    sent_length+=Eigen::Vector3d(b.x-a.x,b.y-a.y,b.z-a.z).norm();
+    length+=Eigen::Vector3d(b.x-a.x,b.y-a.y,b.z-a.z).norm();
+    EXPECT_NEAR(b.y,kPose.y(),1e-6);
+    EXPECT_GT(b.x,a.x);
   }
-  EXPECT_NEAR(sent_length,20.,1e-6);
-  EXPECT_GT(response->path.size(),3u);
-  for(std::size_t i=1;i<response->path.size();++i) {
-    const auto& p=response->path[i].position;
-    EXPECT_TRUE(DroneCoverageTestPeer::admitted(*node,{p.x,p.y,p.z,0}));
-  }
-}
-TEST_F(DronePlanRequest, CoverageFarGuidancePreservesRecordedTurn) {
-  auto node = droneNode(true);
-  MolaFloorProduct product(8.2, 8.4, 1.5, 1.7);
-  auto installed = product.serve();
-  auto* map = installed.get();
-  auto authority = product.request();
-  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
-  map->requestSnapshot(authority);
-  for (int i=0;i<400&&!map->coverageEvidence();++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  ASSERT_TRUE(map->coverageEvidence());
-  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
-  observeRoom(*node, true);
-  pose(*node);
-  const Eigen::Vector3d turn(.1, 1.7, 1.7);
-  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority,
-      {{4.1,1.7,1.7}, turn, kPose.head<3>()}));
-  DroneCoverageTestPeer::claimExceptX(*node, 2);
-  ASSERT_TRUE(DroneCoverageTestPeer::viewpoints(*node).empty());
-  std::vector<geometry_msgs::msg::Point> route;
-  ASSERT_TRUE(DroneCoverageTestPeer::selectedRoute(*node, route));
-  ASSERT_TRUE(std::any_of(route.begin(), route.end(), [&](const auto& p) {
-    return (Eigen::Vector3d(p.x,p.y,p.z)-turn).norm()<1e-6;
-  }));
-  const auto response = request(*node, "known-turn", "1");
-  ASSERT_EQ(response->status, response->FORWARD);
-  ASSERT_GE(response->path.size(), 3u);
-  EXPECT_TRUE(std::any_of(response->path.begin()+1, response->path.end()-1, [&](const auto& p) {
-    return (Eigen::Vector3d(p.position.x,p.position.y,p.position.z)-turn).norm()<1e-6;
-  }));
-  for (std::size_t i=1;i<response->path.size();++i) {
-    const auto& p=response->path[i].position;
-    EXPECT_TRUE(DroneCoverageTestPeer::admitted(*node,{p.x,p.y,p.z,0}));
-  }
-  EXPECT_GT(response->goal_id,0u);
-  // A newly occupied turn must truncate guidance, never disappear from a
-  // farther endpoint-only handoff. EGO's motion authority is unchanged.
-  auto& driver = PlannerNodeTestPeer::selector(*node);
-  const auto stamp=node->now();
-  driver.onScanOrigin(origin(kPose.head<3>(), kFrame, stamp));
-  driver.onScanPoints(cloud({turn}, kFrame, stamp));
-  for(int i=0;i<50;++i) { pose(*node); driver.tick(node->now()); }
-  ASSERT_FALSE(DroneCoverageTestPeer::admitted(*node,{turn.x(),turn.y(),turn.z(),0}));
-  const auto blocked = request(*node, "known-turn", "2");
-  for (const auto& pose : blocked->path) {
-    EXPECT_NEAR(pose.position.x,kPose.x(),1e-6);
-    EXPECT_LT(pose.position.y,turn.y());
-  }
+  EXPECT_GT(length,19.);
+  EXPECT_LT(length,22.);
+  // Guidance for the drone's own local planner (no request id): the whole
+  // way, the viewpoint its end, so its target does not move as it flies.
+  auto guide=std::make_shared<mgg_msgs::srv::PlannerSrv::Request>();
+  guide->session_id="back";
+  auto whole=std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
+  PlannerNodeTestPeer::dronePlan(*node,guide,whole);
+  ASSERT_FALSE(whole->path.empty());
+  EXPECT_NEAR(whole->path.back().position.x,passed.x(),1e-6);
+  EXPECT_NEAR(whole->path.back().position.y,passed.y(),1e-6);
+  // A robot covers the viewpoint (its trail runs through it): forgotten,
+  // and with nothing else left there is no goal.
+  DroneCoverageTestPeer::visited(*node,{{passed.x(),passed.y()}});
+  const auto none=request(*node,"back","2");
+  EXPECT_TRUE(none->path.empty());
 }
 } // namespace mgg_ros
 

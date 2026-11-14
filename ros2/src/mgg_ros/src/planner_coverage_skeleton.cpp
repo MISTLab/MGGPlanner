@@ -37,6 +37,15 @@ void PlannerNode::recordCoverageOdometry(nav_msgs::msg::Odometry::ConstSharedPtr
     coverage_odometry_.clear();
   }
   coverage_odometry_stamp_ = stamp;
+  if (droneExplorationV2()) {
+    // Every quarter metre flown, whatever flies it: exploring, an objective
+    // or the operator. Bounded while no map placement takes them.
+    const auto& p = msg->pose.pose.position;
+    const Eigen::Vector3d position(p.x, p.y, p.z);
+    if (drone_flown_pending_.empty() || (drone_flown_pending_.back() - position).norm() >= 0.25)
+      drone_flown_pending_.push_back(position);
+    if (drone_flown_pending_.size() > 4096) drone_flown_pending_.pop_front();
+  }
   coverage_odometry_.push_back(std::move(msg));
 }
 

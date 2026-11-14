@@ -116,10 +116,11 @@ class DroneSelector {
   /// Restrict selection without discarding cached frontier work. The caller
   /// invokes this only when the target scope changes; empty means unrestricted.
   void setEligibility(std::function<bool(const Eigen::Vector3d&)> eligible);
-  /// Viewpoints passing this are chosen before any that do not (unlike
-  /// eligibility, which removes them): where no robot has been yet.
-  void setPreference(std::function<bool(const Eigen::Vector3d&)> preferred) {
-    preferred_ = std::move(preferred);
+  /// Only viewpoints passing this are goals: where no robot has been or is
+  /// heading. It changes as trails grow: a commitment that stops passing
+  /// is dropped at the next cycle or request.
+  void setOpen(std::function<bool(const Eigen::Vector3d&)> open) {
+    open_ = std::move(open);
   }
   /// A skipped/incomplete driver cycle breaks consecutive completion evidence.
   void withholdCompletion() { empty_cycles_ = 0; }
@@ -181,7 +182,7 @@ class DroneSelector {
   SelectorReport report(const MapInterface& map, const StateVec& pose) const;
 
   std::function<bool(const Eigen::Vector3d&)> eligible_;
-  std::function<bool(const Eigen::Vector3d&)> preferred_;
+  std::function<bool(const Eigen::Vector3d&)> open_;
   DroneSelectorParams params_;
   DroneFrontiers frontiers_;
   NoGoZones scouting_;

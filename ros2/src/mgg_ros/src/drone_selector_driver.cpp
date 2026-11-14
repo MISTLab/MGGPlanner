@@ -285,10 +285,10 @@ void DroneSelectorDriver::setCoverageTarget(
   }
 }
 
-void DroneSelectorDriver::setPreference(
-    std::function<bool(const Eigen::Vector3d&)> preferred) {
+void DroneSelectorDriver::setOpen(
+    std::function<bool(const Eigen::Vector3d&)> open) {
   const std::lock_guard<std::mutex> lock(mutex_);
-  selector_.setPreference(std::move(preferred));
+  selector_.setOpen(std::move(open));
 }
 
 void DroneSelectorDriver::clearCoverageTarget() {

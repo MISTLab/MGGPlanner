@@ -422,6 +422,7 @@ void DroneSelector::checkCommitment(const MapInterface& map,
   const Eigen::Vector3d position = view.state.head<3>();
   const auto it = entries_.find(view.cluster_id);
   bool valid = it != entries_.end() && !excluded(position) &&
+               (!open_ || open_(position)) &&
                map.getVoxelStatus(position) == VoxelStatus::kFree;
   if (valid) {
     const Entry& entry = it->second;
@@ -501,11 +502,9 @@ const DroneSelector::Candidate* DroneSelector::best(
   // Gain per travel time favours the nearest viewpoint, and a chain of 1-3 m
   // goals keeps the drone braking and accelerating. Prefer a goal at least
   // min_goal_distance_m away; nearer ones only when there is none.
-  // Then, among those: one where no robot has been (preferred_) before one
-  // along a trail, so the drone does not fly back over explored ground
-  // while anything new is in reach.
-  for (const bool fresh : {true, false}) for (const double nearest : {params_.min_goal_distance_m, 0.0}) {
-    if (fresh && !preferred_) continue;
+  // Never one where a robot has been or is heading (open_): flying back
+  // along a trail to the holes and shadows beside it gains nothing.
+  for (const double nearest : {params_.min_goal_distance_m, 0.0}) {
     const Candidate* top = nullptr;
     double top_score = 0.0;
     for (const auto& [id, entry] : entries_) {
@@ -514,7 +513,7 @@ const DroneSelector::Candidate* DroneSelector::best(
         const Eigen::Vector3d position = c.view.state.head<3>();
         if (eligible_ && !eligible_(position)) continue;
         if (excluded(position)) continue;
-        if (fresh && !preferred_(position)) continue;
+        if (open_ && !open_(position)) continue;
         if (outgoing && (position - *outgoing).norm() <= params_.retire_radius_m)
           continue;
         if (dependsOnPending(c.view.dependency)) continue;
