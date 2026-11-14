@@ -1346,5 +1346,83 @@ TEST_F(PlannerCoverageSkeleton, ADroneSendsItsTrailWhichIsNotGroundToRouteOver) 
   EXPECT_NEAR(route[route.size() - 2].x, 11, 1e-6);
   EXPECT_NEAR(route[route.size() - 2].y, 1, 1e-6);
 }
+
+TEST_F(PlannerCoverageSkeleton, TwoRobotsAtAJunctionTakeDifferentBranches) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  std::vector<geometry_msgs::msg::Point> route;
+  // The other robot, beside this one, already heads up the nearer branch.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{0, 0}, {4, 0}, {8, 0}}, {{9, 0}},
+                                 {{kUp.x(), kUp.y()}});
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  EXPECT_NEAR((target->position - kDown).head<2>().norm(), 0, .5);
+}
+
+TEST_F(PlannerCoverageSkeleton, RobotsHoldingOneFrontierSettleItByDistanceThenId) {
+  SkeletonRig rig;
+  atJunction(rig, 3);
+  std::vector<geometry_msgs::msg::Point> route;
+  const Eigen::Vector2d up(kUp.x(), kUp.y());
+  const auto holdsUp = [&] {
+    const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+    return target && (target->position - kUp).head<2>().norm() < .5;
+  };
+  ASSERT_TRUE(holdsUp());
+  // As near, within a cell: the lower id keeps it.
+  CoverageSkeletonTestPeer::peer(*rig.node, 5, 0, {}, {{9, 0}}, up);
+  EXPECT_TRUE(holdsUp());
+  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{9, 0}}, up);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Dropped unmarked: once the other robots are gone it is offered again.
+  CoverageSkeletonTestPeer::at(*rig.node, 106);
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  ASSERT_TRUE(holdsUp());
+  // A robot nearer by more than a cell keeps it, whatever its id.
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(2, 0, .3));
+  CoverageSkeletonTestPeer::peer(*rig.node, 5, 0, {}, {{10, 1.9}}, up);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::at(*rig.node, 112);
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  ASSERT_TRUE(holdsUp());
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(10, 1.9, .3));
+  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{2, 0}}, up);
+  EXPECT_TRUE(holdsUp());
+}
+
+TEST_F(PlannerCoverageSkeleton, ATargetStalledBesideARobotIsReleasedAndHeldBackWhileItStays) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  // As GroundGivesUpATargetItComesNoNearerTo, but with a robot in the way.
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(14, 0, 0)},
+      Eigen::Vector3d(0, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {7.5, 0}});
+  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(6, 0, .3));
+  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  for (int s = 1; s < 10; ++s) {
+    CoverageSkeletonTestPeer::at(*rig.node, 100 + s);
+    // A drone overhead is in nobody's way; a ground robot 2 m off, 8.7 m
+    // short of the frontier, for part of the stall, is.
+    CoverageSkeletonTestPeer::peer(*rig.node, 6, 3, {}, {{6, 0}});
+    if (s >= 4) CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{5.5, 2}});
+    ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route)) << s << " s";
+  }
+  CoverageSkeletonTestPeer::at(*rig.node, 110);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Not offered while that robot stands there.
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Not spent: once the robot has left, it is offered again.
+  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{40, 40}});
+  const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(again);
+  EXPECT_EQ(again->position, target->position);
+}
 }  // namespace mgg_ros
 

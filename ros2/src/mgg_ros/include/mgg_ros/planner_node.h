@@ -153,10 +153,10 @@ class PlannerNode : public rclcpp::Node {
   std::optional<mgg::CoverageCellId> coverage_target_cell_;
   std::optional<Eigen::Vector3d> coverage_target_position_;
   // Attribution only. Why the last search for a ground target offered no
-  // frontier: how many were too near or too far from the trails, in a cell
-  // already looked at, beside a spent spot, off this floor. And what the
-  // last selection cost.
-  struct TargetRefusals { int seen_or_beyond = 0, looked = 0, spent = 0, level = 0; };
+  // frontier: how many were another robot's (or held back behind one), too
+  // near or too far from the trails, in a cell already looked at, beside a
+  // spent spot, off this floor. And what the last selection cost.
+  struct TargetRefusals { int claimed = 0, seen_or_beyond = 0, looked = 0, spent = 0, level = 0; };
   std::optional<TargetRefusals> coverage_refused_;
   double coverage_select_ms_ = 0;
   static constexpr double kTargetArrivedM = 2.0;
@@ -168,6 +168,7 @@ class PlannerNode : public rclcpp::Node {
   struct TargetProgress {
     double route_m = 0;  // Its route's length from the robot, at its shortest.
     double since_s = 0;  // When that was last shortened by kTargetProgressM.
+    bool peer_near = false;  // A ground robot was within kPeerNearM since then.
   };
   std::optional<TargetProgress> coverage_progress_;
   // This robot's trail in the deployment frame, a point every kVisitedStepM;
@@ -182,9 +183,21 @@ class PlannerNode : public rclcpp::Node {
   static constexpr double kPeerIntentS = 5.0;
   struct PeerIntent {
     int robot = 0;
+    bool ground = true;  // Not a drone: a body in a ground robot's way.
     Eigen::Vector2d at, heading;
   };
   std::vector<PeerIntent> peerIntents() const;
+  /// Claims. A frontier within kTrailSeenM of another robot's heading point
+  /// is that robot's: not offered. Two robots holding targets that close
+  /// settle it here: true when this one, nearer to its own target, keeps it
+  /// (as near within a cell: the lower id).
+  bool keepsTargetFrom(const PeerIntent& peer) const;
+  // Targets that stalled with a ground robot within kPeerNearM, and where
+  // this robot stood then: not spent, and not offered again while a robot
+  // is within kTrailSeenM of that spot.
+  static constexpr double kPeerNearM = 3.0;
+  struct HeldBack { Eigen::Vector3d target; Eigen::Vector2d stalled_at; };
+  std::vector<HeldBack> coverage_held_back_;
   /// The other robots' trails in the deployment frame. Driven: the ground
   /// robots', ground a robot can route over. Otherwise the drone's.
   std::vector<Eigen::Vector2d> peerPoints(bool driven) const;

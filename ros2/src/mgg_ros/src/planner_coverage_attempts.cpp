@@ -347,9 +347,19 @@ std::vector<PlannerNode::PeerIntent> PlannerNode::peerIntents() const {
     // A peer that sends no heading is heading for where it is.
     const auto heading = peer.snapshot.find("heading");
     const auto to = heading == peer.snapshot.end() ? std::nullopt : pointFrom(*heading);
-    intents.push_back({source, *position, to.value_or(*position)});
+    intents.push_back({source, peer.snapshot.value("robot_type", 0) != 3, *position,
+                       to.value_or(*position)});
   }
   return intents;
+}
+
+bool PlannerNode::keepsTargetFrom(const PeerIntent& peer) const {
+  const auto at = coveragePosition();
+  if (!at || !coverage_target_position_) return false;
+  const double own = (coverage_target_position_->head<2>() - *at).norm();
+  const double theirs = (peer.heading - peer.at).norm();
+  return std::abs(own - theirs) <= mgg::CoverageGrid::kCellSizeM
+      ? static_cast<int>(planning_params_.robot_id) < peer.robot : own < theirs;
 }
 
 std::vector<Eigen::Vector2d> PlannerNode::peerPoints(bool driven) const {
