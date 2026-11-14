@@ -157,7 +157,10 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_planner_coverage_skeleton rclcpp mgg_msgs)
   ament_add_gtest(test_native_scene_map test/test_native_scene_map.cpp)
   target_link_libraries(test_native_scene_map ${PROJECT_NAME})
-  ament_add_gtest(test_planner_node test/test_planner_node.cpp)
+  # 23 s alone; its plan-timing test (GroundRoomAndCorridorPlanTiming) holds
+  # a 0.5 s budget, so it runs with no other test beside it.
+  ament_add_gtest(test_planner_node test/test_planner_node.cpp TIMEOUT 300)
+  set_tests_properties(test_planner_node PROPERTIES RUN_SERIAL TRUE)
   target_link_libraries(test_planner_node ${PROJECT_NAME})
   ament_target_dependencies(test_planner_node rclcpp mgg_msgs)
   # The drone selector uses the rolling voxel map and a MOLA planner.
