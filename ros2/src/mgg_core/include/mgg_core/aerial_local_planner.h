@@ -16,7 +16,9 @@ namespace mgg {
 /// Known free only: unknown voxels block, except within kBlindRadiusM of a
 /// path's first pose: the column over and under a hovering drone, outside
 /// its lidar's fan, is never observed (an OS1-32's ±22.5° sees the next
-/// 0.2 m layer only 0.5 m out). There only occupied space blocks.
+/// 0.2 m layer only 0.5 m out). There only occupied space blocks; and of
+/// that, not the voxels the body at the first pose already touches,
+/// wherever the body is no nearer to them (the drone is there: it may leave).
 // Known gap: an unseen obstacle within that ball of a climb is not refused;
 // a depth camera's up/down view would close it.
 class AerialLocalPlanner {
@@ -34,8 +36,9 @@ class AerialLocalPlanner {
   LocalPlanResult search(const LocalPlanInputs&,
                          std::chrono::steady_clock::time_point deadline);
   bool certify(LocalPathPlan&, const NoGoZones&);
-  /// The body at `p` touches nothing occupied, and no unknown voxel farther
-  /// than kBlindRadiusM from `first`.
+  /// The body at `p` touches no unknown voxel farther than kBlindRadiusM
+  /// from `first`, and nothing occupied but what the body at `first`
+  /// touches, no nearer.
   bool bodyClear(const Eigen::Vector3d& p, const Eigen::Vector3d& first) const;
   bool sweepClear(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
                   const Eigen::Vector3d& first) const;
