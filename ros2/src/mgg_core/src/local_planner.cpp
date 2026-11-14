@@ -935,6 +935,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   });
   result.candidate_count = candidates.size();
   CandidateRefusals refusals;
+  // Whether a candidate refused for its turn is somewhere to go behind the
+  // robot, which backing out is for (below): its route sets off behind the
+  // robot, to a point more than a body length off (nearer gains nothing
+  // over standing still: a cell a few cm nearer the goal, reached by a step
+  // back and one forward, is no reason to back out).
+  bool turn_round_refused = false;
+  const Eigen::Vector2d facing(std::cos(root[3]), std::sin(root[3]));
+  const auto sets_off_behind = [&](const std::vector<StateVec>& route) {
+    return route.size() >= 2 &&
+           (route[1].head<2>() - route[0].head<2>()).dot(facing) < 0 &&
+           (route.back().head<2>() - route[0].head<2>()).norm() >= robot_.size.x();
+  };
   for (const auto& candidate : candidates) {
     planningCheckpoint();
     const auto route = lattice.route(candidate.id);
@@ -946,6 +958,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // from the robot's heading (see certify).
     if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
       ++refusals.unrouted;
+      turn_round_refused |= sets_off_behind(route);
       continue;
     }
     auto path = identity;
@@ -986,6 +999,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     ++refusals.uncertified;
     ++refusals.uncertified_by[*certify_refusal_ ? certify_refusal_ : "admission"];
+    turn_round_refused |= std::string(certify_refusal_) == "turn" && sets_off_behind(route);
   }
   result.refusals = refusals;
   // Not one edge out of where the robot stands was admitted.
@@ -1004,11 +1018,17 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   // Reverse is an escape to the first turn refuge, never a new reverse plan
   // through unexplored space. Validate all of it against today's map.
-  // Known gap: only where the robot cannot turn. Backing out wherever no
-  // forward path was certified shuttled in and out of a SubT pocket for the
-  // rest of every run (2026-11-14), so a robot with room to turn but no
-  // certified turn (nose over a drop) stands instead.
-  if (planning_.departure_reverse_allowed && !room(in.pose)) {
+  // Only where the robot cannot turn, and only to reach somewhere behind
+  // it: a candidate that sets off behind it, refused for the turn it has no
+  // room to make. Backing out wherever no forward path was certified
+  // shuttled in and out of a SubT pocket for the rest of every run
+  // (2026-11-14); backing out with no such candidate, the robot saw its
+  // goal or the same gain again from the refuge and drove back in, 35 laps
+  // in 172 s short of a point it could not reach (2026-11-14). With nowhere
+  // to go it stands and reports why.
+  // Known gap: a robot with room to turn but no certified turn (nose over
+  // a drop) stands too.
+  if (planning_.departure_reverse_allowed && turn_round_refused && !room(in.pose)) {
     auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
     result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
     auto path = identity;

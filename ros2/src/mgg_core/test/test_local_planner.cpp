@@ -1667,8 +1667,8 @@ TEST(LocalPlanner, BacksOutBesideAWallWhicheverWayTheMapIsTurned) {
     auto in = s.inputs();
     in.pose = {at(0, kOff).x(), at(0, kOff).y(), .5, heading};
     in.speed_mps = 0;
-    in.target.reset();
-    in.explore = true;
+    // Its goal lies back the way it came.
+    in.target = Eigen::Vector3d(at(-3, 0).x(), at(-3, 0).y(), .5);
     ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
     const auto result = planner.plan(in, {});
     ASSERT_TRUE(result.path) << (along_y ? "along y: " : "along x: ") << result.blocked_cause
@@ -1705,5 +1705,52 @@ TEST(LocalPlanner, NoEdgeOutOfItsPoseIsBoxedInNotNothingToGain) {
   const auto exploring = planner.plan(in, {});
   EXPECT_FALSE(exploring.path);
   EXPECT_EQ(exploring.blocked_cause, "boxed_in");
-  EXPECT_EQ(exploring.reverse_attempt, "no_track");
+  EXPECT_EQ(exploring.reverse_attempt, "");
+}
+
+// Backing out is the way to somewhere the robot cannot turn to. With no
+// room to turn and nowhere to go, it backed out all the same, saw its goal
+// or the same gain again from the refuge and drove back in: 270 of 301
+// back-outs in 32 SubT runs had no candidate behind them, and a Bunker sent
+// to a point it could not reach made 35 laps in 172 s (2026-11-14).
+TEST(LocalPlanner, WithNowhereToGoItStandsInsteadOfBackingOut) {
+  mgg_test::LocalScene s;
+  s.planning.departure_reverse_allowed = true;
+  s.map.narrow = true;  // A 0.8 m corridor from x = 0.7 on,
+  // closed a map cell ahead of the robot's nose.
+  s.map.solids.emplace_back(Eigen::Vector3d(4.7, -1, -.5), Eigen::Vector3d(5.1, 1, 2));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  for (double x = 0; x <= 4.0001; x += 0.05) {
+    planner.recordPose({x, 0, .5, 0});
+    s.layer.markDriven({x, 0, .5}, 0, s.robot.getPlanningSize().head<2>());
+  }
+  auto in = s.inputs();
+  in.pose = {4, 0, .5, 0};
+  in.speed_mps = 0;
+  ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+  // Its goal lies past the end: as near as it gets, it waits there. The
+  // cells a few cm nearer the goal that a step back reaches are nowhere to go.
+  in.target = Eigen::Vector3d(7, 0, .5);
+  const auto short_of_goal = planner.plan(in, {});
+  EXPECT_FALSE(short_of_goal.path) << "backed out to "
+                                   << short_of_goal.path->poses.back().transpose();
+  EXPECT_EQ(short_of_goal.reverse_attempt, "");
+  // Exploring, with every place robots have been: nothing to gain, and it
+  // says so where it stands.
+  in.target.reset();
+  in.explore = true;
+  for (double x = -12; x <= 12; x += 1)
+    for (double y = -12; y <= 12; y += 1) in.visited.push_back({x, y, .5});
+  const auto done = planner.plan(in, {});
+  EXPECT_FALSE(done.path);
+  EXPECT_EQ(done.blocked_cause, "no_gain");
+  EXPECT_EQ(done.reverse_attempt, "");
+  // A goal behind it is somewhere to go: it backs out to turn.
+  in.explore = false;
+  in.target = Eigen::Vector3d(-3, 0, .5);
+  const auto behind = planner.plan(in, {});
+  ASSERT_TRUE(behind.path) << behind.blocked_cause << " / " << behind.reverse_attempt;
+  EXPECT_TRUE(behind.path->reverse.front());
 }
