@@ -15,15 +15,6 @@
 namespace mgg {
 namespace {
 
-bool inNoGainZone(const GainContext& ctx, const Eigen::Vector3d& voxel) {
-  if (ctx.no_gain_zones == nullptr) return false;
-  for (const BoundedSpaceParams& zone : *ctx.no_gain_zones) {
-    planningCheckpoint();
-    if (zone.isInsideSpace(voxel)) return true;
-  }
-  return false;
-}
-
 bool outsideGainRegion(const GainContext& ctx, const Eigen::Vector3d& voxel) {
   return ctx.gain_region != nullptr && !ctx.gain_region->isInsideSpace(voxel);
 }
@@ -228,10 +219,8 @@ void computeVolumetricGain(
     for (const auto& entry : visited) {
       checkpoint.check();
       const Eigen::Vector3d& voxel = entry.first;
-      // Only count what lies inside the region the robot may explore, and
-      // outside any zone declared uninteresting.
+      // Only count what lies inside the region the robot may explore.
       if (!ctx.global_space->isInsideSpace(voxel)) continue;
-      if (inNoGainZone(ctx, voxel)) continue;
       if (outsideGainRegion(ctx, voxel)) continue;
 
       if (ground_robot) {

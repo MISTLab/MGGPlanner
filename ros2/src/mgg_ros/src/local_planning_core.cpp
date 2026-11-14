@@ -119,8 +119,7 @@ LocalPlanningCore::LocalPlanningCore(const LocalPlanningParams& params)
       cache_(dependencyHalos(
           params_.robot, params_.planning, map_.getResolution(),
           GroundProjection(map_, params_.planning).max_projection_length)),
-      planner_(map_, layer_, cache_, params_.planning, params_.robot,
-               params_.sensor),
+      planner_(map_, layer_, cache_, params_.planning, params_.robot),
       ground_recheck_s_(params_.ground_recheck_s) {
   // A drone plans in free space: the ground layer stays empty and unused.
   if (params_.robot.type == RobotType::kAerialRobot)

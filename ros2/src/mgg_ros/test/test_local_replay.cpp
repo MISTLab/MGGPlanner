@@ -65,7 +65,6 @@ struct Bundle {
       size: [1.0, 0.6, 0.4]
       size_extension: [0.0, 0.0, 0.0]
       size_extension_min: [0.0, 0.0, 0.0]
-      safety_extension: [0.0, 0.0, 0.0]
       bound_mode: kExactBound
     PlanningParams:
       max_ground_height: 0.5

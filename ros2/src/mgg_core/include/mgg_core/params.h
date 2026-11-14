@@ -50,7 +50,6 @@ struct RobotParams {
   /// Blend factor in [0,1] for kRelaxedBound.
   double relax_ratio = 0.5;
   BoundModeType bound_mode = BoundModeType::kExtendedBound;
-  Eigen::Vector3d safety_extension = Eigen::Vector3d::Zero();
   /// P2 eligibility identity: 0 Bunker, 1 Scout, 2 Spot, 3 Drone.
   /// Unspecified legacy callers remain ineligible; never infer from ground/air.
   int coverage_type = -1;
@@ -146,13 +145,9 @@ struct PlanningParams {
   uint32_t sim = 0;
 
   std::string global_frame_id = "world";
-  bool freespace_cloud_enable = false;
 
   // Robot dynamics.
   double v_max = 0.2;
-  double v_homing_max = 0.2;
-  double yaw_rate_max = 0.4;
-  bool yaw_tangent_correction = false;
 
   // Graph building.
   PlanningModeType type = PlanningModeType::kBasicExploration;
@@ -168,15 +163,9 @@ struct PlanningParams {
   double nearest_range_z = 1.0;
   double nearest_range_min = 0.5;
   double nearest_range_max = 2.0;
-  bool build_grid_local_graph = false;
-  bool use_current_state = true;
 
   // Ground robots.
   double max_ground_height = 1.2;
-  /// Legacy upstream parameter; not the gain-band height. Ground gain uses
-  /// RobotParams::size.z() + ground_frontier_height_margin above local floor
-  /// (computeVolumetricGain).
-  double robot_height = 1.0;
   double max_inclination = 0.52;
   /// Steepest sideways slope of the ground under an edge, relative to the
   /// edge's heading, radians. Where max_inclination bounds the climb along
@@ -219,16 +208,8 @@ struct PlanningParams {
   /// looks down only. Not an upstream parameter.
   double max_goal_ground_rise = 6.0;
 
-  // Free-space augmentation (deprecated upstream).
-  double augment_free_voxels_time = 5.0;
-  bool augment_free_frustum_en = false;
-  bool free_frustum_before_planning = false;
-
   // Exploration gain.
   std::vector<std::string> exp_sensor_list;
-  std::vector<std::string> no_gain_zones_list;
-  double exp_gain_voxel_size = 0.4;
-  bool use_ray_model_for_volumetric_gain = false;
   double free_voxel_gain = 1.0;
   double occupied_voxel_gain = 1.0;
   /// Ground frontier/gain ceiling above the vertex's floor: robot size.z()
@@ -241,20 +222,6 @@ struct PlanningParams {
   double ground_gain_angular_resolution_deg = 0.0;
   double ground_gain_max_range = 0.0;
   double unknown_voxel_gain = 10.0;
-  double path_length_penalty = 0.0;
-  /// The least that factor may be, 0 to 1: at 1.0 an unbounded exp(-dev)
-  /// multiplied a path back the way the robot faced by 0.007, and in run 8
-  /// robot_3, restarted facing west, left an unexplored east for the
-  /// explored west. At 0.42 a path behind needs 2.4 times the gain. The
-  /// margins are thin both ways: on the replayed restart the east scored
-  /// 2.5 times the west (it wins from 0.41), and on the open symmetric floor
-  /// of PlannerNodeTest.ExplorationGoesTheWayTheRobotFaces (run 6) a
-  /// diagonal corner behind scores 2.2 times the path ahead (the robot
-  /// turns to it from 0.45). A backstop: the tour's target and the low-gain
-  /// handoff are what move a robot off an explored side. 0 is upstream's
-  /// unbounded penalty. Not an upstream parameter.
-  double path_direction_min_factor = 0.42;
-  double hanging_vertex_penalty = 0.0;
   bool leafs_only_for_volumetric_gain = false;
   bool cluster_vertices_for_gain = false;
   double clustering_radius = 2.0;
@@ -262,10 +229,6 @@ struct PlanningParams {
   bool nonuniform_ray_cast = true;
 
   // Path generation and safety.
-  double traverse_length_max = 0.2;
-  double traverse_time_max = 1.0;
-  bool planning_backward = false;
-  bool path_safety_enhance_enable = false;
   double path_interpolation_distance = 0.5;
   /// Clearance that a ground robot's exploration path's final pose keeps
   /// from known obstacles (viewpointClear), metres, beyond room to turn
@@ -303,12 +266,6 @@ struct PlanningParams {
   double min_observed_ground_fraction = 0.75;
 
   // Global planner.
-  double relaxed_corridor_multiplier = 1.0;
-  bool auto_global_planner_enable = true;
-  bool go_home_if_fully_explored = false;
-  bool auto_homing_enable = false;
-  bool homing_backward = false;
-  double time_budget_limit = std::numeric_limits<double>::max();
   /// Radius of each no-go zone the planner node receives on no_go_zones,
   /// metres: a disc about each position, blocking the local lattice, path
   /// ends and global routes. Not an upstream parameter.
@@ -320,8 +277,6 @@ struct PlanningParams {
   /// nothing found is no path, retried, never exploration complete. Not an
   /// upstream parameter.
   double global_search_time_budget_s = 1.0;
-  bool auto_landing_enable = false;
-  double time_budget_before_landing = std::numeric_limits<double>::max();
   double max_negative_inclination = 0.37;
 };
 

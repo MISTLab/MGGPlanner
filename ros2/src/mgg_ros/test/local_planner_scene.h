@@ -100,7 +100,6 @@ inline mgg::LocalPlanningParams sceneParams() {
   p.robot.size = {1.0, 0.6, kBodyHeight};
   p.robot.size_extension.setZero();
   p.robot.size_extension_min.setZero();
-  p.robot.safety_extension.setZero();
   p.robot.bound_mode = mgg::BoundModeType::kExactBound;
   p.planning.max_ground_height = kMaxGroundHeight;
   p.planning.max_inclination = 0.7;

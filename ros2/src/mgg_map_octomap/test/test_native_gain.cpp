@@ -134,7 +134,6 @@ std::vector<std::pair<Eigen::Vector3d, VoxelStatus>> groundGain(
   robot.type = type;
   robot.size = Eigen::Vector3d(0.5, 0.5, 0.3);
   setup.ctx.robot = &robot;
-  setup.planning.robot_height = 0.2;
   setup.planning.max_ground_height = 0.45;
   mgg::SensorParams& sensor = setup.sensors["VLP16"];
   sensor.mount_height = mount_height;
@@ -289,7 +288,6 @@ TEST(NativeGain, WalledCorridorClearsDeployedInterestThresholds) {
       setup.ctx.robot = &robot;
       setup.planning.max_ground_height = 0.5;
       setup.planning.unknown_voxel_gain = 60;
-      setup.planning.path_length_penalty = 0.25;
       setup.sensors["VLP16"].mount_height = platform.first;
       setup.sensors["VLP16"].update();
       mgg::GraphManager graph;
@@ -604,7 +602,7 @@ TEST(NativeGain, BandScanWalkKeepsThrottledCancellationCheckpoints) {
   }
 }
 
-TEST(NativeGain, RotatedGainRegionsAndExclusionsRemainExact) {
+TEST(NativeGain, RotatedGainRegionsRemainExact) {
   auto map = terrain([](std::int64_t, std::int64_t)
                          -> std::optional<std::int64_t> { return -1; });
   GainSetup setup(map);
@@ -620,11 +618,6 @@ TEST(NativeGain, RotatedGainRegionsAndExclusionsRemainExact) {
   setup.space.min_extension = Eigen::Vector3d(-1, -0.4, -0.1);
   setup.space.max_extension = Eigen::Vector3d(0.5, 1, 0.2);
   setup.space.setCenter(Eigen::Vector3d(0.1, 0.3, 0), true);
-  std::vector<mgg::BoundedSpaceParams> excluded{setup.space};
-  excluded[0].min_val = Eigen::Vector3d(2, -1, 0);
-  excluded[0].max_val = Eigen::Vector3d(3, 1, 2);
-  excluded[0].setCenter(Eigen::Vector3d::Zero().eval(), false);
-  setup.ctx.no_gain_zones = &excluded;
   mgg::BoundedSpaceParams interest = setup.space;
   interest.type = mgg::BoundedSpaceType::kSphere;
   interest.radius = 4;

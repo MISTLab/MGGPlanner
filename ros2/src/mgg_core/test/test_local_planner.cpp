@@ -30,7 +30,7 @@ void expectProfilePartition(const LocalPlanResult& result) {
 
 TEST(LocalPlanner, ProfilePartitionsSuccessfulAndEarlyReturnWork) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   const auto unprofiled = planner.plan(in, {});
   ASSERT_TRUE(unprofiled.path) << unprofiled.reason;
@@ -88,7 +88,7 @@ TEST(LocalPlanner, ProfilePartitionsSuccessfulAndEarlyReturnWork) {
 
 TEST(LocalPlanner, CorridorAndSplice) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   auto first = planner.plan(in, {});
   ASSERT_TRUE(first.path) << first.reason;
@@ -117,7 +117,7 @@ TEST(LocalPlanner, CorridorAndSplice) {
 }
 TEST(LocalPlanner, StatusCompleteness) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   s.layer.reset(in.pose.head<3>(), 0);
   auto pending = planner.plan(in, {});
@@ -139,7 +139,7 @@ TEST(LocalPlanner, PendingElsewhereStillMoves) {
                    false};
   s.layer.withdraw(change);
   ASSERT_GT(s.layer.pendingCount(), 0);
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto result = planner.plan(s.inputs(), change);
   ASSERT_TRUE(result.path) << result.reason;
   EXPECT_EQ(result.status, LocalStatus::kMoving);
@@ -152,7 +152,7 @@ TEST(LocalPlanner, PendingElsewhereStillMoves) {
 }
 TEST(LocalPlanner, CertificationNotFallback) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   s.map.narrow = true;
   in.pose = {2, 0, .5, 0};
@@ -194,7 +194,7 @@ TEST(LocalPlanner, CertificationNotFallback) {
 }
 TEST(LocalPlanner, FinalNotIntermediateGoal) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 0.3;
   in.target = Eigen::Vector3d(1, 0, 0.5);
@@ -224,7 +224,7 @@ TEST(LocalPlanner, FinalNotIntermediateGoal) {
 
 TEST(LocalPlanner, BrakingCapAndTooShortCandidate) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 1;
   in.braking.deceleration_mps2 = 0.3;
@@ -246,7 +246,7 @@ TEST(LocalPlanner, BrakingCapAndTooShortCandidate) {
 
 TEST(LocalPlanner, DirtyOrPendingPrefixWithdrawsImmediately) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto first = planner.plan(s.inputs(), {});
   ASSERT_TRUE(first.path);
   EXPECT_TRUE(planner.pathStillCertified(*first.path, 0));
@@ -269,7 +269,7 @@ TEST(LocalPlanner, DirtyOrPendingPrefixWithdrawsImmediately) {
 
 TEST(LocalPlanner, EndpointBeyondGoalToleranceIsNotTerminal) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(7.3, 7.3, 0.5);
   in.goal_tolerance_m = 0.1;
@@ -287,18 +287,17 @@ TEST(LocalPlanner, EndpointBeyondGoalToleranceIsNotTerminal) {
 TEST(LocalPlanner, LocalGainCannotOverrideGlobalTarget) {
   mgg_test::LocalScene s;
   s.map.interior_unknown = true;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-6, 0, .5);
   auto result = planner.plan(in, {});
   ASSERT_TRUE(result.path) << result.reason;
   EXPECT_LT(result.path->poses.back().x(), -5.5);
-  EXPECT_FALSE(result.viewpoints_scored);
 }
 
 TEST(LocalPlanner, StationaryTerminalWhileSlowingDown) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   auto previous = planner.plan(in, {});
   ASSERT_TRUE(previous.path);
@@ -323,7 +322,7 @@ TEST(LocalPlanner, StationaryTerminalWhileSlowingDown) {
 
 TEST(LocalPlanner, ExpiredBudgetPublishesNothing) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.deadline = std::chrono::steady_clock::now();
   auto result = planner.plan(in, {});
@@ -335,9 +334,7 @@ TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {
   mgg_test::LocalScene s;
   s.map.interior_unknown = true;
   s.map.delay_voxel_queries = true;
-  s.sensor.max_range = 2;
-  s.sensor.update();
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.profile_grid = true;
   bool cancelled = false;
@@ -363,7 +360,7 @@ TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {
 
 TEST(LocalPlanner, GroundGoalHeightIsAHint) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   // A 2-D objective seeded at the base's height (floor 0, half the body
   // up), not at the 0.5 m driving height the lattice links at.
@@ -389,7 +386,7 @@ TEST(LocalPlanner, GroundGoalHeightIsAHint) {
 
 TEST(LocalPlanner, GlobalGroundEstimateDiffersFromLocal) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   // Guidance planned on a map whose floor sits 0.4 m above the local one.
   in.target = Eigen::Vector3d(6, 0, 0.9);
@@ -411,7 +408,7 @@ TEST(LocalPlanner, GlobalGroundEstimateDiffersFromLocal) {
 TEST(LocalPlanner, UnknownGoalGroundAllowsOnlyCertifiedPartialProgress) {
   mgg_test::LocalScene s;
   s.map.unknown_ground = true;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(5.5, 2.5, 0.1);
   auto partial = planner.plan(in, {});
@@ -425,7 +422,7 @@ TEST(LocalPlanner, UnknownGoalGroundAllowsOnlyCertifiedPartialProgress) {
 TEST(LocalPlanner, StandingStartDepartsAcrossItsBlindDisk) {
   mgg_test::LocalScene s;
   s.map.blind_radius = 1.5;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   // Without the prior the robot stands on unobserved ground: no departure.
   auto blind = planner.plan(in, MapChange{1, {}, true});
@@ -475,7 +472,7 @@ TEST(LocalPlanner, StandingStartDepartsAcrossItsBlindDisk) {
 TEST(LocalPlanner, BlindRootReachesObservedGridBeforeDemandingTargetProgress) {
   mgg_test::LocalScene s;
   s.map.blind_radius = 1.5;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   planner.setStandingStart(StandingStart{Eigen::Vector2d::Zero(), 2.0});
   auto in = s.inputs();
   in.target = Eigen::Vector3d(.4, .4, .5);
@@ -591,8 +588,7 @@ TEST(LocalPlanner, StandingStartUnknownBodyStaysInItsDisk) {
     EXPECT_EQ(report.num_vertices_added, beyond ? 0 : 1);
 
     // Certification: the same departure, then on to observed ground.
-    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot,
-                         s.sensor);
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     planner.setStandingStart(standing);
     EXPECT_EQ(planner.pathStillCertified(line({root_x, root_x + 2.0, 7.0}), 0),
               !beyond);
@@ -636,8 +632,7 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
   // Nothing unseen: the turn and the departure certify.
   {
     mgg_test::LocalScene s;
-    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot,
-                         s.sensor);
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     planner.setStandingStart(standing);
     EXPECT_TRUE(planner.pathStillCertified(turn, 0));
   }
@@ -651,8 +646,7 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
                                   StandingTurnBody::kCellCentreInDisk));
     EXPECT_FALSE(turnSpaceObserved(s.map, s.robot, s.planning, at, &standing,
                                    StandingTurnBody::kWholeCellInDisk));
-    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot,
-                         s.sensor);
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     planner.setStandingStart(standing);
     // The turn about is refused, and with it the path: the controller turns
     // on the spot onto a forward path, it does not back along it.
@@ -665,8 +659,7 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
     s.map.unseen_volumes.push_back(column(1.3, 0.9));
     EXPECT_TRUE(turnSpaceObserved(s.map, s.robot, s.planning, at, &standing,
                                   StandingTurnBody::kWholeCellInDisk));
-    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot,
-                         s.sensor);
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     planner.setStandingStart(standing);
     EXPECT_TRUE(planner.pathStillCertified(turn, 0));
     s.map.unseen_volumes.clear();
@@ -683,7 +676,7 @@ TEST(LocalPlanner, StandingStartTurnsSeeOnlyWholeDiskCellsAsObserved) {
 // keeps it; the next path then extends from the rest of that commitment.
 TEST(LocalPlanner, SuffixLossKeepsTheCommitment) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   const auto first = planner.plan(in, {});
   ASSERT_TRUE(first.path) << first.reason;
@@ -729,7 +722,7 @@ TEST(LocalPlanner, ShorterCertifiedPathWhenNoSixMetreOne) {
                             Eigen::Vector3d(3.0, 1, 0.9));
   s.map.solids.emplace_back(Eigen::Vector3d(-3.0, -1, 0.1),
                             Eigen::Vector3d(-2.8, 1, 0.9));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(20, 0, .5);
   const auto result = planner.plan(in, {});
@@ -762,17 +755,13 @@ TEST(LocalPlanner, CertifiedFootprintsStayOffRefusedTerrain) {
   } map(0.2, tops);
   const auto planning = mgg_test::localPlanning();
   const auto robot = mgg_test::localRobot();
-  SensorParams sensor;
-  sensor.fov = {6.28, 0.2};
-  sensor.resolution = {0.4, 0.2};
-  sensor.update();
   GroundLayer layer(map, planning, robot);
   layer.reset({0, 0, 0.5}, 0);
   layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
   ASSERT_EQ(layer.verdict({3.1, 0.5}), GroundVerdict::kRefusedStepGrade);
   ASSERT_EQ(layer.verdict({3.1, 0.3}), GroundVerdict::kAdmitted);
   CertificationCache cache{dependencyHalos(robot, planning, 0.2, 5)};
-  LocalPlanner planner(map, layer, cache, planning, robot, sensor);
+  LocalPlanner planner(map, layer, cache, planning, robot);
   LocalPathPlan straight;
   for (int i = 0; i <= 28; ++i) {
     straight.poses.emplace_back(i * 0.25, 0.3, 0.5, 0);  // body over the kerb
@@ -791,8 +780,7 @@ TEST(LocalPlanner, CertifiedFootprintsStayOffRefusedTerrain) {
 
 TEST(LocalPlanner, DijkstraDistantTargetNeedsNoRouteOrGainSensor) {
   mgg_test::LocalScene s;
-  SensorParams unused;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, unused);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(30, 0, .5);
   in.coarse_route.clear();
@@ -801,7 +789,6 @@ TEST(LocalPlanner, DijkstraDistantTargetNeedsNoRouteOrGainSensor) {
   EXPECT_GT(result.path->poses.back().x(), 7.0);
   EXPECT_NEAR(result.path->poses.back().y(), 0, .21);
   EXPECT_FALSE(result.path->reaches_goal);
-  EXPECT_FALSE(result.viewpoints_scored);
   EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
 }
 
@@ -809,7 +796,7 @@ TEST(LocalPlanner, DijkstraStopsAtClosestReachableCellBeforeWall) {
   mgg_test::LocalScene s;
   s.map.wall = true;
   s.map.wall_x = 4;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(7, 0, .5);
   auto result = planner.plan(in, {});
@@ -826,7 +813,7 @@ TEST(LocalPlanner, DijkstraStopsAtClosestReachableCellBeforeWall) {
 
 TEST(LocalPlanner, DijkstraUsesGlobalRouteToGoAwayFromFinalGoal) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(30, 0, .5);
   in.coarse_route = {{0, 0, .5}, {-6, 0, .5}, {-12, 0, .5}, {30, 0, .5}};
@@ -838,7 +825,7 @@ TEST(LocalPlanner, DijkstraUsesGlobalRouteToGoAwayFromFinalGoal) {
 
 TEST(LocalPlanner, ExploringWithoutATargetDrivesTowardUnvisitedUnknown) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target.reset();
   in.coarse_route.clear();
@@ -873,7 +860,7 @@ TEST(LocalPlanner, ExploringFindsNoGainOverADropItSawThrough) {
   mgg_test::LocalScene s;
   // Ahead the floor ends: seen through where it would be, its bottom unseen.
   s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(2, -20), Eigen::Vector2d(20, 20));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target.reset();
   in.coarse_route.clear();
@@ -889,7 +876,7 @@ TEST(LocalPlanner, ExploringFindsNoGainOverADropItSawThrough) {
 TEST(LocalPlanner, DrivesBackwardsOutOfAPocketTooNarrowToTurnIn) {
   mgg_test::LocalScene s;
   s.map.narrow = true;  // A 0.8 m corridor from x = 0.7 on.
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   for (double x = 0; x <= 4.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
   auto in = s.inputs();
   in.pose = {4, 0, .5, 0};
@@ -903,7 +890,7 @@ TEST(LocalPlanner, DrivesBackwardsOutOfAPocketTooNarrowToTurnIn) {
 
 TEST(LocalPlanner, GroundTheRobotHasDrivenStaysTraversable) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-5, 0, .5);
   // The corridor closes in to 0.8 m around the robot after it drove in: too
@@ -930,7 +917,7 @@ TEST(LocalPlanner, APathOnFromItsOwnTrackCertifiesTheTrackAsDriven) {
   // of its track: the track fails the strict body checks, the open ground
   // beyond passes them.
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-3, 0, .5);
   const auto size = s.robot.getPlanningSize().head<2>();
@@ -964,7 +951,7 @@ TEST(LocalPlanner, AForwardPathBehindTheRobotIsCertifiedForTheTurnNotForBackingO
   const Eigen::Vector2d body = s.robot.getPlanningSize().head<2>();
   ASSERT_FALSE(s.layer.refusedUnder({0, 0}, M_PI, body));
   ASSERT_TRUE(s.layer.refusedUnder({0, 0}, M_PI / 2, body));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   LocalPathPlan on;
   for (double x = 0; x <= 2.0001; x += 0.4) on.poses.push_back(StateVec(x, 0, .5, M_PI));
   on.reverse.assign(on.poses.size(), false);
@@ -977,7 +964,7 @@ TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
   // A map cell straddling the outline of the body that drove through is not
   // something now standing where the body was.
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-5, 0, .5);
   const auto size = s.robot.getPlanningSize().head<2>();
@@ -998,7 +985,7 @@ TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
 
 TEST(LocalPlanner, RouteWaypointsBehindTheRobotDoNotPullItBack) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(30, 0, .5);
   // The trail the robot drove, ending 2 m behind it, then a goal past the window.
@@ -1010,7 +997,7 @@ TEST(LocalPlanner, RouteWaypointsBehindTheRobotDoNotPullItBack) {
 
 TEST(LocalPlanner, HomewardProgressIgnoresNewReturnBreadcrumbs) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-30, 0, .5);
   // Reversing actual history puts the previous return position and turnaround
@@ -1030,7 +1017,7 @@ TEST(LocalPlanner, HomewardProgressIgnoresNewReturnBreadcrumbs) {
 TEST(LocalPlanner, DijkstraMissingTargetWaitsForGuidanceWithoutGainScoring) {
   mgg_test::LocalScene s;
   s.map.interior_unknown = true;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target.reset();
   auto result = planner.plan(in, {});
@@ -1038,13 +1025,12 @@ TEST(LocalPlanner, DijkstraMissingTargetWaitsForGuidanceWithoutGainScoring) {
   EXPECT_EQ(result.status, LocalStatus::kBlocked);
   EXPECT_EQ(result.reason, "waiting for global target");
   EXPECT_EQ(result.checks_complete, s.layer.pendingCount() == 0);
-  EXPECT_FALSE(result.viewpoints_scored);
 }
 
 
 TEST(LocalPlanner, DijkstraEqualTargetDistancePrefersShorterPath) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   // y=0 and y=.4 are equally close; the straight route to y=0 is shorter.
   in.target = Eigen::Vector3d(30, .2, .5);
@@ -1058,7 +1044,7 @@ TEST(LocalPlanner, DijkstraMakesCertifiedProgressAroundObstacle) {
   mgg_test::LocalScene s;
   s.map.solids.emplace_back(Eigen::Vector3d(2, -.6, .1),
                             Eigen::Vector3d(3, .6, .9));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(6, 0, .5);
   const auto result = planner.plan(in, {});
@@ -1081,7 +1067,7 @@ TEST(LocalPlanner, DijkstraMakesCertifiedProgressAroundObstacle) {
 
 TEST(LocalPlanner, RepeatedSearchWithdrawsAndRecoversAfterObstacleChanges) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   const auto in = s.inputs();
   const auto clear = planner.plan(in, {});
   ASSERT_TRUE(clear.path) << clear.reason;
@@ -1121,7 +1107,7 @@ TEST(LocalPlanner, RepeatedSearchWithdrawsAndRecoversAfterObstacleChanges) {
 TEST(LocalPlanner, RepeatedSearchRecoversWhenNoGoPolicyIsRemoved) {
   mgg_test::LocalScene s;
   s.map.narrow = true;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.pose = {2, 0, .5, 0};
   in.target = Eigen::Vector3d(6, 0, .5);
@@ -1156,8 +1142,7 @@ TEST(LocalPlanner, ScrolledUnknownWindowCannotReusePreviousFloorSearch) {
   layer.reset({0, 0, .5}, 0);
   layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
   CertificationCache cache{dependencyHalos(robot, planning, .2, 5)};
-  SensorParams unused;
-  LocalPlanner planner(map, layer, cache, planning, robot, unused);
+  LocalPlanner planner(map, layer, cache, planning, robot);
   LocalPlanInputs in;
   in.pose = {0, 0, .5, 0};
   in.target = Eigen::Vector3d(7, 0, .5);
@@ -1196,7 +1181,7 @@ TEST(LocalPlanner, DepartureAvoidsAnUnobservedPatchAtTheStandingDiskEdge) {
   s.layer.setStandingStart(standing);
   s.layer.reset(root.head<3>(), 0);
   s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   planner.setStandingStart(standing);
 
   // A long hanging connector checks front support only at its observed
@@ -1239,7 +1224,7 @@ TEST(LocalPlanner, DepartureAvoidsAnUnobservedPatchAtTheStandingDiskEdge) {
 TEST(LocalPlanner, StoppedObsoleteHairpinRestartsWithoutDroppingMovingCommitment) {
   mgg_test::LocalScene s;
   s.planning.v_max = 0.6;  // Deployed ground cruise commitment, not fixture default0.2.
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-4, 0, 0.5);
   LocalPathPlan old;
@@ -1294,7 +1279,7 @@ TEST(LocalPlanner, OperationalFailureRequiresCompletedObservedAimAndRoot) {
   mgg_test::LocalScene s;
   s.map.wall = true;
   s.map.wall_x = .6;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto input = s.inputs();
   const auto blocked = planner.plan(input, {});
   ASSERT_FALSE(blocked.path);
@@ -1338,7 +1323,7 @@ void expectStoppedPrefixReturn(bool bent) {
     } else {
       s.map.solids.emplace_back(Eigen::Vector3d(-8, .59, .1), Eigen::Vector3d(8, 8, 2));
     }
-    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     auto in = s.inputs();
     in.target = Eigen::Vector3d(-2, 0, .5);
     LocalPathPlan old;
@@ -1407,7 +1392,7 @@ TEST(LocalPlanner, BentPrefixReturnWaitsWhileMovingAndBreaksOnlyAtRest) {
 
 TEST(LocalPlanner, ExtensionDoesNotCrossItsRetainedPrefix) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   LocalPathPlan parent;
   parent.session_id = in.session_id;
@@ -1456,7 +1441,7 @@ TEST(LocalPlanner, AtRestCreepsOntoShortSeenGroundAtHighCruise) {
   s.map.unseen_volumes.emplace_back(Eigen::Vector3d(-9, -8, 0), Eigen::Vector3d(-0.6, 8, 2));
   s.layer.reset({0, 0, 0.5}, 0);
   s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 0;
   ASSERT_LT(2.6, commitmentLength(1.5, in.braking));
@@ -1472,7 +1457,7 @@ TEST(LocalPlanner, DrivenGroundOverADropIsNoWayOn) {
   // whole footprint. A path on over them skips terrain checks as driven
   // ground; it still may not put the robot over the pit (SubT, 2026-10-22).
   s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(2, -20), Eigen::Vector2d(20, 20));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   planner.plan(s.inputs(), MapChange{1, {}, true});
   for (double x = 0; x <= 1.6 + 1e-9; x += 0.2)
     s.layer.markDriven({x, 0, 0.5}, 0, s.robot.getPlanningSize().head<2>());
@@ -1505,7 +1490,6 @@ TEST(LocalPlanner, NoBodyOverThePitsLip) {
   robot.type = mgg::RobotType::kGroundRobot;
   robot.size = {1.023, 0.778, 0.4};
   robot.size_extension = {0.05, 0.05, 0.05};
-  mgg::SensorParams sensor;
   mgg::GroundLayer layer(map, planning, robot);
   mgg::CertificationCache cache{mgg::dependencyHalos(robot, planning, 0.2, 5)};
   layer.reset({116.557, -42.635, 0.375}, -0.15);
@@ -1519,7 +1503,7 @@ TEST(LocalPlanner, NoBodyOverThePitsLip) {
            {115.98, -42.31, -0.14}, {116.14, -42.36, -0.37}, {116.33, -42.46, -0.57},
            {116.53, -42.61, -0.75}})
     layer.markDriven({p[0], p[1], 0.375}, p[2], robot.getPlanningSize().head<2>());
-  LocalPlanner planner(map, layer, cache, planning, robot, sensor);
+  LocalPlanner planner(map, layer, cache, planning, robot);
   LocalPathPlan fatal;
   for (const auto& p : std::vector<std::array<double, 4>>{
            {116.55, -42.63, 0.37, -0.75}, {116.48, -42.52, 0.39, 2.15}, {116.4, -42.4, 0.41, 2.15},
@@ -1572,7 +1556,7 @@ TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
   // Where it stands, as the node marks every pose, having driven in along +x.
   for (double x = -2.0; x <= 1e-9; x += 0.1)
     s.layer.markDriven({x, 0, 0.5}, 0, s.robot.getPlanningSize().head<2>());
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   for (double x = -2.0; x <= 1e-9; x += 0.1) planner.recordPose({x, 0, 0.5, 0});
   auto in = s.inputs();
   in.speed_mps = 0;
@@ -1598,7 +1582,7 @@ TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
 // it stood there to the end (SubT, 2026-11-05). It leaves outward.
 TEST(LocalPlanner, LeavesANoGoZoneItStandsIn) {
   mgg_test::LocalScene s;
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 0;
   const Eigen::Vector2d centre(-0.5, 0);
@@ -1629,7 +1613,7 @@ TEST(LocalPlanner, TurnsToLookAtUnseenGroundThatBlocksIt) {
                                     Eigen::Vector3d(1.7, .6, 0.6));
   s.layer.reset({0, 0, 0.5}, 0);
   s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
-  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 0;
   in.target = Eigen::Vector3d(5, 0, .5);

@@ -886,7 +886,6 @@ struct AerialMolaScene {
     robot.type = mgg::RobotType::kAerialRobot;
     robot.size = {0.5, 0.5, 0.3};
     robot.size_extension.setZero();
-    robot.safety_extension.setZero();
     robot.bound_mode = mgg::BoundModeType::kExactBound;
     planning.edge_length_min = 0.05;
     planning.edge_length_max = 1.2;

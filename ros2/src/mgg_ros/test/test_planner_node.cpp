@@ -807,7 +807,6 @@ class PlannerNodeTestPeer {
     node.robot_params_.size = Eigen::Vector3d(0.20, 0.20, 0.15);
     node.robot_params_.size_extension.setZero();
     node.robot_params_.size_extension_min.setZero();
-    node.robot_params_.safety_extension.setZero();
     node.robot_params_.bound_mode = mgg::BoundModeType::kExactBound;
     node.planning_params_.max_ground_height = 0.30;
     node.planning_params_.max_step_height = 0.10;
@@ -819,7 +818,6 @@ class PlannerNodeTestPeer {
     node.planning_params_.num_edges_max = 800;
     node.planning_params_.num_loops_max = 200;
     node.planning_params_.path_interpolation_distance = 0.10;
-    node.planning_params_.traverse_length_max = 20.0;
     node.global_vertex_spacing_ = 0.50;
     node.grid_params_.min_val = Eigen::Vector3d(-1.0, -1.0, 0.0);
     node.grid_params_.max_val = Eigen::Vector3d(3.0, 1.0, 0.0);
@@ -1156,7 +1154,6 @@ class PlannerNodeTestPeer {
     node.robot_params_.size = Eigen::Vector3d(1.344, .778, 1.22);
     node.robot_params_.size_extension = Eigen::Vector3d::Constant(.05);
     node.robot_params_.size_extension_min.setZero();
-    node.robot_params_.safety_extension.setZero();
     node.robot_params_.center_offset.setZero();
     node.robot_params_.bound_mode = mgg::BoundModeType::kExtendedBound;
     auto& p = node.planning_params_;
@@ -1165,12 +1162,11 @@ class PlannerNodeTestPeer {
     p.num_loops_cutoff = 2000; p.num_loops_max = 200000;
     p.nearest_range = .6; p.nearest_range_z = .15;
     p.nearest_range_min = .05; p.nearest_range_max = 1;
-    p.path_interpolation_distance = .25; p.traverse_length_max = 20;
+    p.path_interpolation_distance = .25;
     p.max_ground_height = .935; p.max_step_height = .15;
     p.max_inclination = 27 * M_PI / 180; p.max_footprint_tilt = 20 * M_PI / 180;
     p.max_footprint_step = .1; p.path_clearance_margin = .6;
     p.unknown_voxel_gain = 60; p.free_voxel_gain = 0; p.occupied_voxel_gain = 0;
-    p.path_length_penalty = .25;
     p.leafs_only_for_volumetric_gain = true;
     node.allow_unknown_lattice_body_ = true;
     node.hanging_root_edge_length_max_ = 1;

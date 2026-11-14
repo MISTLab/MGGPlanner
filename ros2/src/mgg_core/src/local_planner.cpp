@@ -82,7 +82,7 @@ bool turnOnSpot(const LocalPathPlan& path) {
 LocalPlanner::LocalPlanner(const MapInterface& map, const GroundLayer& layer,
                            CertificationCache& cache,
                            const PlanningParams& planning,
-                           const RobotParams& robot, const SensorParams&)
+                           const RobotParams& robot)
     : map_(map),
       layer_(layer),
       cache_(cache),

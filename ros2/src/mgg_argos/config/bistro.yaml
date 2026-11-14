@@ -15,12 +15,6 @@
 # bound on an open street fills the vertex cap and the cycle stops returning.
 # So bound the cycle with num_vertices_max, and keep the sampled volume only as
 # large as one cycle should reach.
-#
-# Two site-specific blocks from the source config are gone rather than
-# rescaled, because they encode a particular field trial and not a robot:
-#   - NoGainZones "g1" suppressed all gain for x < 2, which here would blind
-#     the planner to most of the arena.
-#   - GeofenceParams fenced three corridors around the origin.
 
 # Wildcard keys. Each robot's planner runs in its own namespace (/r0/... to
 # /r3/...), so the node names are not known here; "/**" matches any namespace.
@@ -47,7 +41,6 @@
       center_offset: [0.0, 0.0, 0.0]
       relax_ratio: 0.5
       bound_mode: kExtendedBound
-      safety_extension: [0.5, 0.75, 0.05]
 
     SensorParams:
       sensor_list: ["VLP16"]
@@ -73,83 +66,15 @@
         min_val: [-18.0, -22.0, -0.2]
         max_val: [25.0, 8.0, 2.5]
 
-      Local:
-        type: kCuboid
-        min_val: [-8.0, -8.0, -0.5]
-        max_val: [8.0, 8.0, 0.5]
-        min_extension: [0.0, 0.0, 0.0]
-        max_extension: [0.0, 0.0, 0.0]
-      LocalSearch:
-        type: kCuboid
-        min_val: [-60.0, -60.0, -3.0]
-        max_val: [60.0, 60.0, 3.0]
-      LocalAdaptiveExp:
-        type: kCuboid
-        min_val: [-8.0, -8.0, -0.3]
-        max_val: [8.0, 8.0, 0.3]
       GridGraphLocal:
         type: kCuboid
         min_val: [-6.0, -6.0, -0.2]
         max_val: [6.0, 6.0, 0.3]
         resolution: [0.4, 0.4, 0.1]
 
-    # NoGainZones and GeofenceParams are absent rather than empty. ROS 2's
-    # parameter YAML parser rejects flow mappings ("{}") outright and cannot
-    # infer the element type of an empty sequence ("[]"); an omitted parameter
-    # leaves the struct default in place, which is what is wanted here.
-
-    RandomSamplerParams:
-      SamplerForExploration:
-        X:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Y:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Z:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Heading:
-          pdf_type: kUniform
-          sample_mode: kManual
-          min_val: -3.141592653589793
-          max_val: 3.141592653589793
-      SamplerForSearching:
-        X:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Y:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Z:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Heading:
-          pdf_type: kUniform
-          sample_mode: kManual
-          min_val: -3.141592653589793
-          max_val: 3.141592653589793
-      SamplerForAdaptiveExp:
-        X:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Y:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Z:
-          pdf_type: kUniform
-          sample_mode: kLocal
-        Heading:
-          pdf_type: kUniform
-          sample_mode: kManual
-          min_val: -3.141592653589793
-          max_val: 3.141592653589793
-
     PlanningParams:
       robot_id: 1
       type: kAdaptiveExploration
-      rr_mode: kGraph
-      bound_mode: kExtremeBound
       exp_sensor_list: ["VLP16"]
       edge_length_min: 0.05
       edge_length_max: 1.2
@@ -171,23 +96,11 @@
       nearest_range_z: 0.15
       nearest_range_min: 0.05
       nearest_range_max: 1.0
-      use_current_state: true
-      augment_free_voxels_time: 1
-      free_frustum_before_planning: false
-      use_ray_model_for_volumetric_gain: true
-      # Gain is discounted by exp(-penalty * route length). At 0.07 a leaf two
-      # metres away kept winning through a 10 m graph route around parked
-      # neighbours (robot_1, 2026-09-17); at 0.25 a 10 m route keeps 8 percent
-      # of its gain and a 3 m route 47 percent.
-      path_length_penalty: 0.25
-      hanging_vertex_penalty: 5.0
-      exp_gain_voxel_size: 0.5
       occupied_voxel_gain: 0.0
       free_voxel_gain: 0.0
       unknown_voxel_gain: 60.0
       nonuniform_ray_cast: true
       ray_cast_step_size_multiplier: 1.0
-      freespace_cloud_enable: false
       # Gain is what the planner spends its time on: ray casting from every
       # vertex of a ~700-vertex lattice took 4.0 s of a 4.6 s request (Bistro,
       # 2026-09-17). Leaves are where exploration goes next, and a 0.2 m
@@ -195,7 +108,6 @@
       leafs_only_for_volumetric_gain: true
       cluster_vertices_for_gain: true
       clustering_radius: 1.0
-      build_grid_local_graph: true
       # Not a clearance: this is the height at which the robot's collision
       # box rides above the ground. Vertices land here, and every edge is
       # projected onto the terrain and swept at this height. Zero puts the
@@ -211,7 +123,6 @@
       # The cost is that obstacles below 0.2 m are invisible to collision
       # checking; the arena's walls are 1 m, so nothing here is missed.
       max_ground_height: 0.3
-      robot_height: 0.2
       max_inclination: 1.6580627893946132
       # 18 degrees: an edge whose ground falls away sideways more steeply,
       # measured under the robot's two sides, is refused like one that climbs
@@ -231,10 +142,6 @@
       # controller tracking allowance and 0.3 m desired stand-off. Never
       # closes a narrow route; cost is bounded to five times path length.
       path_clearance_margin: 0.6
-      yaw_tangent_correction: true
-      traverse_length_max: 10.0
-      traverse_time_max: 40.0
-      path_safety_enhance_enable: true
       path_interpolation_distance: 0.25
       # An exploration path ends where no known obstacle lies within this
       # margin beyond the room the robot needs there: for a ground robot its
@@ -263,19 +170,7 @@
       # (diag-ramp, run 7).
       # 0 turns it off.
       min_observed_ground_fraction: 0.75
-      auto_global_planner_enable: true
-      relaxed_corridor_multiplier: 1.5
-      homing_backward: false
-      auto_homing_enable: true
-      time_budget_limit: 3600
       global_frame_id: map
-      global_path_inclination_check: true
-      go_home_if_fully_explored: true
-
-    AdaptiveObbParams:
-      type: kPca
-      local_pointcloud_range: 40.0
-      bounding_box_size_max: 60
 
     # Static inter-robot transforms. All zero, because ARGoS reports odometry
     # in the world frame and every robot therefore already shares one: the

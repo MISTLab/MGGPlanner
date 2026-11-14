@@ -53,8 +53,6 @@ std::vector<rclcpp::Parameter> sceneParameters() {
                         std::vector<double>{0, 0, 0}),
       rclcpp::Parameter("RobotParams.size_extension_min",
                         std::vector<double>{0, 0, 0}),
-      rclcpp::Parameter("RobotParams.safety_extension",
-                        std::vector<double>{0, 0, 0}),
       rclcpp::Parameter("RobotParams.bound_mode", "kExactBound"),
       rclcpp::Parameter("PlanningParams.max_ground_height",
                         p.planning.max_ground_height),

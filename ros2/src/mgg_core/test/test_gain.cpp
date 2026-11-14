@@ -186,25 +186,6 @@ TEST(Gain, VoxelsOutsideTheGlobalBoundsDoNotCount) {
   EXPECT_LT(narrow.num_unknown_voxels, wide.num_unknown_voxels);
 }
 
-TEST(Gain, NoGainZonesSuppressTheirContents) {
-  Fixture f;
-  VolumetricGain without;
-  computeVolumetricGain(StateVec(4.0, 0, 0, 0), without, f.ctx);
-
-  BoundedSpaceParams zone;
-  zone.type = BoundedSpaceType::kCuboid;
-  zone.min_val = Eigen::Vector3d(-50, -50, -50);
-  zone.max_val = Eigen::Vector3d(50, 50, 50);
-  zone.setCenter(Eigen::Vector3d(0.0, 0.0, 0.0), false);
-  std::vector<BoundedSpaceParams> zones{zone};
-  f.ctx.no_gain_zones = &zones;
-
-  VolumetricGain with;
-  computeVolumetricGain(StateVec(4.0, 0, 0, 0), with, f.ctx);
-  EXPECT_EQ(with.num_unknown_voxels, 0);
-  EXPECT_LT(with.gain, without.gain);
-}
-
 TEST(Gain, AGainRegionIgnoresEverythingOutsideIt) {
   Fixture f;
   VolumetricGain without;
@@ -356,7 +337,6 @@ struct GroundRoom : Fixture {
     robot.type = mgg::RobotType::kGroundRobot;
     robot.size = Eigen::Vector3d(0.8, 0.5, 0.6);
     planning.max_ground_height = 0.5;
-    planning.path_length_penalty = 0;
     ctx.robot = &robot;
     ctx.map = &room;
   }

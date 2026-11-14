@@ -160,16 +160,6 @@ struct ExpandGraphReport {
   int edge_status[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
 
-struct RandomSamplingParams {
-  int num_vertices_max = 500;
-  int num_edges_max = 10000;
-  double reached_target_radius = 2.0;
-  bool check_collision_at_source = true;
-  int num_paths_to_target_max = 5;
-  double num_loops_cutoff = 2000;
-  double num_loops_max = 100000;
-};
-
 }  // namespace mgg
 
 #endif  // MGG_CORE_GRAPH_BASE_H_

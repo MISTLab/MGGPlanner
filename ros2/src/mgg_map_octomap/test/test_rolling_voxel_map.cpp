@@ -759,7 +759,6 @@ TEST(RollingVoxelMap, ARampTheLidarScannedIsDrivenDown) {
   robot.size = {1.023, 0.778, 0.4};
   robot.size_extension = {0.05, 0.05, 0.05};
   robot.size_extension_min.setZero();
-  robot.safety_extension.setZero();
   robot.bound_mode = mgg::BoundModeType::kExactBound;
   for (double start : {-1.0, 2.0}) {  // before the crest, and on the ramp
     SCOPED_TRACE(start);
@@ -775,7 +774,7 @@ TEST(RollingVoxelMap, ARampTheLidarScannedIsDrivenDown) {
     in.pose = {start, 0, floor_at(start) + 0.525, 0};
     layer.reset(in.pose.head<3>(), 0);
     layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
-    mgg::LocalPlanner planner(map, layer, cache, planning, robot, mgg::SensorParams{});
+    mgg::LocalPlanner planner(map, layer, cache, planning, robot);
     in.session_id = "session";
     in.request_id = "request";
     in.target = Eigen::Vector3d(6, 0, floor_at(6) + 0.525);
@@ -809,7 +808,7 @@ TEST(RollingVoxelMap, ObstaclesAreRefusedOnlyWhereTheyStand) {
   mgg::RobotParams robot;
   robot.type = mgg::RobotType::kGroundRobot;
   robot.size = {1.023, 0.778, 0.4}; robot.size_extension = {0.05, 0.05, 0.05};
-  robot.size_extension_min.setZero(); robot.safety_extension.setZero();
+  robot.size_extension_min.setZero();
   robot.bound_mode = mgg::BoundModeType::kExactBound;
   RollingVoxelMap map(params);
   for (double x = -4; x <= 0 + 1e-9; x += 0.1) {

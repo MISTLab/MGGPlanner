@@ -30,6 +30,7 @@
 #include "mgg_core/certification_cache.h"
 #include "mgg_core/ground_layer.h"
 #include "mgg_core/local_planner.h"
+#include "mgg_core/sensor_params.h"
 #include "mgg_map_octomap/rolling_voxel_map.h"
 
 namespace mgg {

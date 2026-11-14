@@ -23,7 +23,6 @@ mgg::RobotParams robot() {
   r.size = {1.0, 0.4, 0.2};
   r.size_extension.setZero();
   r.size_extension_min.setZero();
-  r.safety_extension.setZero();
   r.bound_mode = mgg::BoundModeType::kExactBound;
   return r;
 }
@@ -36,7 +35,6 @@ mgg::PlanningParams planning() {
   p.max_negative_inclination = 0.3;
   p.min_observed_ground_fraction = 0.75;
   p.max_footprint_cell_rise = 0.12;
-  p.path_length_penalty = 0.0;
   return p;
 }
 

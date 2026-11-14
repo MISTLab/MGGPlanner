@@ -162,7 +162,6 @@ inline mgg::RobotParams localRobot() {
   r.size = {1, 0.4, 0.2};
   r.size_extension.setZero();
   r.size_extension_min.setZero();
-  r.safety_extension.setZero();
   r.bound_mode = mgg::BoundModeType::kExactBound;
   return r;
 }
@@ -179,13 +178,9 @@ struct LocalScene {
   LocalMap map;
   mgg::PlanningParams planning = localPlanning();
   mgg::RobotParams robot = localRobot();
-  mgg::SensorParams sensor;
   mgg::GroundLayer layer{map, planning, robot};
   mgg::CertificationCache cache{mgg::dependencyHalos(robot, planning, 0.2, 5)};
   LocalScene() {
-    sensor.fov = {6.28, 0.2};
-    sensor.resolution = {0.4, 0.2};
-    sensor.update();
     layer.reset({0, 0, 0.5}, 0);
     layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
   }

@@ -24,7 +24,6 @@ class ParamFixture : public ::testing::Test {
     opts.parameter_overrides({
         {"PlanningParams.edge_length_max", 3.0},
         {"PlanningParams.edge_length_min", 0.75},
-        {"PlanningParams.build_grid_local_graph", true},
         {"PlanningParams.global_frame_id", std::string("R1/world")},
         {"PlanningParams.type", std::string("kAdaptiveExploration")},
         {"PlanningParams.viewpoint_clearance_margin", 0.15},
@@ -38,7 +37,6 @@ class ParamFixture : public ::testing::Test {
         {"PlanningParams.max_footprint_cell_rise", 0.13},
         {"PlanningParams.path_clearance_margin", 0.6},
         {"PlanningParams.max_goal_ground_rise", 3.5},
-        {"PlanningParams.path_direction_min_factor", 0.5},
         {"PlanningParams.ground_frontier_height_margin", 0.75},
         {"PlanningParams.ground_gain_full_scan", true},
         {"PlanningParams.ground_gain_angular_resolution_deg", 10.0},
@@ -115,7 +113,6 @@ TEST_F(ParamFixture, RejectsHalfConfiguredPhysicalBody) {
     opts.parameter_overrides({
         {std::string("RobotParams.") + key, std::vector<double>{1.0, .8, .6}},
         {"RobotParams.relax_ratio", .25},
-        {"RobotParams.safety_extension", std::vector<double>{.1, .2, .3}},
         {"RobotParams.bound_mode", std::string("kExactBound")}});
     auto node = std::make_shared<rclcpp::Node>("half_physical", opts);
     mgg::RobotParams robot;
@@ -123,7 +120,6 @@ TEST_F(ParamFixture, RejectsHalfConfiguredPhysicalBody) {
     EXPECT_FALSE(robot.physical_size.has_value());
     EXPECT_FALSE(robot.physical_center_offset.has_value());
     EXPECT_DOUBLE_EQ(robot.relax_ratio, .25);
-    EXPECT_TRUE(robot.safety_extension.isApprox(Eigen::Vector3d(.1, .2, .3)));
     EXPECT_EQ(robot.bound_mode, mgg::BoundModeType::kExactBound);
   }
 }
@@ -153,7 +149,6 @@ TEST_F(ParamFixture, FullPhysicalBodyPairLoadsAllRobotFields) {
   node_->declare_parameter("RobotParams.physical_size", std::vector<double>{1.024, .778, .660});
   node_->declare_parameter("RobotParams.physical_center_offset", std::vector<double>{-.16, 0, -.605});
   node_->declare_parameter("RobotParams.relax_ratio", .25);
-  node_->declare_parameter("RobotParams.safety_extension", std::vector<double>{.1, .2, .3});
   node_->set_parameter(rclcpp::Parameter("RobotParams.bound_mode", "kExactBound"));
   mgg::RobotParams robot;
   ASSERT_TRUE(mgg_ros::loadRobotParams(ParamLoader(node_.get()), "RobotParams", robot));
@@ -162,7 +157,6 @@ TEST_F(ParamFixture, FullPhysicalBodyPairLoadsAllRobotFields) {
   EXPECT_TRUE(robot.physical_size->isApprox(Eigen::Vector3d(1.024, .778, .660)));
   EXPECT_TRUE(robot.physical_center_offset->isApprox(Eigen::Vector3d(-.16, 0, -.605)));
   EXPECT_DOUBLE_EQ(robot.relax_ratio, .25);
-  EXPECT_TRUE(robot.safety_extension.isApprox(Eigen::Vector3d(.1, .2, .3)));
   EXPECT_EQ(robot.bound_mode, mgg::BoundModeType::kExactBound);
   EXPECT_TRUE(robot.size.isApprox(Eigen::Vector3d(.8, .8, .2)));
 }
@@ -189,7 +183,6 @@ TEST_F(ParamFixture, LoadsPlanningParams) {
   ASSERT_TRUE(mgg_ros::loadPlanningParams(p, "PlanningParams", params));
   EXPECT_DOUBLE_EQ(params.edge_length_max, 3.0);
   EXPECT_DOUBLE_EQ(params.edge_length_min, 0.75);
-  EXPECT_TRUE(params.build_grid_local_graph);
   EXPECT_EQ(params.global_frame_id, "R1/world");
   EXPECT_EQ(params.type, mgg::PlanningModeType::kAdaptiveExploration);
   EXPECT_DOUBLE_EQ(params.viewpoint_clearance_margin, 0.15);
@@ -203,7 +196,6 @@ TEST_F(ParamFixture, LoadsPlanningParams) {
   EXPECT_DOUBLE_EQ(params.max_footprint_cell_rise, 0.13);
   EXPECT_DOUBLE_EQ(params.path_clearance_margin, 0.6);
   EXPECT_DOUBLE_EQ(params.max_goal_ground_rise, 3.5);
-  EXPECT_DOUBLE_EQ(params.path_direction_min_factor, 0.5);
   EXPECT_DOUBLE_EQ(params.ground_frontier_height_margin, 0.75);
   EXPECT_TRUE(params.ground_gain_full_scan);
   EXPECT_DOUBLE_EQ(params.ground_gain_angular_resolution_deg, 10.0);

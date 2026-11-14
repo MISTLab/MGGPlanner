@@ -17,7 +17,6 @@
 #include "mgg_core/path_turns.h"
 #include "mgg_core/plan_profile.h"
 #include "mgg_core/recent_track.h"
-#include "mgg_core/sensor_params.h"
 namespace mgg {
 inline constexpr double kLocalPlanningPeriodS = 0.5;
 inline constexpr double kLocalPlanningBudgetS = 0.3;
@@ -128,16 +127,13 @@ struct LocalPlanResult {
   std::optional<double> speed_cap_mps;
   // Reachable grid destinations making progress toward the global aim.
   std::optional<std::size_t> candidate_count;
-  // Legacy telemetry fields, left unset: local planning no longer scores gain.
-  std::optional<std::size_t> viewpoints_offered, viewpoints_scored;
   // Set when the search reached candidate routing.
   std::optional<CandidateRefusals> refusals;
 };
 class LocalPlanner {
  public:
-  // Sensor argument retained for existing callers; local planning does not score gain.
   LocalPlanner(const MapInterface&, const GroundLayer&, CertificationCache&,
-               const PlanningParams&, const RobotParams&, const SensorParams&);
+               const PlanningParams&, const RobotParams&);
   LocalPlanResult plan(const LocalPlanInputs&, const MapChange&);
   // Driver withdraws map/ground/cache changes before this check. No pending
   // admission is reusable, even if the old path carries a dependency box.

@@ -778,7 +778,6 @@ class PlannerNode : public rclcpp::Node {
   mgg::PlanningParams planning_params_;
   mgg::GridGraphParams grid_params_;
   mgg::BoundedSpaceParams global_space_;
-  std::vector<mgg::BoundedSpaceParams> no_gain_zones_;
   std::unordered_map<std::string, mgg::SensorParams> sensors_;
 
   /// Serialises everything that touches the map or the graphs.

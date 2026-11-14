@@ -250,7 +250,6 @@ class PlannerNodeTestPeer {
     node.robot_params_.size = Eigen::Vector3d(1.344, 0.778, 1.22);
     node.robot_params_.size_extension = Eigen::Vector3d(0.05, 0.05, 0.05);
     node.robot_params_.size_extension_min.setZero();
-    node.robot_params_.safety_extension.setZero();
     node.robot_params_.bound_mode = mgg::BoundModeType::kExtendedBound;
     node.robot_params_.center_offset.setZero();
     node.robot_params_.physical_size = Eigen::Vector3d(1.023, .778, .660);
@@ -275,7 +274,6 @@ class PlannerNodeTestPeer {
     p.max_footprint_step = 0.10;
     p.path_clearance_margin = 0.6;
     p.path_interpolation_distance = 0.25;
-    p.traverse_length_max = 20.0;
     node.allow_unknown_lattice_body_ = true;
     node.hanging_root_edge_length_max_ = 1.0;
     node.grid_params_.min_val = Eigen::Vector3d(-6.0, -6.0, -0.2);

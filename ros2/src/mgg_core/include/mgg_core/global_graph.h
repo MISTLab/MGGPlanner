@@ -506,7 +506,7 @@ FrontierAdditionReport addFrontiers(GraphManager& global_graph,
                                     double update_radius = 3.0);
 
 /// Distance discount of a global frontier's gain (rrg.cpp:5798
-/// kGDistancePenalty). Gentler than the local path_length_penalty on purpose:
+/// kGDistancePenalty). Gentle on purpose:
 /// the global planner runs when nothing nearby is worth it, so it should not
 /// throw away a large frontier for being far.
 inline constexpr double kGlobalDistancePenalty = 0.05;

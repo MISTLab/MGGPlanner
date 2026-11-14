@@ -935,7 +935,6 @@ mgg::GainContext PlannerNode::makeGainContext() {
   ctx.planning = &planning_params_;
   ctx.robot = &robot_params_;
   ctx.global_space = &global_space_;
-  ctx.no_gain_zones = no_gain_zones_.empty() ? nullptr : &no_gain_zones_;
   ctx.sensors = &sensors_;
   return ctx;
 }

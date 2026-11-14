@@ -38,8 +38,6 @@ class SensorParams {
   SensorType type = SensorType::kLidar;
   CameraType camera_type = CameraType::kFixed;
 
-  /// Minimum range for map annotation (zoom camera only).
-  double min_range = 0.0;
   /// Real sensor range, including FOV/body policy. Ground gain can use a
   /// shorter private model via PlanningParams::ground_gain_max_range.
   double max_range = 5.0;

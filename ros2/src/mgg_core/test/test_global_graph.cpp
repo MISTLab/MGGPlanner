@@ -159,7 +159,6 @@ struct Roadmap {
     robot.size = Eigen::Vector3d(0.4, 0.4, 0.4);
     robot.size_extension.setZero();
     robot.size_extension_min.setZero();
-    robot.safety_extension.setZero();
     planning.rr_mode = mgg::RRModeType::kGraph;
     planning.edge_length_min = 0.1;
     planning.edge_length_max = 2.0;
@@ -2076,7 +2075,6 @@ struct TrajectoryScene {
     robot.size = Eigen::Vector3d(1.023, 0.778, 0.4);
     robot.size_extension.setZero();
     robot.size_extension_min.setZero();
-    robot.safety_extension.setZero();
     ctx.map = &map;
     ctx.planning = &planning;
     ctx.robot = &robot;

@@ -670,10 +670,6 @@ struct Replay {
           {"callback_types_inclusive", types},
           {"scan_decode_transform_calls", measured_decode.calls}};
     }
-    if (result.viewpoints_offered && result.viewpoints_scored) {
-      row["viewpoints_offered"] = *result.viewpoints_offered;
-      row["viewpoints_scored"] = *result.viewpoints_scored;
-    }
     if (result.refusals)
       row["candidate_refusals"] = {{"unrouted", result.refusals->unrouted},
                                    {"too_short", result.refusals->too_short},
