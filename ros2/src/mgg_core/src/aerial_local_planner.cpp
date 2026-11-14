@@ -34,23 +34,33 @@ AerialLocalPlanner::AerialLocalPlanner(const MapInterface& map,
 
 bool AerialLocalPlanner::bodyClear(const Eigen::Vector3d& p,
                                    const Eigen::Vector3d& first) const {
-  const auto status = map_.getBoxStatus(p, body_, true);
-  if (status != VoxelStatus::kUnknown) return status == VoxelStatus::kFree;
+  if (map_.getBoxStatus(p, body_, true) == VoxelStatus::kFree) return true;
   const double res = map_.getResolution();
   if ((p - first).norm() > kBlindRadiusM + body_.norm() / 2 + res) return false;
-  // Unknown is excused only in the blind ball round the path's first pose:
-  // every voxel the closed box touches, as getBoxStatus counts them.
-  Eigen::Array3i low, high;
-  for (int a = 0; a < 3; ++a) {
-    low[a] = static_cast<int>(std::floor((p[a] - body_[a] / 2) / res - 1e-9));
-    high[a] = static_cast<int>(std::floor((p[a] + body_[a] / 2) / res + 1e-9));
-  }
+  // Excused round the path's first pose only. Unknown voxels in its blind
+  // ball. And the occupied voxels the body there already touches, wherever
+  // the body is no nearer to them: the drone is there (a path flown a
+  // voxel wide of its line, a wall mapped a voxel thicker), and may leave.
+  // Every voxel the closed box touches, as getBoxStatus counts them.
+  const auto reach = [&](const Eigen::Vector3d& at, Eigen::Array3i& low, Eigen::Array3i& high) {
+    for (int a = 0; a < 3; ++a) {
+      low[a] = static_cast<int>(std::floor((at[a] - body_[a] / 2) / res - 1e-9));
+      high[a] = static_cast<int>(std::floor((at[a] + body_[a] / 2) / res + 1e-9));
+    }
+  };
+  Eigen::Array3i low, high, first_low, first_high;
+  reach(p, low, high);
+  reach(first, first_low, first_high);
   for (int x = low.x(); x <= high.x(); ++x)
     for (int y = low.y(); y <= high.y(); ++y)
       for (int z = low.z(); z <= high.z(); ++z) {
-        const Eigen::Vector3d centre = (Eigen::Vector3d(x, y, z).array() + 0.5) * res;
+        const Eigen::Array3i key(x, y, z);
+        const Eigen::Vector3d centre = (key.cast<double>().matrix().array() + 0.5) * res;
         const auto voxel = map_.getVoxelStatus(centre);
-        if (voxel == VoxelStatus::kOccupied) return false;
+        if (voxel == VoxelStatus::kOccupied &&
+            ((key < first_low).any() || (key > first_high).any() ||
+             (centre - p).norm() < (centre - first).norm() - 1e-9))
+          return false;
         if (voxel == VoxelStatus::kUnknown && (centre - first).norm() > kBlindRadiusM)
           return false;
       }

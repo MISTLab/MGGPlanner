@@ -1333,3 +1333,27 @@ TEST(LocalPlanningCoreAerial, NeverRefusesItsOwnSearch) {
   EXPECT_EQ(refused, 0);
   EXPECT_GT(planned, 30);
 }
+
+TEST(LocalPlanningCoreAerial, LeavesAWallItsBodyTouchesAndGoesNoNearerToIt) {
+  // Flown a voxel wide of its path, the drone hovers with its body in the
+  // wall's occupied voxels (the wall at y 2.5, its voxels from 2.4; the
+  // body to 2.45). Every step from there swept through its own start and
+  // was refused: it hung there for the rest of a Return Home (SubT fleet
+  // run, 2026-11-14).
+  DroneTunnel tunnel;
+  tunnel.scene.solids.pop_back();
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 2.15, 1.5, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  // Away from the wall: a path.
+  ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(4, 0, 1.5))).accepted);
+  const auto away = core.plan(soon());
+  ASSERT_TRUE(away.path) << away.reason;
+  for (const auto& p : away.path->poses) EXPECT_LE(p.y(), pose.y() + 1e-9);
+  EXPECT_LT(away.path->poses.back().y(), 1.0);
+  // Into the wall: no step, the voxels it touches are no way through.
+  ASSERT_TRUE(core.setMode(follow("t", "r", Eigen::Vector3d(0, 4, 1.5))).accepted);
+  const auto into = core.plan(soon());
+  EXPECT_FALSE(into.path);
+}
