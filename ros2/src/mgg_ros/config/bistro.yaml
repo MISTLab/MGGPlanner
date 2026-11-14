@@ -1,4 +1,6 @@
-# MGG planner for four foot-bots exploring the Bistro street.
+# MGG planner for four foot-bots exploring the Bistro street, and the base
+# parameters SwarmDeck gives every simulated planner (its
+# deploy/mgg/fleet.launch.py loads this file and overrides it per platform).
 #
 # Derived from argos_footbot.yaml, the small-arena config, by scaling the
 # things that describe the site and leaving alone the things that describe the

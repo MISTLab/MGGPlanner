@@ -32,7 +32,7 @@ using mgg::VoxelStatus;
 
 constexpr double kResolution = 0.2;
 
-/// The simulated VLP16 of mgg_argos/config/bistro.yaml: 360 x 45 degrees at
+/// The simulated VLP16 of mgg_ros/config/bistro.yaml: 360 x 45 degrees at
 /// 5 degrees, 20 m.
 struct GainSetup {
   explicit GainSetup(mgg::MapInterface& map) {

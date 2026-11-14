@@ -12,18 +12,19 @@
   <arg name="launch_prefix" default=""/> <!-- gdb -ex run //args -->
   <arg name="run_name" default="run1"/>
   <arg name="planner" default="mgg"/>
+  <arg name="bag_dir" default="$(env HOME)/ICRA_2025_mgg_planner/robot_bags"/>
 
   <param name="use_sim_time" value="$(arg use_sim_time)"/>
 
-<node pkg="rosbag" type="play" name="playerop" output="screen" args="--clock -r 40 /home/vivek/ICRA_2025_mgg_planner/robot_bags/optimus/$(arg planner)/$(arg run_name).bag /mggplanner_node/surface_pointcloud:=/optimus_pt
+<node pkg="rosbag" type="play" name="playerop" output="screen" args="--clock -r 40 $(arg bag_dir)/optimus/$(arg planner)/$(arg run_name).bag /mggplanner_node/surface_pointcloud:=/optimus_pt
                                                                   /lvi_sam/lidar/mapping/odometry:=/optimus_odom"/>
 
 
-<node pkg="rosbag" type="play" name="playerb1" output="screen" args="-r 40 /home/vivek/ICRA_2025_mgg_planner/robot_bags/b1/$(arg planner)/$(arg run_name).bag /mggplanner_node/surface_pointcloud:=/b1_pt
+<node pkg="rosbag" type="play" name="playerb1" output="screen" args="-r 40 $(arg bag_dir)/b1/$(arg planner)/$(arg run_name).bag /mggplanner_node/surface_pointcloud:=/b1_pt
                                                                   /lvi_sam/lidar/mapping/odometry:=/b1_odom"/>
 
 
-<node pkg="rosbag" type="play" name="playerb2" output="screen" args="-r 40 /home/vivek/ICRA_2025_mgg_planner/robot_bags/b2/$(arg planner)/$(arg run_name).bag /mggplanner_node/surface_pointcloud:=/b2_pt
+<node pkg="rosbag" type="play" name="playerb2" output="screen" args="-r 40 $(arg bag_dir)/b2/$(arg planner)/$(arg run_name).bag /mggplanner_node/surface_pointcloud:=/b2_pt
                                                                   /lvi_sam/lidar/mapping/odometry:=/b2_odom"/>
 
 <node pkg="rviz" type="rviz" name="mggplanner_ui" output="screen" args="-d $(find mggplanner)/config/rviz/robot_bag.rviz"/>

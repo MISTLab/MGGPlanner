@@ -120,7 +120,7 @@ rm -f "$IPC"/argos.sock "$IPC"/ros.log "$IPC"/argos.log
 # The socket path has to agree on both sides, and neither the config nor the
 # experiment file can know where this script decided to put it.
 if [[ $BISTRO -eq 1 ]]; then
-  CONFIG="$REPO/ros2/src/mgg_argos/config/bistro.yaml"
+  CONFIG="$REPO/ros2/src/mgg_ros/config/bistro.yaml"
   LAUNCH="swarm.launch.py"
   ROBOTS=(r0 r1 r2 r3)
   # Generated rather than shipped: the experiment inlines 4346 collision boxes
