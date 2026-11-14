@@ -1,0 +1,47 @@
+# Known gaps
+
+Open behaviour items in `ros2/src`, recorded at the tidy-up of 2026-11-14
+(no behaviour changed then). Each needs a trial before it is merged. Paths are
+relative to `ros2/src`; the source carries a `Known gap:` comment where the
+item lives in one place.
+
+## Ground: refusals and stalls
+
+| # | Gap | Where | Simplest remedy |
+|---|---|---|---|
+| 1 | Ground is judged from rock tops, giving false step and drop refusals among rocks. | `mgg_core/src/ground_layer.cpp` | Merge branch `refusal-fix` (a90a365): judge from ground the flood stepped onto. |
+| 2 | The lattice routes with no drop margin, but certification refuses within 0.6 m of a drop, so a route along a lip is refused instead of avoided. | `mgg_core/src/local_planner.cpp:290`, `kDropMarginM` in `mgg_core/include/mgg_core/local_planner.h:223` | Give the lattice search the same margin. |
+| 3 | Roaming reports `no_gain` even when candidates existed and were all refused; the global planner reads that as explored ground. | `mgg_core/src/local_planner.cpp:1041`, read in `mgg_ros/src/planner_guidance.cpp:65` | Report a separate cause (`candidates_refused`) and decide whether it hands over to a global target. |
+| 4 | A robot with room to turn but no certified turn (nose over a drop) stands still. | `mgg_core/src/local_planner.cpp:999`; test `OverADropOnlyBackingOffIsCertified` | Let that stall hand over to a global target or end as done. |
+| 5 | With no target held and no `no_gain` report, the robot waits on "waiting for reachable coverage work" with `complete=false` for ever. | `mgg_ros/src/planner_guidance.cpp:153-158` | Every blocked cause either hands over or completes after a bounded wait. |
+| 6 | One cell clear of rock (`clearrule`, fd70125) or backing off tipped ground (`tiprule-wip`, 03b5d2f): neither is merged. | branches | Trial both on SubT, keep one. |
+| 7 | Speed limits are not planned: a path carries none, and `speed_cap_mps` is only the stopping-distance cap. | `mgg_core/src/local_planner.cpp:524` | Add a per-pose limit to `LocalPath` if narrow passages need it. |
+
+## Ground: targets
+
+| # | Gap | Where | Simplest remedy |
+|---|---|---|---|
+| 8 | The trail route joins the goal at the trail point nearest in a straight line, so the last leg can be across a wall. | `mgg_ros/src/planner_coverage_attempts.cpp:382` | Join over seen floor instead. |
+| 9 | The trail has no heights, so the robot's own height stands in for a target's level. | `mgg_ros/src/planner_coverage.cpp:244` | Store z with each trail point. |
+| 10 | A frontier part's target is its middle column in storage order, which can lie off the frontier. | `mgg_map_octomap/src/native_coverage.cpp:228` | Use the member nearest the centroid. |
+| 11 | Roaming gain is a 2D count of rays on the ground grid; overhead structure can hide or fake it. | `mgg_core/src/local_planner.cpp:827` | 3D voxel rays, only if a trial shows the fault. |
+| 12 | Until coverage evidence arrives, ground guidance falls back to the frontier tour over the lattice graph (`buildLocalGraph`, `refreshTour`); the `build` service and the tests `GroundRoomAndCorridorPlanTiming`, `V2OffsetGuidance*` and `test_exploration_replay` keep it alive. | `mgg_ros/src/planner_guidance.cpp:159-185`, `mgg_ros/src/planner_node.cpp:4283` | Wait for coverage evidence instead; then delete the tour with the parameters and tests only it uses. |
+
+## Drone
+
+| # | Gap | Where | Simplest remedy |
+|---|---|---|---|
+| 13 | An unseen obstacle within the 0.8 m blind ball round a drone's first pose is not refused. | `mgg_core/include/mgg_core/aerial_local_planner.h:20` | An up/down depth view. |
+| 14 | A drone with no coverage evidence also falls back to the frontier tour. | `mgg_ros/src/drone_plan_request.cpp:178-183` | Remove with item 12. |
+| 15 | The battery reach cap on tour costs is skipped for aerial robots, so the flight reach a drone is given (`flight_reach_m_`) bounds only its fleet bid. | `mgg_ros/src/planner_node.cpp:1399,1749` | Decide where reach is enforced (selector goal or the adapter) and delete the other. |
+
+## Configuration and packaging
+
+| # | Gap | Where | Simplest remedy |
+|---|---|---|---|
+| 16 | The local planner node loads and validates `SensorParams`, and warns "local gain is unavailable" without it, though nothing reads the sensor. | `mgg_ros/src/local_planner_node.cpp:114-123`, `LocalPlanningParams::sensor` in `mgg_ros/include/mgg_ros/local_planning_core.h` | Delete the member and the load (a config without sensors then starts silently). |
+| 17 | `PlanningParams.num_loops_cutoff` is set and never read; the exploration replay accepts it as a recorded key. | `mgg_core/include/mgg_core/params.h`, `mgg_map_octomap/test/exploration_replay.cpp:316` | Drop it with the replay's legacy keys (item 12). |
+| 18 | `mgg_argos` (bridge, plugins, launches, three configs) does not run with the persistent MOLA map and SwarmDeck does not use it; colcon still builds it and `tools/run_argos_demo.sh` loads it. | `mgg_argos/`, `tools/`, `ROS2_PORT_PLAN.md` | Delete the package and its tools, or connect a MOLA producer. |
+| 19 | SwarmDeck still sets parameters this planner no longer has (harmless: undeclared overrides are ignored). | SwarmDeck `deploy/mgg/config/hardware.yaml`, `fleet.launch.py` (`v_homing_max`, `yaw_rate_max`), `robot.launch.py` and `hardware.launch.py` (`robot_height`) | Delete them there with their test expectations. |
+| 20 | `PlanObjective.DEPARTURE_FIRST` is reserved and never answered. | `mgg_msgs/srv/PlanObjective.srv` | Remove the value and SwarmDeck's handling when the wire next changes. |
+| 21 | Two upstream TODOs remain. | `mgg_core/src/graph_manager.cpp:83`, `mgg_core/src/global_graph.cpp:131` | Resolve or delete with the tour (item 12). |
