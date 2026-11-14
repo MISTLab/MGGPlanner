@@ -2,6 +2,8 @@
 
 The exploration planner builds on top of exsisting planners to enable merging global planning graphs among multiple robots and increases the planning speed by employing grid based local exploration planning.
 
+This repository holds two trees. The top-level packages are the original ROS 1 (Noetic, catkin) planner of the paper. `ros2/src` is the ROS 2 (Jazzy, colcon) planner that is developed and deployed now; see [ROS 2](#ros-2-ros2src).
+
 ![swag](docs/img/Mars_Yard.png)
 
 Local exploration planning graph
@@ -12,8 +14,8 @@ Global graph built during exploration planning
 
 ![Mars_Yard_deployment](docs/img/mgg_global.gif)
 
-## Installation
-These instructions assume that ROS desktop-full of the appropriate ROS distro is installed.
+## ROS 1 installation
+These instructions are for the top-level ROS 1 packages and assume that ROS desktop-full of the appropriate ROS distro is installed.
 
 Install necessary libraries:
 
@@ -54,7 +56,7 @@ catkin config -DCMAKE_BUILD_TYPE=Release
 catkin build
 ```
 
-## Running MGG Planner Simulations 
+## Running the ROS 1 simulations
 
 ### Single Robot Simualation
 
@@ -74,9 +76,42 @@ roslaunch mggplanner 3smb_sim_mgg.launch
 ```
 In Ubuntu 18.04 with ROS Melodic, the gazebo node might crash when running the ground robot simulation. In this case set the `gpu` parameter to false [here](https://github.com/ntnu-arl/smb_simulator/blob/6ed9d738ffd045d666311a8ba266570f58dca438/smb_description/urdf/sensor_head.urdf.xacro#L20).
 
-## ROS 2 port: exploration gain
+## ROS 2 (`ros2/src`)
 
-In the ROS 2 port (`ros2/src`), a viewpoint's gain counts the unknown voxels its sensor could reveal from there (`mgg_core/src/gain.cpp`):
+Packages:
+
+| Package | What it is |
+|---|---|
+| `mgg_core` | The planner without ROS: ground layer and local planner, aerial local planner, global graph, coverage, tours and fleet auction. |
+| `mgg_map_octomap` | The maps `mgg_core` plans on (MOLA persistent products, the rolling local voxel window) and the drone viewpoint selector. |
+| `mgg_msgs` | Messages and services. |
+| `mgg_ros` | The nodes: `mggplanner_node` (global planner), `mgg_local_planner_node` (local planner), `mgg_local_replay` (replays a recorded session through the local planner). |
+| `mgg_pci` | Planner control interface: asks the planner for paths and publishes them for a follower. |
+| `mgg_kdtree` | Vendored kd-tree. |
+| `mgg_argos` | Standalone ARGoS bridge and experiments (not used by SwarmDeck; see `ROS2_PORT_PLAN.md`, "Persistent-map migration follow-ups"). |
+
+Build and test (ROS 2 Jazzy):
+
+```bash
+cd ros2
+source /opt/ros/jazzy/setup.bash
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+colcon test && colcon test-result --verbose
+```
+
+A deployment that only runs the planner builds `--packages-up-to mgg_ros mgg_pci` with `-DBUILD_TESTING=OFF`.
+
+How a robot explores:
+
+- **Ground robot.** `mggplanner_node` chooses a target on the fleet's coverage evidence and publishes it with a coarse route as `GlobalGuidance`. `mgg_local_planner_node` plans every 0.5 s on its own rolling lidar window, certifies each path against tilt, step, drop and unobserved-ground limits, and publishes it as `LocalPath` for a path-tracking controller. Without a target it roams to where its rays see unexplored ground. Until coverage evidence arrives, the global planner falls back to the frontier tour over its lattice graph.
+- **Drone.** `mggplanner_node` runs the viewpoint selector on a rolling 3D window and answers each plan request with its committed viewpoint; when the selector has none, it routes to the coverage target over the global graph and flown trail. The aerial local planner certifies the flight through known-free space.
+- **Navigate and Return Home.** `PlanObjective` routes over the global graph; Return Home can also retrace the robot's own trail.
+
+Open behaviour items are listed in [`ros2/KNOWN_GAPS.md`](ros2/KNOWN_GAPS.md).
+
+### Frontier gain
+
+The frontier tour (the fallback above, and the `build` service) scores lattice vertices by volumetric gain. A viewpoint's gain counts the unknown voxels its sensor could reveal from there (`mgg_core/src/gain.cpp`):
 
 - Each voxel counts once per viewpoint, however many rays cross it.
 - For a ground robot, rays start at its sensor, `SensorParams.<name>.mount_height` over the ground under the vertex and `center_offset`'s x and y from the body centre (0 casts from the vertex). Only voxels up to the local floor plus `RobotParams.size.z` plus `PlanningParams.ground_frontier_height_margin` (default 0.5 m) contribute to gain. Unknown upper walls and ceilings cannot hold a ground robot in an explored room. The sensor still casts from its mount, including above this band.

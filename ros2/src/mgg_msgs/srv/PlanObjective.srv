@@ -3,8 +3,7 @@
 # caller's home in the planning frame, and ends exactly there; only when
 # `goal` is not finite does it route to the initial anchor. The response
 # carries the whole route, shortcut where the map already vouches for the
-# straight line, or a reason it could not be produced. DEPARTURE_FIRST carries
-# only a validated departure leg; request the objective again after it. Identity fields
+# straight line, or a reason it could not be produced. Identity fields
 # echo the map the route was planned on so the caller can tell a route from
 # a superseded map apart from one it can execute.
 uint8 NAVIGATE=1
@@ -23,8 +22,8 @@ uint8 UNREACHABLE=1
 uint8 STALE_REVISION=2
 uint8 UNSUPPORTED_OBJECTIVE=3
 uint8 BLOCKED=4
-# Validated departure leg to turn room, NOT objective completion. Execute this
-# leg with reversing allowed, then request the same objective again.
+# Reserved: the planner no longer answers it (a robot with no room to turn
+# backs out under its local planner). The value stays so the wire is unchanged.
 uint8 DEPARTURE_FIRST=5
 # Certified aerial RETURN_HOME prefix. Re-request the same objective after
 # reaching this leg; this is not final arrival and is not a refuge departure.

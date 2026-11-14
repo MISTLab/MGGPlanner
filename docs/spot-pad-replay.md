@@ -4,7 +4,7 @@ The drone-r2 replay does **not** confirm that the pad disc removed an otherwise 
 
 ## Evidence
 
-Read-only input: tuf `~/swarmdeck-ws/drone-scout/sessions/sim-trials/drone-r2/peer_maps-44c15021-f197-4832-b1dd-6727ebdc1710.tgz`, robot_3's `planning/mola` product. Only the needed source/index, native grids and fleet snapshot were copied to tmpfs. The replay source, command and output are in `/tmp/swarmdeck-lanes/mgg-aerial-fleet/replay/`.
+Read-only input: the `drone-r2` simulation trial's peer map archive `peer_maps-44c15021-f197-4832-b1dd-6727ebdc1710.tgz`, robot_3's `planning/mola` product. Only the needed source/index, native grids and fleet snapshot were used. The archive and the replay's source, command and output were on the trial machine and are not part of this repository; the hashes below identify the inputs.
 
 - Replayed native grid revision 18, SHA-256 `b5674cf64d653a162a5408ec6adc02921dea556b43704ac5a21d28ac18e3ac1b`, source stamp sim 196.4 s, resolution 0.2 m.
 - The saved 0180, 0240 and 0300 source snapshots have identical SHA-256 `98c5999d9a1c4312c2ee7c087a59a33e59a0e9bbacee912c60b6164de95e0402` and name this same product. This is a replay of the stationary failure within the requested sim 170–300 interval, not a reconstruction of every historical map. The archive also retains revision 17 (source stamp 186 s); its matching historical source/authority is not available in these snapshots. No exact sim-170 map replay is claimed.

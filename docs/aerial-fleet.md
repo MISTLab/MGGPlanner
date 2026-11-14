@@ -1,5 +1,30 @@
 # Aerial fleet targets
 
+## How a drone gets its target now
+
+Every aerial planner answers a plan request in this order
+(`mgg_ros/src/drone_plan_request.cpp`):
+
+1. The viewpoint selector's committed viewpoint in its rolling 3D window,
+   preferring viewpoints no robot has been near and floor the fleet has not
+   explored.
+2. When the selector has none: a route over the global graph and flown trail
+   to the coverage target, or, without coverage evidence, to the frontier
+   tour's target. At most 20 m of it is handed over, cut at the last turn
+   that is an admissible endpoint.
+
+The aerial local planner (`mgg_core/aerial_local_planner.h`) certifies the
+flight through known-free space.
+
+The next two paragraphs (lifted peer frontiers, tour valuation) describe the
+frontier tour of step 2 without coverage evidence. The battery reach cap on
+tour costs they mention is not applied to a drone (`planner_node.cpp`,
+`capTourCostsByReach` is skipped for aerial robots); see
+`ros2/KNOWN_GAPS.md`. The later sections (obstacles, home, occupied-root
+departure, scouting exclusions) apply to both steps.
+
+## Peer frontiers and tour valuation (frontier tour only)
+
 Ground roadmap messages carry ground heights, not aerial body centres. A rendezvous at that height fails the aerial observed-free body sweep. An aerial receiver therefore keeps peer snapshots as frontier evidence, rather than importing their edges.
 
 `aerial_frontier_height_m` (default 1.3 m) lifts a peer frontier above its transformed ground height, clamped to `aerial_min_height_m` (0.8) and `aerial_max_height_m` (2.5). Set these to the drone's configured height band. These are candidate targets only: a strict static aerial sweep must join each to the receiver's own roadmap within 5 m. Unknown space refuses the target. At most 64 highest-gain, spatially separated admitted targets have query endpoint slots. The slots are revalidated against the current snapshot, transform and map on each query; explored/withdrawn evidence disappears. Only a change to the accepted targets (identity, owner, position, gain or attachment) replaces the slot links and advances the graph revision. Unchanged revalidation leaves caches and ongoing routes intact. They are never nearest-neighbour rendezvous, never scored as own frontiers, and never broadcast. Their edges are receiver-validated, never ground edges.

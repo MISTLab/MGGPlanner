@@ -8,6 +8,14 @@ alignment from Swarm-SLAM.
 The emphasis is *packaging*, not a faithful port. Everything that exists only
 to serve the original Gazebo/SMB demo is dropped.
 
+**Status (2026-11).** This is the plan the port was made from, kept as a
+record. The port itself is finished: `mgg_core`, `mgg_map_octomap`,
+`mgg_msgs`, `mgg_ros` and `mgg_pci` build and run under ROS 2 Jazzy and are
+what SwarmDeck deploys. The planner has since grown past this plan (rolling
+local planner, coverage targets, drone viewpoint selector); `README.md`
+describes what runs now, and `ros2/KNOWN_GAPS.md` lists the open items.
+Section 9 gives the status of each phase.
+
 ---
 
 ## 1. What is actually being kept
@@ -301,7 +309,13 @@ would set the grid resolution to zero, and `buildGridGraphExapnd` returns
 builder moves into `mgg_core` it should take a properly named `resolution`
 field instead of overloading a bounds parameter.
 
-### 4.4 Two defects found while porting path selection (open)
+### 4.4 Two defects found while porting path selection (resolved)
+
+Neither is in `ros2/src` any more. The direction penalty
+(`computeDistanceBetweenTrajectoryAndDirection`) went with the lattice path
+selection it scored; local paths come from the rolling local planner. The
+inclination table is the sparse `EdgeInclinations`
+(`mgg_core/path_selection.h`). The text below is the original finding.
 
 **The direction penalty compares against a degenerate reference.**
 `Trajectory::computeDistanceBetweenTrajectoryAndDirection` builds its
@@ -334,9 +348,8 @@ a representative run produced about 11,000 edges against 64 million slots. A
 map keyed by the vertex pair, or an inclination stored on the edge, replaces
 it at a fraction of the cost.
 
-**Decisions needed:** whether to correct the `n`/`i` defect, accepting that
-path selection changes, and whether to replace the inclination matrix (very
-likely yes, but it changes `evaluateGraph`'s shape).
+**Decisions taken:** the direction penalty was removed, not corrected; the
+inclination matrix was replaced by the sparse map.
 
 ---
 
@@ -422,7 +435,7 @@ branch), then revert `rrg.h`'s 3 declarations and `rrg.cpp:15` to
 `MapManager*`. Pure deletion; proves section 4 empirically; worth doing to the
 original codebase regardless.
 
-**Phase 2 [STARTED]: `mgg_core` extraction (1.5 to 2.5 weeks).** Move the algorithm into
+**Phase 2 [DONE]: `mgg_core` extraction (1.5 to 2.5 weeks).** Move the algorithm into
 a ROS-free library. Abstract logging, timing, and the graph-exchange type.
 Convert `params.cpp` to plain structs. **Add unit tests against synthetic
 maps** (this is the packaging deliverable: the core becomes testable without
@@ -449,7 +462,7 @@ by re-running the `rosidl_adapter` check to 43/43.
 native MOLA grids delivered through mapping snapshots. Validate against the phase 0
 baseline before building on it.
 
-**Phase 5: `mgg_ros` + `mgg_pci` (2 to 3 weeks).** The rclcpp node, service
+**Phase 5 [DONE, without the full RViz markers]: `mgg_ros` + `mgg_pci` (2 to 3 weeks).** The rclcpp node, service
 surface, TF, parameters, executor design, and RViz markers
 (`mggplanner_rviz.cpp` is 2,632 lines of mechanical marker code; deprioritize
 within the phase). Write a minimal `mgg_pci` rather than porting
@@ -560,18 +573,20 @@ Phases 3, 4, and 6 are largely independent of 2 and 5 and can be parallelized.
 
 ## 9. Status
 
-Phases 0 through 6 are complete and verified in Docker, bar the compose file
-and Bistro (below). A foot-bot explores
-under planner control end to end, with ARGoS on the host and the planner in a
-container sharing a Unix socket.
+Phases 0 through 6 are complete, bar the items below. Phases 2 and 5 were
+finished after this plan was written: `mgg_core` holds the planner and its
+unit tests, and `mgg_ros` and `mgg_pci` are the nodes SwarmDeck runs.
 
-Outstanding within finished phases: the gain-ordering question in 4.1, and
-full RViz markers (`mggplanner_rviz.cpp` is 2,632 lines of mechanical marker
-code, deliberately deprioritised).
+Outstanding within finished phases:
 
-Next: phase 7, three foot-bots with static offsets, which needs only the
-experiment file and per-robot namespacing - the bridge already keys everything
-by robot id and the protocol carries a robot list.
+- Full RViz markers (`mggplanner_rviz.cpp` is 2,632 lines of mechanical
+  marker code, deliberately deprioritised).
+- The standalone ARGoS launches of phase 6 do not run with the persistent
+  MOLA map (see "Persistent-map migration follow-ups" below). SwarmDeck
+  drives ARGoS through its own bridge instead.
+
+Phases 7 and 8 (multi-robot offsets, Swarm-SLAM) were not done here as
+planned: SwarmDeck supplies the inter-robot transforms and the shared map.
 
 ## 10. Recommended first move
 
