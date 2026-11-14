@@ -24,6 +24,64 @@ struct CoverageSkeletonTestPeer {
   static void visited(PlannerNode& node, std::vector<Eigen::Vector2d> trail) {
     node.coverage_visited_ = std::move(trail);
   }
+  static void robotId(PlannerNode& node, unsigned id) { node.planning_params_.robot_id = id; }
+  static auto others(const PlannerNode& node) { return node.coverageVisited(); }
+  static auto intents(const PlannerNode& node) { return node.peerIntents(); }
+  static void pathEnd(PlannerNode& node, const Eigen::Vector3d& point) {
+    node.noteCoveragePathEnd(point);
+  }
+  // A peer's snapshot as it arrives over the mesh, under the map's own
+  // evidence whatever a test has installed since.
+  static void hear(PlannerNode& node, const nlohmann::json& snapshot) {
+    const auto installed = node.coverage_evidence_;
+    node.coverage_evidence_ = node.mola_map_->coverageEvidence();
+    auto message = std::make_shared<std_msgs::msg::String>();
+    message->data = snapshot.dump();
+    node.onCoveragePeerState(message);
+    node.coverage_evidence_ = installed;
+  }
+  static nlohmann::json peer(PlannerNode& node, int id, int type,
+      const std::vector<Eigen::Vector2d>& trail, const std::optional<Eigen::Vector2d>& position,
+      const std::optional<Eigen::Vector2d>& heading = std::nullopt) {
+    static std::uint64_t sequence = 0;
+    using Json = nlohmann::json;
+    Json snapshot{{"version", 1}, {"source_robot", id}, {"robot_type", type}, {"boot", 1},
+        {"sequence", ++sequence},
+        {"deployment_frame", node.coverage_->revision().deployment_frame},
+        {"offers", Json::array()}, {"results", Json::array()}, {"cells", Json::array()},
+        {"component_id", "peer"}, {"geometry_revision", "peer"},
+        {"evidence", {{"map_epoch", 1}, {"map_revision", 1},
+                      {"solution_order", Json::array({1, 1})}, {"solution_origin", 1}}},
+        {"trail", Json::array()}};
+    for (const auto& point : trail) snapshot["trail"].push_back(Json::array({point.x(), point.y()}));
+    if (position) snapshot["position"] = Json::array({position->x(), position->y()});
+    if (heading) snapshot["heading"] = Json::array({heading->x(), heading->y()});
+    hear(node, snapshot);
+    return snapshot;
+  }
+  // The snapshot this robot sends the others, as published (and latched).
+  static nlohmann::json sent(const std::shared_ptr<PlannerNode>& node) {
+    using namespace std::chrono_literals;
+    const auto installed = node->coverage_evidence_;
+    node->coverage_evidence_ = node->mola_map_->coverageEvidence();
+    node->publishCoverageAttempts();
+    node->coverage_evidence_ = installed;
+    auto listener = std::make_shared<rclcpp::Node>("coverage_listener");
+    nlohmann::json heard;
+    auto subscription = listener->create_subscription<std_msgs::msg::String>(
+        "coverage_attempts", rclcpp::QoS(1).reliable().transient_local(),
+        [&](std_msgs::msg::String::ConstSharedPtr message) {
+          heard = nlohmann::json::parse(message->data);
+        });
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(listener);
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (heard.is_null() && std::chrono::steady_clock::now() < until) {
+      executor.spin_some();
+      std::this_thread::sleep_for(1ms);
+    }
+    return heard;
+  }
   static bool trailRoute(const PlannerNode& node, const Eigen::Vector3d& goal,
                          std::vector<geometry_msgs::msg::Point>& route) {
     return node.coverageTrailRoute(goal, route);
@@ -1182,6 +1240,111 @@ TEST_F(PlannerCoverageSkeleton, GroundArrivalFilterDoesNotChangeAerialRepresenta
   const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(again);
   EXPECT_EQ(first->position, again->position);
+}
+}  // namespace mgg_ros
+
+// What exploring robots tell each other, and what each does with it.
+namespace mgg_ros {
+namespace {
+bool among(const std::vector<geometry_msgs::msg::Point>& points, double x, double y) {
+  return std::any_of(points.begin(), points.end(), [&](const auto& point) {
+    return std::hypot(point.x - x, point.y - y) < 1e-6;
+  });
+}
+// A ground robot at a junction: its trail along x to (10, 0), a branch's
+// frontier 8 m up it and another's 9 m down the other.
+const Eigen::Vector3d kUp(10, 8, .4), kDown(10, -9, .4);
+void atJunction(SkeletonRig& rig, unsigned id) {
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::robotId(*rig.node, id);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {kUp, kDown}, Eigen::Vector3d(10, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {8, 0}, {10, 0}});
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+}
+}  // namespace
+
+TEST_F(PlannerCoverageSkeleton, AGroundRobotSendsWhereItIsAndItsHeadingPoint) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  std::vector<geometry_msgs::msg::Point> route;
+  // Roaming: the end of its latest path, for kPeerIntentS.
+  CoverageSkeletonTestPeer::pathEnd(*rig.node, Eigen::Vector3d(10, 4, .3));
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, false);
+  auto sent = CoverageSkeletonTestPeer::sent(rig.node);
+  ASSERT_FALSE(sent.is_null());
+  EXPECT_EQ(sent.value("position", nlohmann::json()), nlohmann::json::parse("[10.0,0.0]"));
+  EXPECT_EQ(sent.value("heading", nlohmann::json()), nlohmann::json::parse("[10.0,4.0]"));
+  // With no path since: where it stands.
+  CoverageSkeletonTestPeer::at(*rig.node, 106);
+  sent = CoverageSkeletonTestPeer::sent(rig.node);
+  EXPECT_EQ(sent.value("heading", nlohmann::json()), nlohmann::json::parse("[10.0,0.0]"));
+  // Holding a target: the target.
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  sent = CoverageSkeletonTestPeer::sent(rig.node);
+  EXPECT_EQ(sent.value("heading", nlohmann::json()), nlohmann::json::parse("[10.0,8.0]"));
+}
+
+TEST_F(PlannerCoverageSkeleton, APeersPositionAndHeadingPointLapseAfterItsLastSnapshot) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  const auto heard = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{0, 5}, {2, 5}}, {{4, 5}},
+                                                    {{12, 5}});
+  auto peers = CoverageSkeletonTestPeer::intents(*rig.node);
+  ASSERT_EQ(peers.size(), 1u);
+  EXPECT_EQ(peers[0].robot, 1);
+  EXPECT_EQ(peers[0].at, Eigen::Vector2d(4, 5));
+  EXPECT_EQ(peers[0].heading, Eigen::Vector2d(12, 5));
+  // Not heard from for kPeerIntentS: they lapse; its trail stays.
+  CoverageSkeletonTestPeer::at(*rig.node, 105.5);
+  EXPECT_TRUE(CoverageSkeletonTestPeer::intents(*rig.node).empty());
+  EXPECT_EQ(CoverageSkeletonTestPeer::others(*rig.node).size(), 2u);
+  // The same snapshot again, from a robot standing still, renews them.
+  CoverageSkeletonTestPeer::hear(*rig.node, heard);
+  EXPECT_EQ(CoverageSkeletonTestPeer::intents(*rig.node).size(), 1u);
+  // A peer that names no heading point is heading for where it is.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {}, {{4, 6}});
+  peers = CoverageSkeletonTestPeer::intents(*rig.node);
+  ASSERT_EQ(peers.size(), 1u);
+  EXPECT_EQ(peers[0].heading, Eigen::Vector2d(4, 6));
+  // A malformed position is no position.
+  auto bad = heard;
+  bad["sequence"] = heard["sequence"].get<std::uint64_t>() + 1000;
+  bad["position"] = {4, "5"};
+  CoverageSkeletonTestPeer::hear(*rig.node, bad);
+  EXPECT_TRUE(CoverageSkeletonTestPeer::intents(*rig.node).empty());
+}
+
+TEST_F(PlannerCoverageSkeleton, ADroneSendsItsTrailWhichIsNotGroundToRouteOver) {
+  nlohmann::json sent;
+  {
+    // The drone has flown from (12, 14) to (11, 22) and is heading for (6, -12).
+    SkeletonRig drone(false, {}, true);
+    CoverageSkeletonTestPeer::sample(*drone.node, 0, 0, .1, 1.5);
+    CoverageSkeletonTestPeer::refresh(*drone.node);
+    CoverageSkeletonTestPeer::coverage(*drone.node, 3);
+    CoverageSkeletonTestPeer::robotId(*drone.node, 6);
+    CoverageSkeletonTestPeer::visited(*drone.node, {{12, 14}, {11, 22}});
+    CoverageSkeletonTestPeer::moveCurrent(*drone.node, Eigen::Vector3d(20, 12, 1.5));
+    CoverageSkeletonTestPeer::pathEnd(*drone.node, Eigen::Vector3d(6, -12, 1.5));
+    sent = CoverageSkeletonTestPeer::sent(drone.node);
+  }
+  ASSERT_FALSE(sent.is_null());
+  EXPECT_EQ(sent.value("trail", nlohmann::json()), nlohmann::json::parse("[[12.0,14.0],[11.0,22.0]]"));
+  EXPECT_EQ(sent.value("position", nlohmann::json()), nlohmann::json::parse("[20.0,12.0]"));
+  EXPECT_EQ(sent.value("heading", nlohmann::json()), nlohmann::json::parse("[6.0,-12.0]"));
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {8, 0}, {10, 1}, {11, 1}});
+  CoverageSkeletonTestPeer::hear(*rig.node, sent);
+  // To the end of the drone's trail the route ends on the robot's own.
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, Eigen::Vector3d(11, 22, .3), route));
+  ASSERT_GE(route.size(), 2u);
+  EXPECT_NEAR(route[route.size() - 2].x, 11, 1e-6);
+  EXPECT_NEAR(route[route.size() - 2].y, 1, 1e-6);
 }
 }  // namespace mgg_ros
 

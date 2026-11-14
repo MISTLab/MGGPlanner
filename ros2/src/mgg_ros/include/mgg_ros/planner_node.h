@@ -175,6 +175,25 @@ class PlannerNode : public rclcpp::Node {
   static constexpr double kVisitedStepM = 2.0;
   std::vector<Eigen::Vector2d> coverage_visited_;
   std::vector<geometry_msgs::msg::Point> coverageVisited() const;
+  // What a robot tells the others beside its trail: where it is and its
+  // heading point (the ground target it holds, else the end of its latest
+  // path, else where it stands). A peer's lapse kPeerIntentS after its last
+  // snapshot arrived.
+  static constexpr double kPeerIntentS = 5.0;
+  struct PeerIntent {
+    int robot = 0;
+    Eigen::Vector2d at, heading;
+  };
+  std::vector<PeerIntent> peerIntents() const;
+  /// The other robots' trails in the deployment frame. Driven: the ground
+  /// robots', ground a robot can route over. Otherwise the drone's.
+  std::vector<Eigen::Vector2d> peerPoints(bool driven) const;
+  /// This robot's position and heading point in the deployment frame.
+  std::optional<Eigen::Vector2d> coveragePosition() const;
+  std::optional<Eigen::Vector2d> coverageHeading() const;
+  // The end of this robot's latest path (deployment frame), and when planned.
+  std::optional<std::pair<Eigen::Vector2d, double>> coverage_path_end_;
+  void noteCoveragePathEnd(const Eigen::Vector3d& navigation_point);
   /// Where the robots have been, in the navigation frame: the ground
   /// robots' trails and the drone's own, bar its last stretch (it is still
   /// there).
