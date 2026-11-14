@@ -105,7 +105,7 @@ How a robot explores:
 
 - **Ground robot.** `mggplanner_node` chooses a target on the fleet's coverage evidence and publishes it with a coarse route as `GlobalGuidance`. `mgg_local_planner_node` plans every 0.5 s on its own rolling lidar window, certifies each path against tilt, step, drop and unobserved-ground limits, and publishes it as `LocalPath` for a path-tracking controller. Without a target it roams to where its rays see unexplored ground. Until coverage evidence arrives, the global planner falls back to the frontier tour over its lattice graph.
 - **Drone.** `mggplanner_node` runs the viewpoint selector on a rolling 3D window and answers each plan request with its committed viewpoint; when the selector has none, it routes to the coverage target over the global graph and flown trail. The aerial local planner certifies the flight through known-free space.
-- **Navigate and Return Home.** `PlanObjective` routes over the global graph; Return Home can also retrace the robot's own trail.
+- **Navigate and Return Home.** `PlanObjective` routes over the global graph; Return Home can also retrace the robot's own trail. A ground robot is guided over the ground the fleet has driven (`mgg::trailRoute`): every robot's trail joined into one graph, points linked only on one level, and never through a no-go zone; a route that would enter one is refused (`BLOCKED`, "the route enters a no-go zone").
 
 Open behaviour items are listed in [`ros2/KNOWN_GAPS.md`](ros2/KNOWN_GAPS.md).
 

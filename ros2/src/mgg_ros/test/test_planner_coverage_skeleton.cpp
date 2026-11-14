@@ -23,6 +23,38 @@ struct CoverageSkeletonTestPeer {
   }
   static void visited(PlannerNode& node, std::vector<Eigen::Vector2d> trail) {
     node.coverage_visited_ = std::move(trail);
+    node.coverage_visited_z_.clear();
+  }
+  static void visitedAtHeights(PlannerNode& node, const std::vector<Eigen::Vector3d>& trail) {
+    node.coverage_visited_.clear();
+    node.coverage_visited_z_.clear();
+    for (const auto& point : trail) {
+      node.coverage_visited_.push_back(point.head<2>());
+      node.coverage_visited_z_.push_back(point.z());
+    }
+  }
+  static void noGoZone(PlannerNode& node, double x, double y) {
+    node.no_go_zones_ = {Eigen::Vector2d(x, y)};
+    node.refreshNoGoZones();
+  }
+  static auto objective(PlannerNode& node, const Eigen::Vector3d& goal) {
+    // The map in service is the rig's.
+    const auto authority = node.mola_map_->activeRequest();
+    node.have_mapping_snapshot_ = node.have_odometry_ = true;
+    node.last_odometry_received_ = std::chrono::steady_clock::now();
+    node.mapping_snapshot_.component_id = authority->component_id;
+    node.mapping_snapshot_.epoch = authority->epoch;
+    auto request = std::make_shared<mgg_msgs::srv::PlanObjective::Request>();
+    request->objective = request->NAVIGATE;
+    request->component_id = node.mapping_snapshot_.component_id;
+    request->map_epoch = node.mapping_snapshot_.epoch;
+    request->goal.position.x = goal.x();
+    request->goal.position.y = goal.y();
+    request->goal.position.z = goal.z();
+    request->goal.orientation.w = 1;
+    auto response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
+    node.onObjectiveRequest(request, response);
+    return response;
   }
   static bool trailRoute(const PlannerNode& node, const Eigen::Vector3d& goal,
                          std::vector<geometry_msgs::msg::Point>& route) {
@@ -301,7 +333,8 @@ TEST_F(PlannerCoverageSkeleton, TrailRouteFollowsTheDrivenTrailNotTheStraightLin
   CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(0, 0, .3));
   std::vector<geometry_msgs::msg::Point> route;
   ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, Eigen::Vector3d(11, 10, .3), route));
-  ASSERT_EQ(route.size(), trail.size() + 1);
+  // From the first point ahead (the robot stands on the trail's first).
+  ASSERT_EQ(route.size(), trail.size());
   bool through_corner = false;
   for (const auto& point : route)
     through_corner |= std::abs(point.x - 10) < 1e-6 && std::abs(point.y) < 1e-6;
@@ -310,9 +343,69 @@ TEST_F(PlannerCoverageSkeleton, TrailRouteFollowsTheDrivenTrailNotTheStraightLin
   // A goal far off the trail: along the trail to its nearest point, not
   // straight at it (through whatever wall lies between).
   ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, Eigen::Vector3d(10, 30, .3), route));
-  ASSERT_EQ(route.size(), trail.size() + 1);
+  ASSERT_EQ(route.size(), trail.size());
   EXPECT_NEAR(route[route.size() - 2].x, 10, 1e-6);
   EXPECT_NEAR(route[route.size() - 2].y, 10, 1e-6);
+}
+// Fleet baseline fleet6-base-r1 (2026-11-14): robot_3 tripped its tilt guard
+// on the way home in a rubble lane on its own trail. The route home still led
+// through the zone put there, the local planner refused every path into it,
+// and the robot stood on it until the 120 s idle timeout.
+TEST_F(PlannerCoverageSkeleton, TrailRouteDoesNotLeadThroughANoGoZone) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  std::vector<Eigen::Vector2d> trail;
+  for (double x = 0; x <= 12; x += 2) trail.emplace_back(x, 0);
+  CoverageSkeletonTestPeer::visited(*rig.node, trail);
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(12, 0, .3));
+  const Eigen::Vector3d home(0, 0, .3);
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, home, route));
+  auto answer = CoverageSkeletonTestPeer::objective(*rig.node, home);
+  ASSERT_EQ(answer->status, answer->SUCCEEDED) << answer->reason;
+  // A trip half-way along the only trail: no route, and the objective says why.
+  CoverageSkeletonTestPeer::noGoZone(*rig.node, 6, .2);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::trailRoute(*rig.node, home, route));
+  answer = CoverageSkeletonTestPeer::objective(*rig.node, home);
+  EXPECT_EQ(answer->status, answer->BLOCKED);
+  EXPECT_EQ(answer->reason, "the route enters a no-go zone");
+  EXPECT_TRUE(answer->path.empty());
+  // A second way round it, driven later, is taken.
+  for (double y = 2; y <= 6; y += 2) trail.emplace_back(12, y);
+  for (double x = 10; x >= 0; x -= 2) trail.emplace_back(x, 6);
+  for (double y = 4; y >= 2; y -= 2) trail.emplace_back(0, y);
+  CoverageSkeletonTestPeer::visited(*rig.node, trail);
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, home, route));
+  bool round = false;
+  for (const auto& point : route) round |= std::abs(point.y - 6) < 1e-6;
+  EXPECT_TRUE(round);
+  answer = CoverageSkeletonTestPeer::objective(*rig.node, home);
+  EXPECT_EQ(answer->status, answer->SUCCEEDED) << answer->reason;
+}
+TEST_F(PlannerCoverageSkeleton, TrailRouteStaysOnItsLevelUnderAnotherPartOfTheTrail) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  // Out 12 m at z 0.3, down a ramp to z -4.7, and back under the way out.
+  std::vector<Eigen::Vector3d> trail;
+  for (double x = 0; x <= 12; x += 2) trail.emplace_back(x, 0, .3);
+  for (int k = 1; k <= 5; ++k) trail.emplace_back(12 + 2 * k, 0, .3 - k);
+  for (double x = 22; x >= 0; x -= 2) trail.emplace_back(x, 1, -4.7);
+  CoverageSkeletonTestPeer::visitedAtHeights(*rig.node, trail);
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(0, 1, -4.7));
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, Eigen::Vector3d(0, 0, .3), route));
+  // The way it came, not the metre in plan to the point 5 m above it.
+  double length = 0;
+  for (std::size_t i = 1; i < route.size(); ++i)
+    length += std::hypot(route[i].x - route[i - 1].x, route[i].y - route[i - 1].y);
+  EXPECT_GT(length, 35);
+  // Each route point at its own height: the lower level first, home last.
+  EXPECT_NEAR(route.front().z, -4.7, 1e-6);
+  EXPECT_NEAR(route.back().z, .3, 1e-6);
 }
 TEST_F(PlannerCoverageSkeleton, GroundHoldsOneFrontierTargetUntilItArrives) {
   SkeletonRig rig;

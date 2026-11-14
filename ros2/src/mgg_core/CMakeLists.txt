@@ -53,6 +53,7 @@ add_library(${PROJECT_NAME}
   src/path_selection.cpp
   src/path_turns.cpp
   src/no_go_zones.cpp
+  src/trail_route.cpp
   src/departure.cpp
   src/global_graph.cpp
   src/frontier_clusters.cpp
@@ -132,6 +133,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_path_selection ${PROJECT_NAME})
   ament_add_gtest(test_no_go_zones test/test_no_go_zones.cpp)
   target_link_libraries(test_no_go_zones ${PROJECT_NAME})
+  ament_add_gtest(test_trail_route test/test_trail_route.cpp)
+  target_link_libraries(test_trail_route ${PROJECT_NAME})
   ament_add_gtest(test_path_turns test/test_path_turns.cpp)
   target_link_libraries(test_path_turns ${PROJECT_NAME})
   ament_add_gtest(test_reverse_exit test/test_reverse_exit.cpp)

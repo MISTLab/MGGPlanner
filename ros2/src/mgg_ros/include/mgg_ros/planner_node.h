@@ -163,10 +163,12 @@ class PlannerNode : public rclcpp::Node {
     double since_s = 0;  // When that was last shortened by kTargetProgressM.
   };
   std::optional<TargetProgress> coverage_progress_;
-  // This robot's trail in the deployment frame, a point every kVisitedStepM;
+  // This robot's trail in the deployment frame, a point every kVisitedStepM,
+  // and the points' heights (as many, or the trail has none);
   // sent to the other robots; theirs go to the local planner.
   static constexpr double kVisitedStepM = 2.0;
   std::vector<Eigen::Vector2d> coverage_visited_;
+  std::vector<double> coverage_visited_z_;
   std::vector<geometry_msgs::msg::Point> coverageVisited() const;
   /// Where the robots have been, in the navigation frame: the ground
   /// robots' trails and the drone's own, bar its last stretch (it is still
@@ -178,10 +180,10 @@ class PlannerNode : public rclcpp::Node {
   /// rubble at the start), and it would draw the drone back for ever.
   static constexpr double kDroneVisitedM = 4.0, kDroneFrontierSeenM = 6.0;
   void noteCoverageVisited();
-  /// A route to `goal` (navigation frame) over every robot's trail: the
-  /// shortest path on the graph of all trail points to the one nearest the
-  /// goal, then the goal. False when the robot is not within kTrailReachM of
-  /// that graph.
+  /// A route to `goal` (navigation frame) over every robot's trail
+  /// (mgg::trailRoute: on one level, round the no-go zones), then the goal.
+  /// False when there is none, or the robot is not within kTrailReachM of
+  /// a trail.
   static constexpr double kTrailReachM = 6.0;
   /// A ground frontier farther than this from every trail was seen across a
   /// wall or a drop, past the lidar's reach over floor: never a target.
