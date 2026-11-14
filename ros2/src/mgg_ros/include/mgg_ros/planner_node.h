@@ -152,6 +152,13 @@ class PlannerNode : public rclcpp::Node {
       std::vector<geometry_msgs::msg::Point>& route);
   std::optional<mgg::CoverageCellId> coverage_target_cell_;
   std::optional<Eigen::Vector3d> coverage_target_position_;
+  // Attribution only. Why the last search for a ground target offered no
+  // frontier: how many were too near or too far from the trails, in a cell
+  // already looked at, beside a spent spot, off this floor. And what the
+  // last selection cost.
+  struct TargetRefusals { int seen_or_beyond = 0, looked = 0, spent = 0, level = 0; };
+  std::optional<TargetRefusals> coverage_refused_;
+  double coverage_select_ms_ = 0;
   static constexpr double kTargetArrivedM = 2.0;
   // A held ground target is dropped once the robot has come no nearer to it,
   // along its route, by kTargetProgressM for kTargetStalledS: blocked, or

@@ -195,8 +195,12 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         coverage_looked_[*coverage_target_cell_] = arrived
             ? held->second.observed_voxels : std::numeric_limits<std::uint64_t>::max();
       if (done) coverage_spent_.push_back(*coverage_target_position_);
-      if (held == coverage_evidence_->cells.end() || !held->second.frontier_voxels ||
-          arrived || stalled) {
+      const bool gone = held == coverage_evidence_->cells.end() || !held->second.frontier_voxels;
+      if (gone || arrived || stalled) {
+        RCLCPP_INFO(get_logger(), "coverage target (%.1f, %.1f) ended: %s",
+            coverage_target_position_->x(), coverage_target_position_->y(),
+            arrived ? "arrived" : done ? "stalled near it, given up"
+            : stalled ? "stalled on the way, released" : "no longer a frontier");
         coverage_target_cell_.reset();
         coverage_target_position_.reset();
         coverage_local_exhausted_ = false;
@@ -230,11 +234,15 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       // drones say 95).
       const double grade = std::tan(std::clamp(planning_params_.max_inclination, 0.0, M_PI / 4));
       double best = std::numeric_limits<double>::infinity();
+      TargetRefusals refused;
       for (const auto& entry : coverage_evidence_->cells) {
         if (entry.first.layer != layer || !entry.second.frontier_voxels) continue;
         const auto looked = coverage_looked_.find(entry.first);
         if (looked != coverage_looked_.end() &&
-            double(entry.second.observed_voxels) < 1.2 * double(looked->second)) continue;
+            double(entry.second.observed_voxels) < 1.2 * double(looked->second)) {
+          refused.looked += int(entry.second.ground_frontiers.size());
+          continue;
+        }
         for (const auto& frontier : entry.second.ground_frontiers) {
           // Only this floor, or off it no steeper than a drivable grade from
           // the trail: a frontier on the floor of a pit beside the trail drove
@@ -253,15 +261,22 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
             return (spot - frontier.surface).head<2>().norm() < kSpentM;
           };
           const double rise = std::abs(frontier.surface.z() - current_deployment.z());
-          if (cost >= best || !gap ||
-              (rise > kTargetLevelM && rise > *gap * grade) ||
-              std::any_of(coverage_spent_.begin(), coverage_spent_.end(), spent)) continue;
-          best = cost;
-          coverage_target_cell_ = entry.first;
-          coverage_target_position_ = navigation_from_deployment.inverse() *
-              (navigation_from_deployment * frontier.surface + up);
+          if (!gap) ++refused.seen_or_beyond;
+          else if (rise > kTargetLevelM && rise > *gap * grade) ++refused.level;
+          else if (std::any_of(coverage_spent_.begin(), coverage_spent_.end(), spent)) ++refused.spent;
+          else if (cost < best) {
+            best = cost;
+            coverage_target_cell_ = entry.first;
+            coverage_target_position_ = navigation_from_deployment.inverse() *
+                (navigation_from_deployment * frontier.surface + up);
+          }
         }
       }
+      coverage_refused_.reset();
+      if (coverage_target_cell_)
+        RCLCPP_INFO(get_logger(), "coverage target (%.1f, %.1f): frontier",
+            coverage_target_position_->x(), coverage_target_position_->y());
+      else coverage_refused_ = refused;
     }
     if (!coverage_target_cell_) return std::nullopt;
     mgg::FrontierCluster cluster;
@@ -514,6 +529,13 @@ void PlannerNode::emitCoverageProgress(const std::string& session, bool active, 
     payload["looked_cells"] = coverage_looked_.size();
     // Trail points known: [this robot's, the other robots' as sent to the local planner].
     payload["visited"] = {coverage_visited_.size(), coverageVisited().size()};
+    // Why the last search for a ground target offered none, and what the
+    // last selection cost.
+    if (coverage_refused_)
+      payload["refused"] = {{"seen_or_beyond", coverage_refused_->seen_or_beyond},
+                            {"looked", coverage_refused_->looked},
+                            {"spent", coverage_refused_->spent}, {"level", coverage_refused_->level}};
+    payload["select_ms"] = coverage_select_ms_;
     if (coverage_target_position_)
       payload["target"] = {coverage_target_position_->x(), coverage_target_position_->y()};
   }
