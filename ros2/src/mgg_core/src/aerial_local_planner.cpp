@@ -258,7 +258,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
         aim = a + exit * d;
     }
   }
-  // ponytail: no exploring without a target (the ground planner's gain
+  // By design: no exploring without a target (the ground planner's gain
   // roaming); drone exploration takes its targets from the global planner.
   if (!aim) {
     result.status = LocalStatus::kNoLocalTarget;

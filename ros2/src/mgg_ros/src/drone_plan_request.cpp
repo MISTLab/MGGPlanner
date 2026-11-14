@@ -1,5 +1,6 @@
-// Aerial v2 exploration: local selector goals first, then temporary graph/
-// flown-trail guidance. Objective routing remains on the existing D3 path.
+// Aerial exploration requests: the viewpoint selector's goal first; without
+// one, a route over the global graph and flown trail to a coverage cell or,
+// with no coverage evidence, to a tour frontier. Objective routing is separate.
 #include "mgg_ros/planner_node.h"
 
 #include <algorithm>

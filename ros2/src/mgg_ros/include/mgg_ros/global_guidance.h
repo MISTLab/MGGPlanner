@@ -9,7 +9,7 @@
 
 namespace mgg {
 
-// Session state and wire construction for the temporary global graph guide.
+// Session state and wire construction for the global guide's messages.
 // This is not an execution path; only the local planner certifies motion.
 class GlobalGuidance {
  public:

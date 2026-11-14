@@ -287,7 +287,7 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
   // stood, and it stood 254 s (2026-11-05).
   // A robot already nearer a drop than the margin keeps the clearance it has:
   // the margin is room for the follower, not a trap.
-  // ponytail: the lattice search still routes with no margin, so a route
+  // Known gap: the lattice search still routes with no margin, so a route
   // along a lip is refused here, not avoided; add it there if that stalls.
   double margin = kDropMarginM;
   while (margin > 0 &&
@@ -824,7 +824,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // not hide what lies beyond. A ray that only ever met unknown along
   // another robot's trail counts kOthersGain: worth following, less than a
   // way nobody has taken.
-  // ponytail: a 2D count on the ground grid, not OmniPlanner's 3D voxel
+  // Known gap: a 2D count on the ground grid, not OmniPlanner's 3D voxel
   // rays; upgrade if overhead structure hides or fakes gain.
   // kTrailSeenM: a robot's lidar has covered the ground this near its trail; a
   // room is then done once robots have crossed it, corners included.
@@ -996,7 +996,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   // Reverse is an escape to the first turn refuge, never a new reverse plan
   // through unexplored space. Validate all of it against today's map.
-  // ponytail: only where the robot cannot turn. Backing out wherever no
+  // Known gap: only where the robot cannot turn. Backing out wherever no
   // forward path was certified shuttled in and out of a SubT pocket for the
   // rest of every run (2026-11-14), so a robot with room to turn but no
   // certified turn (nose over a drop) stands instead.

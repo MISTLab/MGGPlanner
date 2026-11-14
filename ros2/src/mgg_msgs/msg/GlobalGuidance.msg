@@ -1,4 +1,4 @@
-# Temporary global guidance for the ground local planner: a target and a
+# Global guidance for the ground local planner: a target and a
 # coarse route in header.frame_id, at MGG's driving height. COMPLETE means the
 # global planner has nothing left to guide to; NONE carries no target.
 uint8 NONE=0

@@ -17,7 +17,7 @@ namespace mgg {
 /// path's first pose: the column over and under a hovering drone, outside
 /// its lidar's fan, is never observed (an OS1-32's ±22.5° sees the next
 /// 0.2 m layer only 0.5 m out). There only occupied space blocks.
-// ponytail: an unseen obstacle within that ball of a climb is not refused;
+// Known gap: an unseen obstacle within that ball of a climb is not refused;
 // a depth camera's up/down view would close it.
 class AerialLocalPlanner {
  public:

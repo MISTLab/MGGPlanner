@@ -105,7 +105,7 @@ struct Vertex {
   /// one-way, as locally_explored is: nothing re-promotes it for the life
   /// of the vertex.
   bool fleet_covered = false;
-  /// NBVP legacy, kept in case a tree is wanted for comparison.
+  /// The vertex this one was linked from when it was added, and the reverse.
   Vertex* parent = nullptr;
   std::vector<Vertex*> children;
   /// Distance to the root.

@@ -77,8 +77,8 @@ struct SelectorRequest {
   bool continuation = false;
 };
 
-/// One atomic, read-only view of cached selector evidence for the temporary
-/// phase-1b global frontier bridge. Coverage cells replace this in phase 2.
+/// One atomic, read-only view of cached selector evidence: the frontiers a
+/// drone without coverage evidence adds to the global graph and exports.
 struct SelectorFrontierSnapshot {
   std::vector<mgg::DroneViewpoint> viewpoints;
   Eigen::AlignedBox3d window;

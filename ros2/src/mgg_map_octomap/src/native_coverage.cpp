@@ -225,7 +225,7 @@ std::optional<CoverageEvidence> NativeMolaGrid::coverageEvidence(
              columns[column_of[i]].cluster, supported.support_bucket}].push_back(i);
   }
   for (const auto& part : parts) {
-    // ponytail: the middle column in storage order stands for the part; use
+    // Known gap: the middle column in storage order stands for the part; use
     // the member nearest the centroid if targets land off the frontier.
     const auto& supported = supported_cells[part.second[part.second.size() / 2]];
     Eigen::Vector3d surface = center(*supported.cell);

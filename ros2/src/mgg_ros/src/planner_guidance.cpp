@@ -157,9 +157,9 @@ void PlannerNode::guidanceTick() {
           complete = !guidance_target_ && coverageComplete() &&
               completionWithheld().empty();
         } else if (mode.mode == mode.EXPLORE) {
-          // Phase 1a retains the current frontier mechanism. buildLocalGraph
-          // owns lattice_time_budget_s and selects no path; only its frontier
-          // vertices/routes enter the global graph.
+          // No coverage evidence yet: the frontier tour guides instead.
+          // buildLocalGraph owns lattice_time_budget_s and selects no path;
+          // only its frontier vertices/routes enter the global graph.
           guidance_discovery_complete_ = false;
           reason = buildLocalGraph();
           std::string tour_reason;

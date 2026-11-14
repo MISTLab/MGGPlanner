@@ -379,7 +379,7 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
   // A goal off every trail is still reached over the trail to its nearest
   // point: a straight line from the robot drove it into a side tunnel's wall
   // (2026-10-25).
-  // ponytail: nearest by straight line, so across a wall from the goal the
+  // Known gap: nearest by straight line, so across a wall from the goal the
   // last leg is the local planner's alone; route over seen floor if that bites.
   if ((nodes[from] - robot.head<2>()).norm() > kTrailReachM) return false;
   constexpr double kAlongM = 2.5 * kVisitedStepM, kAcrossM = 1.25 * kVisitedStepM;

@@ -241,7 +241,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
           // the robot to the pit's lip, and over it (2026-10-21 trials); held
           // to the robot's floor, every frontier down a 16 degree ramp was too
           // low or too near and the robot never went down (2026-10-22).
-          // ponytail: the trail has no heights, so the robot's stands in.
+          // Known gap: the trail has no heights, so the robot's stands in.
           constexpr double kTargetLevelM = 1.5;
           const auto gap = trail_gap(frontier.surface);
           const double cost = (frontier.surface - current_deployment).norm();
