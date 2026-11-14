@@ -158,10 +158,20 @@ class LocalPlanner {
   }
   /// The certification check that refused the last path checked ("" if none).
   const char* lastRefusal() const { return certify_refusal_; }
+  /// The executor's report that the robot, commanded along a path, did not
+  /// move at `pose`: until it is out of its body's circle there
+  /// (RobotParams::turningRadius), the next path is the way back along its
+  /// own track (search). `backing` says the path was that way back: it is
+  /// not tried again.
+  void noteBlocked(const StateVec& pose, bool backing) {
+    if (backing) blocked_.reset();
+    else blocked_ = pose.head<2>();
+  }
   void reset() {
     track_.clear();
     travel_.setZero();
     travel_from_.reset();
+    blocked_.reset();
     cache_.flushAll();
   }
   /// The robot stands in the standing disk (StandingStart, which the v2
@@ -231,6 +241,8 @@ class LocalPlanner {
   const char* certify_refusal_ = "";
   Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
   std::optional<Eigen::Vector2d> travel_from_;
+  /// Where the robot last did not move as commanded (noteBlocked).
+  std::optional<Eigen::Vector2d> blocked_;
 };
 }  // namespace mgg
 #endif

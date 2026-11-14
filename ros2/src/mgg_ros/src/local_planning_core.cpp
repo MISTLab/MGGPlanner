@@ -149,6 +149,7 @@ void LocalPlanningCore::resetAll(const StateVec& anchor, MapChange& change) {
   if (!aerial_) layer_.reset(anchor.head<3>(), floorUnder(anchor));
   cache_.flushAll();
   planner_.reset();
+  blocked_.clear();
   start_.reset();  // blind again: a new standing start
   departed_ = false;
   // After the reset: the invalidations carry the revision that withdrew them.
@@ -451,14 +452,22 @@ void LocalPlanningCore::setNoGoZones(const NoGoZones& zones,
 
 std::optional<NoGoZones> LocalPlanningCore::zonesInOdom(
     std::string& failed) const {
-  if (zones_.empty()) return NoGoZones{};
-  const auto T = resolve(zones_frame_, failed);
-  if (!T) return std::nullopt;
   std::vector<Eigen::Vector2d> centres;
-  for (const auto& c : zones_.centres())
-    centres.push_back((*T * Eigen::Vector3d(c.x(), c.y(), 0)).head<2>());
+  std::vector<double> reaches;
+  if (!zones_.empty()) {
+    const auto T = resolve(zones_frame_, failed);
+    if (!T) return std::nullopt;
+    for (const auto& c : zones_.centres())
+      centres.push_back((*T * Eigen::Vector3d(c.x(), c.y(), 0)).head<2>());
+    reaches = zones_.reaches();
+  }
+  if (mode_ == LocalMode::kExplore) {
+    centres.insert(centres.end(), blocked_.begin(), blocked_.end());
+    reaches.insert(reaches.end(), blocked_.size(),
+                   params_.robot.turningRadius());
+  }
   NoGoZones zones;
-  zones.set(std::move(centres), zones_.reaches());
+  zones.set(std::move(centres), std::move(reaches));
   return zones;
 }
 
@@ -488,6 +497,24 @@ void LocalPlanningCore::onFeedback(const LocalFeedback& feedback) {
       feedback.epoch != params_.epoch || !std::isfinite(feedback.progress_m) ||
       feedback.progress_m < 0)
     return;
+  if (feedback.blocked && have_pose_ && !aerial_) {
+    // Before the report retires anything: whether it was backing out.
+    const auto found = retained_.find(feedback.sequence_id);
+    const bool backing = found != retained_.end() &&
+                         !found->second.path.reverse.empty() &&
+                         found->second.path.reverse.front();
+    planner_.noteBlocked(anchor_, backing);
+    const Eigen::Vector2d here = anchor_.head<2>();
+    // One per map cell, and the newest kMaxBlocked: a bounded memory.
+    if (!backing &&
+        std::none_of(blocked_.begin(), blocked_.end(),
+                     [&](const Eigen::Vector2d& spot) {
+                       return (spot - here).norm() < map_.getResolution();
+                     })) {
+      if (blocked_.size() >= kMaxBlocked) blocked_.erase(blocked_.begin());
+      blocked_.push_back(here);
+    }
+  }
   if (feedback.refused) {
     if (feedback.sequence_id != 0) {
       // Every publication up to it the executor has not acknowledged is

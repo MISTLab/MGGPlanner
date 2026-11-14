@@ -571,6 +571,48 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // current pose with BREAK instead of attempting a mixed-direction splice.
     prefix = LocalPathPlan{};
   }
+  auto room = cache_.turnRoom([&](const StateVec& p) {
+    return roomToTurn(map_, robot_, planning_, p,
+                      standing_ ? &*standing_ : nullptr,
+                      StandingTurnBody::kWholeCellInDisk);
+  });
+  // Reverse is an escape to the first turn refuge along the robot's own
+  // track, never a new reverse plan through unexplored space. Validate all
+  // of it against today's map.
+  const auto back_out = [&]() -> bool {
+    auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
+    result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
+    auto path = identity;
+    for (const auto& p : back) {
+      path.poses.push_back(p);
+      path.reverse.push_back(true);
+      // A refuge counts once it is clear of where the robot stands now, the
+      // track's end too: a robot that had shuffled in place backed along a
+      // track that never left it, and arrived at once, over and over.
+      if (path.poses.size() > 1 &&
+          (p - in.pose).head<2>().norm() > robot_.size.x() &&
+          (room(p) || &p == &back.back())) {
+        path.reaches_goal =
+            target && (p.head<3>() - *target).norm() <= in.goal_tolerance_m;
+        if (publish(path)) return true;
+        result.reverse_attempt = std::string("refused:") + certify_refusal_;
+        break;
+      }
+    }
+    return false;
+  };
+  // What held the robot where it did not move as commanded (noteBlocked) is
+  // under the map's resolution: no way on from there can be certified
+  // against it, so it first backs out the way it came, clear of its own
+  // body's circle there. At the foot of SubT's ramp 5 to 14 cm planks
+  // stopped a Bunker, and every new path led into them again, for 16
+  // minutes (2026-11-14).
+  if (blocked_ &&
+      (in.pose.head<2>() - *blocked_).norm() > robot_.turningRadius())
+    blocked_.reset();
+  const bool blocked_here = blocked_ && prefix.poses.empty() &&
+                            planning_.departure_reverse_allowed;
+  if (blocked_here && back_out()) return result;
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   if (layer_.pending(dependency(root, root))) {
     result.status = LocalStatus::kWaitingForMap;
@@ -805,11 +847,6 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   profile.lattice_vertices += lattice.settled_count;
   profile.lattice_edges += lattice.admitted_edges;
   if (in.profile_grid) profile.grid_work.budget_exhausted = lattice.hit_limit;
-  auto room = cache_.turnRoom([&](const StateVec& p) {
-    return roomToTurn(map_, robot_, planning_, p,
-                      standing_ ? &*standing_ : nullptr,
-                      StandingTurnBody::kWholeCellInDisk);
-  });
   GraphManager turn_context;
   PathTurnCheck turns(turn_context, robot_, room);
   struct Candidate {
@@ -994,33 +1031,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     auto retry = search(fine, deadline, profile);
     if (retry.path) return retry;
   }
-  // Reverse is an escape to the first turn refuge, never a new reverse plan
-  // through unexplored space. Validate all of it against today's map.
   // Known gap: only where the robot cannot turn. Backing out wherever no
   // forward path was certified shuttled in and out of a SubT pocket for the
   // rest of every run (2026-11-14), so a robot with room to turn but no
   // certified turn (nose over a drop) stands instead.
-  if (planning_.departure_reverse_allowed && !room(in.pose)) {
-    auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
-    result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
-    auto path = identity;
-    for (const auto& p : back) {
-      path.poses.push_back(p);
-      path.reverse.push_back(true);
-      // A refuge counts once it is clear of where the robot stands now, the
-      // track's end too: a robot that had shuffled in place backed along a
-      // track that never left it, and arrived at once, over and over.
-      if (path.poses.size() > 1 &&
-          (p - in.pose).head<2>().norm() > robot_.size.x() &&
-          (room(p) || &p == &back.back())) {
-        path.reaches_goal =
-            target && (p.head<3>() - *target).norm() <= in.goal_tolerance_m;
-        if (publish(path)) return result;
-        result.reverse_attempt = std::string("refused:") + certify_refusal_;
-        break;
-      }
-    }
-  }
+  if (planning_.departure_reverse_allowed && !blocked_here &&
+      !room(in.pose) && back_out())
+    return result;
   // The moving executor still owns its commitment. Once measured stopped,
   // one fresh-root BREAK may replace a prefix that prevented extension.
   // Reuse this cycle's absolute deadline and identity; no prefix on the

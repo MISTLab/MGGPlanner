@@ -888,6 +888,57 @@ TEST(LocalPlanner, DrivesBackwardsOutOfAPocketTooNarrowToTurnIn) {
   EXPECT_LT(result.path->poses.back().x(), 3.5);
 }
 
+TEST(LocalPlanner, BacksOutFromWhereItDidNotMoveAsCommanded) {
+  // Open floor, room to turn and a certified way on: what holds the robot
+  // is under the map's resolution (5 to 14 cm planks at the SubT ramp's
+  // foot stopped a Bunker's turn on the spot, 2026-11-14).
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  for (double x = -3; x <= 0.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  ASSERT_TRUE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+  const auto on = planner.plan(in, {});
+  ASSERT_TRUE(on.path) << on.reason;
+  EXPECT_FALSE(on.path->reverse.front());
+  // Commanded along it, the robot did not move: back the way it came, to
+  // more than its length from there.
+  planner.noteBlocked(in.pose, false);
+  const auto back = planner.plan(in, {});
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+  EXPECT_TRUE(back.path->reverse.front());
+  EXPECT_EQ(back.path->poses.front(), in.pose);
+  EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
+  EXPECT_NEAR(back.path->poses.back().y(), 0, 1e-9);
+  // Still there, it is still sent back.
+  EXPECT_TRUE(planner.plan(in, {}).path->reverse.front());
+  // The way back did not move it either: that is not tried again.
+  planner.noteBlocked(in.pose, true);
+  const auto forward = planner.plan(in, {});
+  ASSERT_TRUE(forward.path) << forward.reason;
+  EXPECT_FALSE(forward.path->reverse.front());
+  // Out of its body's circle round where it did not move, the robot plans on.
+  planner.noteBlocked(in.pose, false);
+  in.pose.x() = -(s.robot.turningRadius() + 0.05);
+  const auto away = planner.plan(in, {});
+  ASSERT_TRUE(away.path) << away.reason;
+  EXPECT_FALSE(away.path->reverse.front());
+  in.pose.x() = 0;
+  EXPECT_FALSE(planner.plan(in, {}).path->reverse.front());
+}
+
+TEST(LocalPlanner, WithNoTrackBackItPlansOnFromWhereItDidNotMove) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  planner.noteBlocked(in.pose, false);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_FALSE(result.path->reverse.front());
+  EXPECT_EQ(result.reverse_attempt, "no_track");
+}
+
 TEST(LocalPlanner, GroundTheRobotHasDrivenStaysTraversable) {
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);

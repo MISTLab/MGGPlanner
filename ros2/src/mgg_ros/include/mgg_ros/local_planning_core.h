@@ -38,6 +38,9 @@ namespace mgg {
 /// Published paths kept for re-certification. Paired with the adapter's
 /// local_path.py RETAINED_PATHS ancestor-invalidation window.
 inline constexpr std::size_t kMaxRetained = 8;
+/// Places where the robot did not move as commanded that exploration keeps
+/// away from (LocalPlanningCore::blocked_), the newest.
+inline constexpr std::size_t kMaxBlocked = 32;
 
 /// One scan in the odometry frame: its returns and the sensor's origin, both
 /// from TF at the scan stamp.
@@ -96,6 +99,9 @@ struct LocalFeedback {
   bool executing = false;
   /// The executor refused path sequence_id (state REFUSED).
   bool refused = false;
+  /// The robot did not move as commanded on path sequence_id (state
+  /// BLOCKED); the executor then drives no path, as in IDLE.
+  bool blocked = false;
   double progress_m = 0, speed_mps = 0;
   /// Braking bounds; non-positive or non-finite values keep the current ones.
   double deceleration_mps2 = 0, latency_s = 0, speed_cap_mps = 0;
@@ -253,8 +259,9 @@ class LocalPlanningCore {
   /// layer and the cache are withdrawn where the disk was and is, retained
   /// paths keep the disk they were certified with.
   void applyStandingDisk();
-  /// The zones in the odometry frame; nullopt (naming `failed`) without a
-  /// transform. Empty zones need none.
+  /// The zones in the odometry frame, and while exploring the places where
+  /// the robot did not move as commanded (blocked_); nullopt (naming
+  /// `failed`) without a transform. Empty zones need none.
   std::optional<NoGoZones> zonesInOdom(std::string& failed) const;
   void withdrawAgainstZones(const std::optional<NoGoZones>& zones,
                             const std::string& failed);
@@ -302,6 +309,11 @@ class LocalPlanningCore {
   bool departed_ = false;
   NoGoZones zones_;
   std::string zones_frame_;
+  /// Where the robot, driving on, did not move as commanded (LocalFeedback
+  /// blocked), in the odometry frame, newest last: what held it is under
+  /// the map's resolution, so exploration keeps a body's radius away.
+  /// An operator's route (Navigate, Return Home) is not held to them.
+  std::vector<Eigen::Vector2d> blocked_;
 
   std::map<std::uint64_t, Retained> retained_;
   std::uint64_t next_sequence_ = 1;
