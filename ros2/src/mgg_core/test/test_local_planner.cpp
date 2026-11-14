@@ -1633,3 +1633,77 @@ TEST(LocalPlanner, TurnsToLookAtUnseenGroundThatBlocksIt) {
   EXPECT_FALSE(looked.path) << looked.reason;
   EXPECT_EQ(looked.blocked_cause, "terminal");
 }
+
+// A fleet Bunker stood 17.7 minutes beside the wall of a 1.7 m SubT passage
+// that ran along its map's y axis, every edge out of its pose and its way
+// back refused (2026-11-14): the driven-ground check swept its body as a
+// map-aligned box, lengthwise across the passage. The same passage along
+// the map's x axis it backed out of.
+TEST(LocalPlanner, BacksOutBesideAWallWhicheverWayTheMapIsTurned) {
+  for (bool along_y : {false, true}) {
+    mgg_test::LocalScene s;
+    s.planning.departure_reverse_allowed = true;
+    const double heading = along_y ? M_PI / 2 : 0;
+    // (along, across) the passage, in the map.
+    const auto at = [&](double along, double across) {
+      return along_y ? Eigen::Vector2d(-across, along) : Eigen::Vector2d(along, across);
+    };
+    // 1.2 m between its walls.
+    for (double side : {-1.0, 1.0}) {
+      const Eigen::Vector2d p = at(-8, side * 0.6), q = at(8, side * 8);
+      s.map.solids.emplace_back(Eigen::Vector3d(p.cwiseMin(q).x(), p.cwiseMin(q).y(), -.5),
+                                Eigen::Vector3d(p.cwiseMax(q).x(), p.cwiseMax(q).y(), 2));
+    }
+    s.layer.reset({0, 0, 0.5}, 0);
+    s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+    // It drove in drifting to one side, until its outline reached a wall cell.
+    constexpr double kOff = 0.41;
+    for (double along = -3; along <= 1e-9; along += 0.05) {
+      const Eigen::Vector2d p = at(along, kOff * std::clamp((along + 2) / 1.5, 0.0, 1.0));
+      planner.recordPose({p.x(), p.y(), .5, heading});
+      s.layer.markDriven({p.x(), p.y(), .5}, heading, s.robot.getPlanningSize().head<2>());
+    }
+    auto in = s.inputs();
+    in.pose = {at(0, kOff).x(), at(0, kOff).y(), .5, heading};
+    in.speed_mps = 0;
+    in.target.reset();
+    in.explore = true;
+    ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+    const auto result = planner.plan(in, {});
+    ASSERT_TRUE(result.path) << (along_y ? "along y: " : "along x: ") << result.blocked_cause
+                             << " / " << result.reverse_attempt;
+    EXPECT_TRUE(result.path->reverse.front());
+    const Eigen::Vector2d end = result.path->poses.back().head<2>();
+    EXPECT_LT(along_y ? end.y() : end.x(), -s.robot.size.x());
+  }
+}
+
+// Walled in on every side with no track to back along, the robot is boxed
+// in, whatever it was looking for: reported as nothing left to gain, the
+// fleet took a stuck robot for finished ground (2026-11-14).
+TEST(LocalPlanner, NoEdgeOutOfItsPoseIsBoxedInNotNothingToGain) {
+  mgg_test::LocalScene s;
+  s.planning.departure_reverse_allowed = true;
+  // Walls in the map cells next to the 1 x 0.4 m body, all round.
+  s.map.solids.emplace_back(Eigen::Vector3d(-8, -8, -.5), Eigen::Vector3d(8, -.3, 2));
+  s.map.solids.emplace_back(Eigen::Vector3d(-8, .3, -.5), Eigen::Vector3d(8, 8, 2));
+  s.map.solids.emplace_back(Eigen::Vector3d(-8, -8, -.5), Eigen::Vector3d(-.6, 8, 2));
+  s.map.solids.emplace_back(Eigen::Vector3d(.6, -8, -.5), Eigen::Vector3d(8, 8, 2));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot, s.sensor);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  const auto to_target = planner.plan(in, {});
+  EXPECT_FALSE(to_target.path);
+  EXPECT_EQ(to_target.profile.root_edges.admitted, 0);
+  EXPECT_EQ(to_target.blocked_cause, "boxed_in");
+  EXPECT_FALSE(to_target.terminal_failure);
+  in.target.reset();
+  in.explore = true;
+  const auto exploring = planner.plan(in, {});
+  EXPECT_FALSE(exploring.path);
+  EXPECT_EQ(exploring.blocked_cause, "boxed_in");
+  EXPECT_EQ(exploring.reverse_attempt, "no_track");
+}

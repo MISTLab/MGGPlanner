@@ -110,9 +110,11 @@ struct LocalPlanResult {
   // operational failure, never a proof that no physical route exists.
   bool terminal_failure = false;
   // Attribution only, of a completed blocked search: "terminal", or why it
-  // was not one: "prefix", "no_goal", "at_goal", "root_ground_unobserved",
-  // "goal_excluded", "start_uncertified", or "no_gain" (exploring without a
-  // target and nothing worth driving to in the window). Empty otherwise.
+  // was not one: "prefix", "at_goal", "boxed_in" (not one edge out of where
+  // the robot stands was admitted: its trouble, whatever it was looking
+  // for), "no_goal", "root_ground_unobserved", "goal_excluded",
+  // "start_uncertified", or "no_gain" (exploring without a target and
+  // nothing worth driving to in the window). Empty otherwise.
   std::string blocked_cause;
   // Attribution only: a backing-out escape was tried and found "no_track"
   // to follow or was "refused" by certification. Empty when not tried.
