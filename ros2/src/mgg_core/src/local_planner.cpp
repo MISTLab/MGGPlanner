@@ -996,12 +996,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   // Reverse is an escape to the first turn refuge, never a new reverse plan
   // through unexplored space. Validate all of it against today's map.
-  // Where no forward path is certified, the robot backs out along its own
-  // track to the first place it can turn: a forward path is certified for
-  // the turn on the spot onto it, and with its nose over a drop a robot
-  // has none (SubT rocks, 2026-11-05). The executor drives a path marked
-  // reverse backwards (SwarmDeck FollowReversePath).
-  if (planning_.departure_reverse_allowed) {
+  // ponytail: only where the robot cannot turn. Backing out wherever no
+  // forward path was certified shuttled in and out of a SubT pocket for the
+  // rest of every run (2026-11-14), so a robot with room to turn but no
+  // certified turn (nose over a drop) stands instead.
+  if (planning_.departure_reverse_allowed && !room(in.pose)) {
     auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
     result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
     auto path = identity;

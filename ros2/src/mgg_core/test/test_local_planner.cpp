@@ -1558,8 +1558,11 @@ TEST(LocalPlanner, NoBodyOverThePitsLip) {
 // Among SubT rocks every path from where a robot stood, its way back
 // included, was refused for terrain under its own footprint, and it stood
 // 254 s (2026-11-05). What lies under the body refuses no way off it; the
-// rest of a drop, and the ground a way on needs, still refuse.
-TEST(LocalPlanner, LeavesRefusedTerrainItStandsOn) {
+// rest of a drop, and the ground a way on needs, still refuse. A forward
+// path is certified for the turn on the spot onto it, so with its nose over
+// the drop only backing off is: and with room to turn, it does not back
+// out on its own (that shuttled, 2026-11-14), so it stands.
+TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
   mgg_test::LocalScene s;
   // Seen through from x = 0.4: the body, to x = 0.5, is 0.1 m over it.
   s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(0.4, -20), Eigen::Vector2d(20, 20));
@@ -1574,14 +1577,9 @@ TEST(LocalPlanner, LeavesRefusedTerrainItStandsOn) {
   auto in = s.inputs();
   in.speed_mps = 0;
   in.target = Eigen::Vector3d(-5, 0, 0.5);
-  // It has no room to turn with its nose over the drop, so it backs out
-  // the way it came.
   const auto away = planner.plan(in, {});
-  ASSERT_TRUE(away.path) << away.reason << " / " << away.blocked_cause << " / "
-                         << away.reverse_attempt;
-  EXPECT_TRUE(away.path->reverse.front());
-  for (const auto& pose : away.path->poses)
-    EXPECT_LE(pose.x(), 1e-6) << pose.transpose();
+  EXPECT_FALSE(away.path);
+  EXPECT_EQ(away.reverse_attempt, "");
   const auto certified = [&](const StateVec& to, bool reverse) {
     LocalPathPlan path;
     path.poses = {StateVec(0, 0, 0.5, 0), to};
