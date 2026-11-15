@@ -82,16 +82,6 @@ void PlannerNode::onCoverageLocalPath(mgg_msgs::msg::LocalPath::ConstSharedPtr m
   const auto stamp = rclcpp::Time(message->header.stamp).nanoseconds();
   const auto current = now().nanoseconds();
   if (stamp < 0 || stamp > current || current - stamp > 2000000000LL) return;
-  const auto remembered = std::find_if(coverage_route_authorities_.begin(), coverage_route_authorities_.end(),
-      [&](const auto& item) { return item.session == message->session_id && item.request == message->request_id &&
-          item.guidance_sequence == message->guidance_sequence_id && item.stamp_ns <= stamp; });
-  if (remembered == coverage_route_authorities_.end() || !coverageRouteAuthorityMatches(remembered->authority)) return;
-  if (coverage_route_session_ == message->session_id) {
-    if (stamp < coverage_route_stamp_ ||
-        (message->epoch == coverage_route_epoch_ && message->sequence_id <= coverage_route_sequence_) ||
-        (message->epoch != coverage_route_epoch_ &&
-         (message->kind != message->START || stamp <= coverage_route_stamp_))) return;
-  }
   Eigen::Isometry3d navigation_from_path = Eigen::Isometry3d::Identity();
   if (message->header.frame_id != world_frame_) {
     try {
@@ -105,6 +95,21 @@ void PlannerNode::onCoverageLocalPath(mgg_msgs::msg::LocalPath::ConstSharedPtr m
       navigation_from_path.translation() = Eigen::Vector3d(t.x, t.y, t.z);
       if (!navigation_from_path.matrix().allFinite()) return;
     } catch (const tf2::TransformException&) { return; }
+  }
+  // Where the robot is heading, whether or not the path extends the skeleton.
+  {
+    const auto& p = message->poses.back().position;
+    noteCoveragePathEnd(navigation_from_path * Eigen::Vector3d(p.x, p.y, p.z));
+  }
+  const auto remembered = std::find_if(coverage_route_authorities_.begin(), coverage_route_authorities_.end(),
+      [&](const auto& item) { return item.session == message->session_id && item.request == message->request_id &&
+          item.guidance_sequence == message->guidance_sequence_id && item.stamp_ns <= stamp; });
+  if (remembered == coverage_route_authorities_.end() || !coverageRouteAuthorityMatches(remembered->authority)) return;
+  if (coverage_route_session_ == message->session_id) {
+    if (stamp < coverage_route_stamp_ ||
+        (message->epoch == coverage_route_epoch_ && message->sequence_id <= coverage_route_sequence_) ||
+        (message->epoch != coverage_route_epoch_ &&
+         (message->kind != message->START || stamp <= coverage_route_stamp_))) return;
   }
   std::vector<mgg::StateVec> route;
   route.reserve(message->poses.size());

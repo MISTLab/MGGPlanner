@@ -1,5 +1,6 @@
 #include "mgg_ros/planner_node.h"
 #include "mgg_core/trail_route.h"
+#include "mgg_core/local_planner.h"
 #include <nlohmann/json.hpp>
 #include <set>
 #include <algorithm>
@@ -60,7 +61,8 @@ Json authorityJson(const mgg::MolaSnapshotRequest& authority) {
 
 struct CoverageAttemptState {
   struct Offer { mgg::CoverageCellId cell; mgg::CoverageRevision evidence; Json wire; };
-  struct Peer { std::uint64_t boot=0, sequence=0; std::set<std::uint64_t> retired; Json snapshot; };
+  // received_s: when its latest snapshot last arrived, by this robot's clock.
+  struct Peer { std::uint64_t boot=0, sequence=0; std::set<std::uint64_t> retired; Json snapshot; double received_s=0; };
   struct Result { mgg::CoverageCellId cell; mgg::CoverageRevision evidence; Json wire; };
   struct DroneAdmission {
     std::string session, request;
@@ -298,7 +300,101 @@ bool PlannerNode::recordCoverageAttempt(const mgg::CoverageCellId& cell,
   return true;
 }
 
-namespace { constexpr std::size_t kTrailPoints = 600; }
+namespace {
+constexpr std::size_t kTrailPoints = 600;
+// A well-formed [x, y] of a peer's snapshot.
+std::optional<Eigen::Vector2d> pointFrom(const Json& value) {
+  if (!value.is_array() || value.size() != 2 || !value[0].is_number() || !value[1].is_number() ||
+      !std::isfinite(value[0].get<double>()) || !std::isfinite(value[1].get<double>()))
+    return std::nullopt;
+  return Eigen::Vector2d(value[0].get<double>(), value[1].get<double>());
+}
+}
+
+std::optional<Eigen::Vector2d> PlannerNode::coveragePosition() const {
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active) return std::nullopt;
+  return (active->deployment_from_component * active->component_from_navigation *
+      current_state_.head<3>()).head<2>().eval();
+}
+
+void PlannerNode::noteCoveragePathEnd(const Eigen::Vector3d& navigation_point) {
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active || !navigation_point.allFinite()) return;
+  coverage_path_end_ = {(active->deployment_from_component * active->component_from_navigation *
+      navigation_point).head<2>().eval(), now().seconds()};
+}
+
+std::optional<Eigen::Vector2d> PlannerNode::coverageHeading() const {
+  if (objectiveRouteIsGuidance() && coverage_target_position_)
+    return coverage_target_position_->head<2>().eval();
+  if (coverage_path_end_ && std::abs(now().seconds() - coverage_path_end_->second) <= kPeerIntentS)
+    return coverage_path_end_->first;
+  // A robot going nowhere is heading for where it stands.
+  return coveragePosition();
+}
+
+std::vector<PlannerNode::PeerIntent> PlannerNode::peerIntents() const {
+  std::vector<PeerIntent> intents;
+  if (!coverage_attempts_ || !coverage_) return intents;
+  const double now_s = now().seconds();
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+            coverage_->revision().deployment_frame ||
+        std::abs(now_s - peer.received_s) > kPeerIntentS) continue;
+    const auto at = peer.snapshot.find("position");
+    const auto position = at == peer.snapshot.end() ? std::nullopt : pointFrom(*at);
+    if (!position) continue;
+    // A peer that sends no heading is heading for where it is.
+    const auto heading = peer.snapshot.find("heading");
+    const auto to = heading == peer.snapshot.end() ? std::nullopt : pointFrom(*heading);
+    intents.push_back({source, peer.snapshot.value("robot_type", 0) != 3, *position,
+                       to.value_or(*position)});
+  }
+  return intents;
+}
+
+bool PlannerNode::keepsTargetFrom(const PeerIntent& peer) const {
+  const auto at = coveragePosition();
+  if (!at || !coverage_target_position_) return false;
+  const double own = (coverage_target_position_->head<2>() - *at).norm();
+  const double theirs = (peer.heading - peer.at).norm();
+  return std::abs(own - theirs) <= mgg::CoverageGrid::kCellSizeM
+      ? static_cast<int>(planning_params_.robot_id) < peer.robot : own < theirs;
+}
+
+std::vector<Eigen::Vector2d> PlannerNode::peerPoints(bool driven) const {
+  std::vector<Eigen::Vector2d> points;
+  if (!coverage_attempts_ || !coverage_) return points;
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    // Peer input: same deployment only, well-formed pairs only, bounded.
+    // A drone (type 3) flies its trail: seen, not driven.
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+            coverage_->revision().deployment_frame ||
+        (peer.snapshot.value("robot_type", 0) != 3) != driven) continue;
+    const auto trail = peer.snapshot.find("trail");
+    if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
+    for (const auto& value : *trail)
+      if (const auto point = pointFrom(value)) points.push_back(*point);
+  }
+  return points;
+}
+
+std::vector<Eigen::Vector2d> PlannerNode::peerLive() const {
+  std::vector<Eigen::Vector2d> points;
+  for (const auto& peer : peerIntents()) {
+    points.push_back(peer.at);
+    // The line between too, a point every kVisitedStepM, so that no robot
+    // slips in between: only to a heading point within the lidar's reach
+    // over floor. To one farther the way is not the straight line.
+    const Eigen::Vector2d to = peer.heading - peer.at;
+    for (double along = kVisitedStepM; to.norm() <= kFrontierReachM && along < to.norm();
+         along += kVisitedStepM)
+      points.push_back(peer.at + to.normalized() * along);
+    if (to.norm() > 0) points.push_back(peer.heading);
+  }
+  return points;
+}
 
 std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
   std::vector<geometry_msgs::msg::Point> visited;
@@ -309,24 +405,19 @@ std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
       active->component_from_navigation.inverse() * active->deployment_from_component.inverse();
   const double z = (active->deployment_from_component * active->component_from_navigation *
       current_state_.head<3>()).z();
-  const auto add = [&](double x, double y) {
-    const Eigen::Vector3d placed = navigation_from_deployment * Eigen::Vector3d(x, y, z);
-    geometry_msgs::msg::Point point;
-    point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
-    visited.push_back(point);
+  const auto add = [&](const std::vector<Eigen::Vector2d>& points) {
+    for (const auto& at : points) {
+      const Eigen::Vector3d placed = navigation_from_deployment * Eigen::Vector3d(at.x(), at.y(), z);
+      geometry_msgs::msg::Point point;
+      point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
+      visited.push_back(point);
+    }
   };
-  if (!coverage_attempts_) return visited;
-  for (const auto& [source, peer] : coverage_attempts_->peers) {
-    // Peer input: same deployment only, well-formed pairs only, bounded.
-    if (peer.snapshot.value("deployment_frame", std::string{}) !=
-        coverage_->revision().deployment_frame) continue;
-    const auto trail = peer.snapshot.find("trail");
-    if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
-    for (const auto& point : *trail)
-      if (point.is_array() && point.size() == 2 && point[0].is_number() && point[1].is_number() &&
-          std::isfinite(point[0].get<double>()) && std::isfinite(point[1].get<double>()))
-        add(point[0].get<double>(), point[1].get<double>());
-  }
+  // The other robots' trails, the drone's too, and where each is and is
+  // heading: all count as seen in the local planner's gain.
+  add(peerPoints(true));
+  add(peerPoints(false));
+  add(peerLive());
   return visited;
 }
 
@@ -498,20 +589,23 @@ void PlannerNode::publishCoverageAttempts() {
   for(const auto& [_,result]:state.results) snapshot["results"].push_back(result.wire);
   auto operator_snapshot=snapshot;
   // For the other robots only: the most recent kTrailPoints of this robot's
-  // trail. A ground robot's only: the drone scouts ahead, and ground the
-  // drone has flown over is still ground to explore.
+  // trail, where it is and where it is heading. A drone's too: ground it
+  // has flown over, or is flying to, is not another robot's to explore.
+  const auto wire=[](const Eigen::Vector2d& point) {
+    return Json::array({std::round(point.x()*10)/10,std::round(point.y()*10)/10});
+  };
   snapshot["trail"]=Json::array();
   // The points' heights, in the same order (null: none).
   snapshot["trail_z"]=Json::array();
   const bool heights=coverage_visited_z_.size()==coverage_visited_.size();
-  for(std::size_t i=!objectiveRouteIsGuidance() ? coverage_visited_.size() :
-      coverage_visited_.size()>kTrailPoints ? coverage_visited_.size()-kTrailPoints : 0;
+  for(std::size_t i=coverage_visited_.size()>kTrailPoints ? coverage_visited_.size()-kTrailPoints : 0;
       i<coverage_visited_.size();++i) {
-    snapshot["trail"].push_back({std::round(coverage_visited_[i].x()*10)/10,
-                                 std::round(coverage_visited_[i].y()*10)/10});
+    snapshot["trail"].push_back(wire(coverage_visited_[i]));
     snapshot["trail_z"].push_back(heights && std::isfinite(coverage_visited_z_[i])
         ? Json(std::round(coverage_visited_z_[i]*10)/10) : Json());
   }
+  if(const auto at=coveragePosition()) snapshot["position"]=wire(*at);
+  if(const auto heading=coverageHeading()) snapshot["heading"]=wire(*heading);
   operator_snapshot["offers"]=Json::array();
   operator_snapshot["results"]=Json::array();
   const auto operator_content=operator_snapshot.dump();
@@ -579,6 +673,8 @@ void PlannerNode::onCoveragePeerState(std_msgs::msg::String::ConstSharedPtr mess
     auto& state=*coverage_attempts_;
     if(!state.peers.count(source) && state.peers.size()>=32) return;
     auto& peer=state.peers[source];
+    // The same snapshot, sent again: the robot is still where it said.
+    if(peer.boot==boot && sequence==peer.sequence) peer.received_s=now().seconds();
     if(peer.retired.count(boot) || (peer.boot==boot && sequence<=peer.sequence) ||
         (peer.boot==boot && peer.snapshot.at("robot_type")!=snapshot.at("robot_type"))) return;
     if(peer.boot && peer.boot!=boot) {
@@ -592,7 +688,7 @@ void PlannerNode::onCoveragePeerState(std_msgs::msg::String::ConstSharedPtr mess
     if(changed) for(const auto& [id,cell]:coverage_->cells())
       for(unsigned t=0;t<cell.failures.size();++t)
         if(cell.failures[t].attempt.source_robot==source) coverage_->withdrawFailure(id,t);
-    peer.boot=boot; peer.sequence=sequence; peer.snapshot=snapshot;
+    peer.boot=boot; peer.sequence=sequence; peer.snapshot=snapshot; peer.received_s=now().seconds();
     for(const auto& result:snapshot.at("results")) {
       if(result.at("source_robot")!=planning_params_.robot_id || !result.at("terminal").get<bool>()) continue;
       const auto id=cellFrom(result.at("cell"));

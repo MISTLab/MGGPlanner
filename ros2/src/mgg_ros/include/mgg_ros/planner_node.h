@@ -154,24 +154,72 @@ class PlannerNode : public rclcpp::Node {
       std::vector<geometry_msgs::msg::Point>& route);
   std::optional<mgg::CoverageCellId> coverage_target_cell_;
   std::optional<Eigen::Vector3d> coverage_target_position_;
+  // How near a stall must be to the held target to give it up for good:
+  // kFrontierReachM, or as far as the target lay from the trails.
+  double coverage_target_reach_m_ = 0;
+  // Attribution only. Why the last search for a ground target offered no
+  // frontier: how many were another robot's (or held back behind one), in a
+  // cell already looked at, beside a spent spot, off this floor. And what
+  // the last selection cost.
+  struct TargetRefusals { int claimed = 0, looked = 0, spent = 0, level = 0; };
+  std::optional<TargetRefusals> coverage_refused_;
+  double coverage_select_ms_ = 0;
   static constexpr double kTargetArrivedM = 2.0;
   // A held ground target is dropped once the robot has come no nearer to it,
   // along its route, by kTargetProgressM for kTargetStalledS: blocked, or
   // driving back and forth short of it (a dead end's last 3 m, 2026-11-06).
-  // Within kFrontierReachM of it, it is never offered again.
+  // On the last leg to it, it is never offered again.
   static constexpr double kTargetStalledS = 10.0, kTargetProgressM = 0.5;
   struct TargetProgress {
     double route_m = 0;  // Its route's length from the robot, at its shortest.
     double since_s = 0;  // When that was last shortened by kTargetProgressM.
+    bool peer_near = false;  // A ground robot was within kPeerNearM since then.
   };
   std::optional<TargetProgress> coverage_progress_;
   // This robot's trail in the deployment frame, a point every kVisitedStepM,
   // and the points' heights (as many, or the trail has none);
-  // sent to the other robots; theirs go to the local planner.
+  // sent to the other robots.
   static constexpr double kVisitedStepM = 2.0;
   std::vector<Eigen::Vector2d> coverage_visited_;
   std::vector<double> coverage_visited_z_;
+  /// What the local planner counts as another robot's trail in its gain
+  /// (navigation frame): the other robots' trails, and where each is, its
+  /// heading point and the line between.
   std::vector<geometry_msgs::msg::Point> coverageVisited() const;
+  // What a robot tells the others beside its trail: where it is and its
+  // heading point (the ground target it holds, else the end of its latest
+  // path, else where it stands). A peer's lapse kPeerIntentS after its last
+  // snapshot arrived.
+  static constexpr double kPeerIntentS = 5.0;
+  struct PeerIntent {
+    int robot = 0;
+    bool ground = true;  // Not a drone: a body in a ground robot's way.
+    Eigen::Vector2d at, heading;
+  };
+  std::vector<PeerIntent> peerIntents() const;
+  /// Claims. A frontier within kTrailSeenM of another robot's heading point
+  /// is that robot's: not offered. Two robots holding targets that close
+  /// settle it here: true when this one, nearer to its own target, keeps it
+  /// (as near within a cell: the lower id).
+  bool keepsTargetFrom(const PeerIntent& peer) const;
+  // Targets that stalled with a ground robot within kPeerNearM, and where
+  // this robot stood then: not spent, and not offered again while a robot
+  // is within kTrailSeenM of that spot.
+  static constexpr double kPeerNearM = 3.0;
+  struct HeldBack { Eigen::Vector3d target; Eigen::Vector2d stalled_at; };
+  std::vector<HeldBack> coverage_held_back_;
+  /// The other robots' trails in the deployment frame. Driven: the ground
+  /// robots', ground a robot can route over. Otherwise the drone's.
+  std::vector<Eigen::Vector2d> peerPoints(bool driven) const;
+  /// Where each peer is, its heading point and the line between (a point
+  /// every kVisitedStepM, to a heading point within kFrontierReachM).
+  std::vector<Eigen::Vector2d> peerLive() const;
+  /// This robot's position and heading point in the deployment frame.
+  std::optional<Eigen::Vector2d> coveragePosition() const;
+  std::optional<Eigen::Vector2d> coverageHeading() const;
+  // The end of this robot's latest path (deployment frame), and when planned.
+  std::optional<std::pair<Eigen::Vector2d, double>> coverage_path_end_;
+  void noteCoveragePathEnd(const Eigen::Vector3d& navigation_point);
   /// Where the robots have been, in the navigation frame: the other
   /// robots' trails and the drone's own, bar its last 4 m.
   std::shared_ptr<const std::vector<Eigen::Vector2d>> droneTrail() const;
@@ -201,7 +249,8 @@ class PlannerNode : public rclcpp::Node {
   /// a trail.
   static constexpr double kTrailReachM = 6.0;
   /// A ground frontier farther than this from every trail was seen across a
-  /// wall or a drop, past the lidar's reach over floor: never a target.
+  /// wall or a drop, past the lidar's reach over floor: a target only when
+  /// no frontier lies between kTrailSeenM and this far from a trail.
   static constexpr double kFrontierReachM = 15.0;
   bool coverageTrailRoute(const Eigen::Vector3d& goal,
                           std::vector<geometry_msgs::msg::Point>& route) const;

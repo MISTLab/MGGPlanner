@@ -31,6 +31,7 @@ struct CoverageRoutesTestPeer {
   static void transform(PlannerNode& node, const geometry_msgs::msg::TransformStamped& transform) {
     node.tf_buffer_->setTransform(transform, "test", true);
   }
+  static auto heading(const PlannerNode& node) { return node.coverageHeading(); }
 };
 namespace {
 struct RouteRig {
@@ -118,5 +119,23 @@ TEST_F(PlannerCoverageRoutes, CaptureFrameTransformPlacesCertifiedRoute) {
   for (auto& pose : rig.path.poses) pose.position.x -= 4;
   CoverageRoutesTestPeer::receive(*rig.node, rig.path);
   EXPECT_TRUE(CoverageRoutesTestPeer::skeleton(*rig.node).portal({1, {8.5, .5, .5}}));
+}
+TEST_F(PlannerCoverageRoutes, APathAnsweringNoTargetStillTellsWhereTheRobotIsHeading) {
+  RouteRig rig;
+  const Eigen::Vector2d end(8.5, .5);
+  // Another session's path says nothing of this one.
+  auto wrong = rig.path;
+  wrong.session_id = "old-session";
+  CoverageRoutesTestPeer::receive(*rig.node, wrong);
+  auto heading = CoverageRoutesTestPeer::heading(*rig.node);
+  EXPECT_TRUE(!heading || (*heading - end).norm() > 1);
+  // Roaming, the path answers guidance that set no target: no passage is
+  // added for it, but its end is where the robot is heading.
+  ++rig.path.guidance_sequence_id;
+  CoverageRoutesTestPeer::receive(*rig.node, rig.path);
+  EXPECT_EQ(CoverageRoutesTestPeer::skeleton(*rig.node).portals().size(), 1u);
+  heading = CoverageRoutesTestPeer::heading(*rig.node);
+  ASSERT_TRUE(heading);
+  EXPECT_NEAR((*heading - end).norm(), 0, 1e-6);
 }
 }  // namespace mgg_ros

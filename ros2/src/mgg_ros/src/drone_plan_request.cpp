@@ -302,6 +302,7 @@ bool PlannerNode::answerDronePlanRequest(
   for (const auto& state : best_path_) response->path.push_back(toPoseMsg(state));
   response->status = mgg_msgs::srv::PlannerSrv::Response::FORWARD;
   rememberCoverageDroneGoal(*request, *response);
+  noteCoveragePathEnd(best_path_.back().head<3>());
   return true;
 }
 

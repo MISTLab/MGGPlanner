@@ -151,7 +151,10 @@ void PlannerNode::guidanceTick() {
           complete = plan_response->status == kStatusComplete;
           reason = route.empty() ? "waiting for a viewpoint" : "selector viewpoint";
         } else if (mode.mode == mode.EXPLORE && coverage_) {
+          const auto began = std::chrono::steady_clock::now();
           guidance_target_ = selectCoverageTarget(route);
+          coverage_select_ms_ = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - began).count();
           reason = guidance_target_ ? "committed coverage cell" :
               "waiting for reachable coverage work";
           complete = !guidance_target_ && coverageComplete() &&
