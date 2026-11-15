@@ -169,6 +169,15 @@ class LocalPlanningCore {
   /// Retained paths entering them, or every retained path when the zones
   /// have no transform, are invalidated at once (takeInvalidations).
   void setNoGoZones(const NoGoZones& zones, const std::string& frame_id = {});
+  /// Where other robots, no narrower than this one, were reported blocked
+  /// (x, y in `frame_id`; z the seconds each is still kept away from):
+  /// exploration keeps a body's radius from them as from this robot's own.
+  /// A call replaces the set.
+  void setSharedBlocked(const std::vector<Eigen::Vector3d>& spots,
+                        const std::string& frame_id = {});
+  /// This robot's own blocked spots, odometry frame: x, y and the seconds
+  /// each is still kept away from.
+  std::vector<Eigen::Vector3d> blockedSpots() const;
   /// Ignored unless it is for the current session and epoch.
   ///
   /// The executing path, which the next plan extends, follows from two
@@ -325,6 +334,12 @@ class LocalPlanningCore {
   };
   std::vector<BlockedSpot> blocked_;
   double blocked_forget_s_ = kBlockedForgetS;
+  struct SharedBlocked {
+    Eigen::Vector2d at;
+    std::chrono::steady_clock::time_point until;
+  };
+  std::vector<SharedBlocked> shared_blocked_;
+  std::string shared_blocked_frame_;
 
   std::map<std::uint64_t, Retained> retained_;
   std::uint64_t next_sequence_ = 1;

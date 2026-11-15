@@ -65,6 +65,7 @@ class LocalPlannerNode : public rclcpp::Node {
   void onFeedback(const mgg_msgs::msg::LocalPathFeedback& msg);
   void onGuidance(const mgg_msgs::msg::GlobalGuidance& msg);
   void onNoGoZones(const geometry_msgs::msg::PoseArray& msg);
+  void onSharedBlocked(const geometry_msgs::msg::PoseArray& msg);
   void onSetMode(const SetMode::Request& request, SetMode::Response& response);
   /// One planning cycle, as the planning_period_s timer runs it.
   void planCycle();
@@ -120,6 +121,11 @@ class LocalPlannerNode : public rclcpp::Node {
       feedback_sub_;
   rclcpp::Subscription<mgg_msgs::msg::GlobalGuidance>::SharedPtr guidance_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr no_go_sub_;
+  // Trouble spots: this robot's blocked spots go to the global planner,
+  // which sends them to the other robots; theirs come back.
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr blocked_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr shared_blocked_sub_;
+  std::size_t blocked_published_ = 0;
   rclcpp::Service<SetMode>::SharedPtr set_mode_srv_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

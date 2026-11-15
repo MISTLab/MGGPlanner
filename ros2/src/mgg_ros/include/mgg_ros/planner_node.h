@@ -158,10 +158,10 @@ class PlannerNode : public rclcpp::Node {
   // kFrontierReachM, or as far as the target lay from the trails.
   double coverage_target_reach_m_ = 0;
   // Attribution only. Why the last search for a ground target offered no
-  // frontier: how many were another robot's (or held back behind one), in a
-  // cell already looked at, beside a spent spot, off this floor. And what
-  // the last selection cost.
-  struct TargetRefusals { int claimed = 0, looked = 0, spent = 0, level = 0; };
+  // frontier: how many were another robot's or held back, where a robot
+  // tipped or was blocked, in a cell already looked at, beside a spent
+  // spot, off this floor. And what the last selection cost.
+  struct TargetRefusals { int claimed = 0, closed = 0, looked = 0, spent = 0, level = 0; };
   std::optional<TargetRefusals> coverage_refused_;
   double coverage_select_ms_ = 0;
   static constexpr double kTargetArrivedM = 2.0;
@@ -206,12 +206,36 @@ class PlannerNode : public rclcpp::Node {
   /// settle it here: true when this one, nearer to its own target, keeps it
   /// (as near within a cell: the lower id).
   bool keepsTargetFrom(const PeerIntent& peer) const;
-  // Targets that stalled with a ground robot within kPeerNearM, and where
-  // this robot stood then: not spent, and not offered again while a robot
-  // is within kTrailSeenM of that spot.
+  // A target released for lack of progress (10 s, on the way or with a
+  // ground robot within kPeerNearM) and where this robot stood then: not
+  // spent, and not offered to it again until it has moved kTrailSeenM from
+  // there. Bounded: the newest 32.
   static constexpr double kPeerNearM = 3.0;
   struct HeldBack { Eigen::Vector3d target; Eigen::Vector2d stalled_at; };
   std::vector<HeldBack> coverage_held_back_;
+  /// Trouble spots. A place where a robot was reported blocked (it did not
+  /// move as commanded) is shared, and a robot at least as wide as the
+  /// reporter treats it as its own: kept a body's radius from while
+  /// exploring, until the reporter's own five minutes are over. Where a
+  /// robot tipped is a no-go zone for every platform already (SwarmDeck
+  /// shares those). No target is offered or held in either.
+  struct BlockedSpot { Eigen::Vector2d at; double until_s = 0; };  // Deployment frame, this node's clock.
+  static constexpr std::size_t kBlockedSent = 16;
+  // This robot's own, as its local planner reports them (blocked_spots).
+  std::vector<BlockedSpot> coverage_blocked_;
+  void onBlockedSpots(geometry_msgs::msg::PoseArray::ConstSharedPtr msg);
+  /// The other ground robots' that apply to this one: not expired, from a
+  /// robot no wider than this one.
+  std::vector<BlockedSpot> peerBlocked() const;
+  /// This robot's width: the shorter side of its body.
+  double bodyWidth() const;
+  /// Whether a point (deployment frame) lies in a no-go zone or within a
+  /// body's radius of a blocked spot, this robot's or a shared one.
+  bool inTroubleSpot(const Eigen::Vector3d& deployment_point);
+  /// Hands the shared spots to the local planner (shared_blocked_spots).
+  void publishSharedBlocked();
+  rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr blocked_spots_sub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr shared_blocked_pub_;
   /// The other robots' trails in the deployment frame. Driven: the ground
   /// robots', ground a robot can route over. Otherwise the drone's.
   std::vector<Eigen::Vector2d> peerPoints(bool driven) const;
