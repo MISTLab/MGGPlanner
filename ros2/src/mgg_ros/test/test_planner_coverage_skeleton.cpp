@@ -1339,37 +1339,6 @@ TEST_F(PlannerCoverageSkeleton, GroundArrivalFilterDoesNotChangeAerialRepresenta
   ASSERT_TRUE(again);
   EXPECT_EQ(first->position, again->position);
 }
-
-TEST_F(PlannerCoverageSkeleton, ADroneWithNothingOpenFliesOverTheRobotsTrailsToWhereItHasNotFlown) {
-  // No viewpoint in its window (no scan) and none left behind. A ground
-  // robot has driven 30 m east from where the drone is.
-  SkeletonRig rig(false,{},true);
-  CoverageSkeletonTestPeer::sample(*rig.node,0,0,.1,1.5);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageAttemptTestPeer::configure(*rig.node,1,3);
-  std::vector<geometry_msgs::msg::Point> route;
-  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node,route));
-  const auto rev=*CoverageAttemptTestPeer::cell(*rig.node,
-      *CoverageSkeletonTestPeer::selectedCell(*rig.node)).evidence;
-  using Json=nlohmann::json;
-  // Alone it has nowhere to go.
-  EXPECT_TRUE(CoverageSkeletonTestPeer::dronePlan(*rig.node)->path.empty());
-  const Json evidence{{"map_epoch",rev.map_epoch},{"map_revision",rev.map_revision},
-      {"solution_order",{rev.solution_revision,rev.solution_optimizer}},{"solution_origin",rev.solution_origin}};
-  Json trail=Json::array();
-  for (double x=0;x<=30;x+=2) trail.push_back({x,0.0});
-  const Json peer{{"version",1},{"source_robot",2},{"robot_type",1},{"boot",1},{"sequence",1},
-      {"deployment_frame",rev.deployment_frame},{"evidence",evidence},
-      {"component_id",rig.request.component_id},{"geometry_revision",rig.request.geometry_revision},
-      {"offers",Json::array()},{"results",Json::array()},{"trail",trail}};
-  CoverageAttemptTestPeer::receive(*rig.node,peer);
-  const auto response=CoverageSkeletonTestPeer::dronePlan(*rig.node);
-  ASSERT_GE(response->path.size(),3u);
-  // Along its trail, as far as the first point the drone has not been near.
-  for (const auto& pose : response->path) EXPECT_NEAR(pose.position.y,0,1e-6);
-  EXPECT_GE(response->path.back().position.x,8.0);
-  EXPECT_LE(response->path.back().position.x,12.0);
-}
 }  // namespace mgg_ros
 
 // What exploring robots tell each other, and what each does with it.
@@ -1576,9 +1545,9 @@ TEST_F(PlannerCoverageSkeleton, APeersPositionHeadingPointAndTheLineBetweenCount
   EXPECT_EQ(others.size(), 2u);
 }
 
-TEST_F(PlannerCoverageSkeleton, ARobotFollowingTheDroneDoesNotCoverItsGoalsWithItsHeadingLine) {
+TEST_F(PlannerCoverageSkeleton, OtherRobotsNeverCloseADronesViewpoints) {
   // The drone has flown 10 m along x; viewpoints within kDroneVisitedM of
-  // its trail (droneTrail) are no goals.
+  // its own trail (droneTrail), bar its last 4 m, are no goals.
   SkeletonRig drone(false, {}, true);
   CoverageSkeletonTestPeer::sample(*drone.node, 0, 0, .1, 1.5);
   CoverageSkeletonTestPeer::refresh(*drone.node);
@@ -1593,18 +1562,22 @@ TEST_F(PlannerCoverageSkeleton, ARobotFollowingTheDroneDoesNotCoverItsGoalsWithI
       return (point - Eigen::Vector2d(x, y)).norm() < 1e-6;
     });
   };
-  // A ground robot 3 m off the drone's trail is following it: where it is
-  // counts, its heading point and the line to it do not, or it would take
-  // the goals ahead of the drone.
-  CoverageSkeletonTestPeer::peer(*drone.node, 1, 0, {}, {{4, 3}}, {{14, 3}});
-  EXPECT_TRUE(in_trail(4, 3));
-  EXPECT_FALSE(in_trail(8, 3));
+  EXPECT_TRUE(in_trail(6, 0));
+  EXPECT_FALSE(in_trail(8, 0));
+  // A ground robot has driven beside the drone's way, stands ahead of it and
+  // heads on: none of it closes a viewpoint. (With five ground robots' trails
+  // through the hangar and the one tunnel out, nothing was left open and the
+  // drone hovered beside its pad: SubT, 2026-11-14.)
+  CoverageSkeletonTestPeer::peer(*drone.node, 1, 0, {{4, 3}, {6, 3}, {8, 3}}, {{10, 3}}, {{20, 3}});
+  EXPECT_FALSE(in_trail(4, 3));
+  EXPECT_FALSE(in_trail(10, 3));
   EXPECT_FALSE(in_trail(14, 3));
-  // One elsewhere is going its own way: its heading line counts.
-  CoverageSkeletonTestPeer::peer(*drone.node, 1, 0, {}, {{4, 9}}, {{14, 9}});
-  EXPECT_TRUE(in_trail(4, 9));
-  EXPECT_TRUE(in_trail(8, 9));
-  EXPECT_TRUE(in_trail(14, 9));
+  EXPECT_FALSE(in_trail(20, 3));
+  EXPECT_EQ(CoverageSkeletonTestPeer::droneTrail(*drone.node)->size(), 4u);
+  // They still count as seen in a ground robot's local gain.
+  const auto others = CoverageSkeletonTestPeer::others(*drone.node);
+  EXPECT_TRUE(among(others, 4, 3));
+  EXPECT_TRUE(among(others, 20, 3));
 }
 
 TEST_F(PlannerCoverageSkeleton, ADronesTrailIsSeenNotDriven) {

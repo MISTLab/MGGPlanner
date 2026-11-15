@@ -34,6 +34,17 @@ AerialLocalPlanner::AerialLocalPlanner(const MapInterface& map,
 
 bool AerialLocalPlanner::bodyClear(const Eigen::Vector3d& p,
                                    const Eigen::Vector3d& first) const {
+  // Nothing occupied within kUnderM under the body, floor or robot alike,
+  // except within kStartM of the path's first pose: the drone is there (on
+  // its pad, or hovering low), and may leave. Before, only the body's own
+  // box counted, and a route flew as low as it certified: 0.28 m over a
+  // parked Bunker on the way home, and below 1.0 m above the floor for 26 s
+  // of that flight (never while exploring: SubT, 2026-11-15).
+  if ((p - first).head<2>().norm() > kStartM &&
+      map_.getBoxStatus(p - Eigen::Vector3d(0, 0, (body_.z() + kUnderM) / 2),
+                        Eigen::Vector3d(body_.x(), body_.y(), kUnderM),
+                        false) == VoxelStatus::kOccupied)
+    return false;
   if (map_.getBoxStatus(p, body_, true) == VoxelStatus::kFree) return true;
   const double res = map_.getResolution();
   if ((p - first).norm() > kBlindRadiusM + body_.norm() / 2 + res) return false;

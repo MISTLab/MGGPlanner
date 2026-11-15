@@ -1470,7 +1470,12 @@ LocalPlanningParams droneParams() {
 }  // namespace
 
 TEST(LocalPlanningCoreAerial, ClimbsOverAWallThroughKnownFreeSpaceOnly) {
-  const DroneTunnel tunnel;
+  // The wall 1.4 m high here: over it the drone keeps its 0.6 m underneath
+  // (kUnderM), which the fixture's 1.0 m gap under the roof has no room for.
+  DroneTunnel tunnel;
+  tunnel.wall = Eigen::AlignedBox3d(Eigen::Vector3d(3.1, -2.5, -0.1),
+                                    Eigen::Vector3d(3.5, 2.5, 1.3));
+  tunnel.scene.solids.back() = {tunnel.wall.min(), tunnel.wall.max()};
   LocalPlanningCore core(droneParams());
   const StateVec pose(0, 0, 1.5, 0);
   core.onOdometry(pose);
@@ -1480,7 +1485,7 @@ TEST(LocalPlanningCoreAerial, ClimbsOverAWallThroughKnownFreeSpaceOnly) {
   ASSERT_TRUE(result.path) << result.reason;
   const auto& poses = result.path->poses;
   EXPECT_EQ(poses.front(), pose);
-  // Over the wall, through the 2.2-3.0 m gap, its body never touching it;
+  // Over the wall, through the gap above it, its body never touching it;
   // the shadowed target behind the wall is unknown, so it stops short.
   EXPECT_GT(poses.back().x(), 3.5);
   EXPECT_FALSE(result.path->reaches_goal);
@@ -1587,6 +1592,38 @@ TEST(LocalPlanningCoreAerial, RoundsAWallsEndWithoutCuttingItsCorner) {
     const auto result = core.plan(soon());
     EXPECT_TRUE(result.path) << "start y " << y0 << ": " << result.reason;
   }
+}
+
+TEST(LocalPlanningCoreAerial, KeepsItsFreeSpaceUnderItOverARobot) {
+  // A robot's height of obstacle (0.6 m) across the tunnel, between the drone,
+  // 1.3 m above the floor, and its target. Before, it flew straight over,
+  // its underside 0.55 m above it: a route flew as low as its body certified
+  // (0.28 m over a parked Bunker on the way home: SubT, 2026-11-15).
+  DroneTunnel tunnel;
+  tunnel.scene.solids.pop_back();
+  const Eigen::AlignedBox3d robot(Eigen::Vector3d(1.7, -2.5, -0.1),
+                                  Eigen::Vector3d(2.3, 2.5, 0.5));
+  tunnel.scene.solids.push_back({robot.min(), robot.max()});
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 0, 1.2, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(4.0, 0, 1.2))).accepted);
+  const auto result = core.plan(soon());
+  ASSERT_TRUE(result.path) << result.reason;
+  const auto& poses = result.path->poses;
+  EXPECT_GT(poses.back().x(), 2.6);
+  // Wherever the body is over the robot, its underside is 0.6 m above it
+  // (AerialLocalPlanner::kUnderM).
+  const Eigen::Vector3d half(0.3, 0.3, 0.15);
+  for (size_t i = 1; i < poses.size(); ++i)
+    for (int k = 0; k <= 50; ++k) {
+      const Eigen::Vector3d p =
+          poses[i - 1].head<3>() + (poses[i] - poses[i - 1]).head<3>() * (k / 50.0);
+      if (std::abs(p.x() - 2.0) < 0.3 + half.x())
+        EXPECT_GE(p.z() - half.z(), robot.max().z() + 0.6)
+            << p.transpose();
+    }
 }
 
 TEST(LocalPlanningCoreAerial, FliesOntoAnExplorationViewpoint) {
