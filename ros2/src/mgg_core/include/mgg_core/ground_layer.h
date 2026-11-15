@@ -78,16 +78,31 @@ class GroundLayer {
   /// and synthetic standing-start columns never provide a search destination.
   /// Reads the same retained columns as the exported terrain layer.
   std::optional<double> observedGroundHeight(const Eigen::Vector2d& position) const;
+  /// Attribution only: the column that refused a footprint (refusedUnder).
+  struct RefusedColumn {
+    GroundVerdict verdict = GroundVerdict::kUnknown;
+    Eigen::Vector2d centre = Eigen::Vector2d::Zero();
+    /// Its own ground, where it was observed.
+    std::optional<double> ground_z;
+    /// A drop the footprint clears, but by less than the margin.
+    bool margin = false;
+    /// Under the footprint where the robot stands, and nearer.
+    bool under_standing = false;
+    /// Under a footprint the robot has driven (a drop stays refused).
+    bool swept = false;
+  };
   /// Whether a footprint of `size` centred at `at`, facing `heading`,
   /// overlaps a column exported as refused (occupancy 100): Nav2's costmap
   /// would put that footprint on lethal terrain. A drop counts within
   /// `drop_margin` of the footprint too. A column under the same footprint
   /// at `standing` (its centre, and heading in [3]), where the robot stands,
   /// counts only once the footprint's centre comes nearer it: the robot is
-  /// on it, and may leave it, but not go further onto it.
+  /// on it, and may leave it, but not go further onto it. `why`, if given,
+  /// names the column that refused.
   bool refusedUnder(const Eigen::Vector2d& at, double heading,
                     const Eigen::Vector2d& size, double drop_margin = 0,
-                    const StateVec* standing = nullptr) const;
+                    const StateVec* standing = nullptr,
+                    RefusedColumn* why = nullptr) const;
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
   Eigen::Vector2d origin() const { return origin_; }

@@ -285,7 +285,7 @@ bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
   if (under) under->head<3>() += robot_.offsetForHeading((*under)[3]);
   return !layer_.refusedUnder(body.head<2>(), heading,
                               robot_.getPlanningSize().head<2>(), drop_margin,
-                              under ? &*under : nullptr);
+                              under ? &*under : nullptr, &footprint_refusal_.column);
 }
 bool LocalPlanner::footprintsOffRefusedTerrain(
     const LocalPathPlan& path) const {
@@ -312,8 +312,14 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
   // down a SubT tube, the half turn on the spot this swept for a path on up
   // it caught the tube's wall foot (2026-10-26). A forward path sweeps the
   // turn on the spot it will make.
-  double flip = 0.0;
+  double flip = 0.0, along = 0.0;
   bool first = true;
+  // Attribution only: where along the path a footprint was refused.
+  const auto refused_at = [&](double at_m, bool turning) {
+    footprint_refusal_.along_m = at_m;
+    footprint_refusal_.turning = turning;
+    return false;
+  };
   for (size_t i = 1; i < path.poses.size(); ++i) {
     const Eigen::Vector3d a = path.poses[i - 1].head<3>();
     const Eigen::Vector3d step = path.poses[i].head<3>() - a;
@@ -332,7 +338,7 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
         static_cast<int>(std::ceil(std::abs(turn) / (M_PI / 12)));
     for (int k = 1; k <= turns; ++k)
       if (!footprintOffRefusedTerrain(a, heading + turn * k / turns, margin, &start))
-        return false;
+        return refused_at(along, true);
     heading = travel;
     // At most a map cell apart along the segment.
     const int samples = std::max(
@@ -340,7 +346,8 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     for (int k = 1; k <= samples; ++k)
       if (!footprintOffRefusedTerrain(a + step * (double(k) / samples),
                                       heading, margin, &start))
-        return false;
+        return refused_at(along + length * k / samples, false);
+    along += length;
   }
   return true;
 }
@@ -986,6 +993,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // over standing still: a cell a few cm nearer the goal, reached by a step
   // back and one forward, is no reason to back out).
   bool turn_round_refused = false;
+  // Candidates refused at their certificate for refused terrain under
+  // their footprint, and for anything else but their turn.
+  std::size_t refused_for_terrain = 0, refused_otherwise = 0;
   const Eigen::Vector2d facing(std::cos(root[3]), std::sin(root[3]));
   const auto sets_off_behind = [&](const std::vector<StateVec>& route) {
     return route.size() >= 2 &&
@@ -1043,10 +1053,45 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       return result;
     }
     ++refusals.uncertified;
-    ++refusals.uncertified_by[*certify_refusal_ ? certify_refusal_ : "admission"];
-    turn_round_refused |= std::string(certify_refusal_) == "turn" && sets_off_behind(route);
+    const std::string refusal = *certify_refusal_ ? certify_refusal_ : "admission";
+    ++refusals.uncertified_by[refusal];
+    turn_round_refused |= refusal == "turn" && sets_off_behind(route);
+    if (refusal == "footprint_on_refused_terrain") {
+      const auto& met = footprint_refusal_;
+      ++refused_for_terrain;
+      // Attribution only: within a body length of where the robot stands,
+      // the turn it would start with included.
+      if (met.along_m <= robot_.size.x()) ++refusals.terrain_here;
+      const auto same = std::find_if(refusals.terrain.begin(), refusals.terrain.end(),
+          [&](const CandidateRefusals::Terrain& t) {
+            return t.column.centre == met.column.centre && t.turning == met.turning;
+          });
+      if (same != refusals.terrain.end()) {
+        ++same->count;
+      } else if (refusals.terrain.size() < CandidateRefusals::kTerrainColumns) {
+        refusals.terrain.push_back(met);
+        auto& added = refusals.terrain.back();
+        added.count = 1;
+        const Eigen::Vector2d d = met.column.centre - in.pose.head<2>();
+        const Eigen::Vector2d ahead(std::cos(in.pose[3]), std::sin(in.pose[3]));
+        added.offset = Eigen::Vector2d(d.dot(ahead), ahead.x() * d.y() - ahead.y() * d.x());
+        if (met.column.ground_z)
+          added.rise = *met.column.ground_z - (in.pose.z() - planning_.max_ground_height);
+      }
+    } else if (refusal != "turn") {
+      ++refused_otherwise;
+    }
   }
   result.refusals = refusals;
+  // Somewhere to go, and refused terrain under its footprint on every way
+  // there: standing where it is finds the same every cycle, as at SubT's
+  // ramp (173 s, 16 degrees down, about 70 candidates a cycle) and among
+  // its rocks (182 s, about 95), 2026-11-14. The driver has it backed out
+  // the way it came, as where it did not move as commanded.
+  result.stands_on_refused_terrain =
+      prefix.poses.empty() && std::abs(in.speed_mps) < kStoppedSpeedMps &&
+      !lattice.hit_limit && layer_.pendingCount() == 0 &&
+      refused_for_terrain > 0 && refused_otherwise == 0;
   // Not one edge out of where the robot stands was admitted.
   bool boxed_in = prefix.poses.empty() && lattice.admitted_edges == 0;
   // Stopped with no way on, once more at the map's own resolution near the
@@ -1069,8 +1114,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // goal or the same gain again from the refuge and drove back in, 35 laps
   // in 172 s short of a point it could not reach (2026-11-14). With nowhere
   // to go it stands and reports why.
-  // Known gap: a robot with room to turn but no certified turn (nose over
-  // a drop) stands too.
+  // A robot with room to turn but no certified turn (its nose over a drop)
+  // stands on refused terrain (above): the driver has it backed out.
   if (planning_.departure_reverse_allowed && !blocked_here &&
       turn_round_refused && !room(in.pose) && back_out())
     return result;

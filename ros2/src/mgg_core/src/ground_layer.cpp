@@ -572,7 +572,7 @@ std::optional<double> GroundLayer::observedGroundHeight(
 
 bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
                                const Eigen::Vector2d& size, double drop_margin,
-                               const StateVec* standing) const {
+                               const StateVec* standing, RefusedColumn* why) const {
   if (columns_.empty() || !at.allFinite() || !std::isfinite(heading))
     return false;
   const Eigen::Vector2d half = size / 2;
@@ -610,12 +610,24 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
           (swept(center(i)) && columns_[i].verdict != GroundVerdict::kRefusedDrop))
         continue;
       // Under the body where it stands: refuses no footprint no nearer it.
-      if (standing && overlaps(i, standing->head<2>(), (*standing)[3], half) &&
+      const bool under = standing && overlaps(i, standing->head<2>(), (*standing)[3], half);
+      if (under &&
           (center(i) - at).norm() >= (center(i) - standing->head<2>()).norm() - 1e-9)
         continue;
       const Eigen::Vector2d half_here = columns_[i].verdict == GroundVerdict::kRefusedDrop
           ? Eigen::Vector2d(half.array() + drop_margin) : half;
-      if (overlaps(i, at, heading, half_here)) return true;
+      if (overlaps(i, at, heading, half_here)) {
+        if (why) {
+          why->verdict = columns_[i].verdict;
+          why->centre = center(i);
+          why->ground_z = columns_[i].observed
+              ? std::optional<double>(columns_[i].ground_z) : std::nullopt;
+          why->margin = !overlaps(i, at, heading, half);
+          why->under_standing = under;
+          why->swept = swept(center(i));
+        }
+        return true;
+      }
     }
   }
   return false;

@@ -35,6 +35,24 @@ struct CandidateRefusals {
   std::size_t uncertified = 0;
   /// The certificate's refusing step for each of those (lastRefusal).
   std::map<std::string, std::size_t> uncertified_by;
+  /// Attribution only: the ground columns that refused candidates for the
+  /// terrain under their footprints (at most kTerrainColumns of them).
+  struct Terrain {
+    GroundLayer::RefusedColumn column;
+    /// How far along the candidate's path its footprint met the column, and
+    /// whether while turning on the spot there.
+    double along_m = 0;
+    bool turning = false;
+    /// The column from the robot: ahead and to its left, and its ground
+    /// over the robot's floor where it was observed.
+    Eigen::Vector2d offset = Eigen::Vector2d::Zero();
+    std::optional<double> rise;
+    std::size_t count = 0;
+  };
+  static constexpr std::size_t kTerrainColumns = 12;
+  std::vector<Terrain> terrain;
+  /// Of those, refused within a body length of where the robot stands.
+  std::size_t terrain_here = 0;
 };
 struct LocalPlanInputs {
   /// Expensive nested geometry timers are opt-in for offline diagnosis.
@@ -119,6 +137,12 @@ struct LocalPlanResult {
   // Attribution only: a backing-out escape was tried and found "no_track"
   // to follow or was "refused" by certification. Empty when not tried.
   std::string reverse_attempt;
+  // A stopped robot with somewhere to go and refused terrain under its
+  // footprint on every way there: every candidate refused at its
+  // certificate was refused for that (footprint_on_refused_terrain), or for
+  // its turn. The driver treats it as the executor's report that the robot
+  // did not move (noteBlocked).
+  bool stands_on_refused_terrain = false;
   // Attribution only, when exploring without a target: the chosen point's
   // gain, its offset from the robot, and how many points had any gain.
   std::optional<std::array<double, 4>> explore_choice;
@@ -241,6 +265,9 @@ class LocalPlanner {
   NoGoZones zones_;
   uint64_t sequence_ = 0;
   const char* certify_refusal_ = "";
+  /// Attribution only: the column that refused the last footprint checked,
+  /// and where along its path (footprintsOffRefusedTerrain).
+  mutable CandidateRefusals::Terrain footprint_refusal_;
   Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
   std::optional<Eigen::Vector2d> travel_from_;
   /// Where the robot last did not move as commanded (noteBlocked).

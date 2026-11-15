@@ -1681,8 +1681,10 @@ TEST(LocalPlanner, NoBodyOverThePitsLip) {
 // 254 s (2026-11-05). What lies under the body refuses no way off it; the
 // rest of a drop, and the ground a way on needs, still refuse. A forward
 // path is certified for the turn on the spot onto it, so with its nose over
-// the drop only backing off is: and with room to turn, it does not back
-// out on its own (that shuttled, 2026-11-14), so it stands.
+// the drop only backing off is. The search does not back out on its own
+// (that shuttled, 2026-11-14): it says the robot stands on refused terrain
+// with somewhere to go, and the driver has it backed out as where it did
+// not move as commanded (noteBlocked), once for the spot.
 TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
   mgg_test::LocalScene s;
   // Seen through from x = 0.4: the body, to x = 0.5, is 0.1 m over it.
@@ -1701,6 +1703,24 @@ TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
   const auto away = planner.plan(in, {});
   EXPECT_FALSE(away.path);
   EXPECT_EQ(away.reverse_attempt, "");
+  EXPECT_TRUE(away.stands_on_refused_terrain);
+  ASSERT_TRUE(away.refusals);
+  EXPECT_GT(away.refusals->terrain_here, 0u);
+  ASSERT_FALSE(away.refusals->terrain.empty());
+  EXPECT_EQ(away.refusals->terrain.front().column.verdict, GroundVerdict::kRefusedDrop);
+  EXPECT_TRUE(away.refusals->terrain.front().turning);
+  EXPECT_GT(away.refusals->terrain.front().offset.x(), 0.3);
+  // Still moving, it does not.
+  auto moving = in;
+  moving.speed_mps = 0.6;
+  EXPECT_FALSE(planner.plan(moving, {}).stands_on_refused_terrain);
+  // As the driver has it: back the way it came, more than its length.
+  planner.noteBlocked(in.pose, false);
+  const auto back = planner.plan(in, {});
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+  EXPECT_TRUE(back.path->reverse.front());
+  EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
+  planner.noteBlocked(in.pose, true);
   const auto certified = [&](const StateVec& to, bool reverse) {
     LocalPathPlan path;
     path.poses = {StateVec(0, 0, 0.5, 0), to};

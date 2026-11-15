@@ -1,6 +1,7 @@
 #include "mgg_ros/local_events.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <map>
 #include <stdexcept>
@@ -132,7 +133,33 @@ nlohmann::json localPlanPayload(const LocalPlanResult& result,
                                {"uncertified", refused.uncertified}};
     if (!refused.uncertified_by.empty())
       j["candidate_refusals"]["uncertified_by"] = refused.uncertified_by;
+    // Which ground refused them: each column's verdict, where it lies from
+    // the robot (m ahead, m to its left, its ground over the robot's floor
+    // or null where unobserved), how far along the candidate's path its
+    // footprint met it and whether turning there, whether only a drop's
+    // margin reached it, whether it lies under the robot's body or its
+    // driven footprints, and for how many candidates.
+    if (!refused.terrain.empty()) {
+      auto columns = nlohmann::json::array();
+      const auto cm = [](double v) { return std::round(v * 100) / 100; };
+      for (const auto& t : refused.terrain) {
+        const char* verdict =
+            t.column.verdict == mgg::GroundVerdict::kRefusedDrop ? "drop"
+            : t.column.verdict == mgg::GroundVerdict::kRefusedOverhang ? "overhang"
+            : "step_grade";
+        columns.push_back({{"verdict", verdict}, {"ahead_m", cm(t.offset.x())},
+                           {"left_m", cm(t.offset.y())},
+                           {"rise_m", t.rise ? nlohmann::json(cm(*t.rise)) : nlohmann::json()},
+                           {"along_m", cm(t.along_m)}, {"turning", t.turning},
+                           {"margin", t.column.margin},
+                           {"under_body", t.column.under_standing},
+                           {"swept", t.column.swept}, {"candidates", t.count}});
+      }
+      j["candidate_refusals"]["terrain"] = std::move(columns);
+      j["candidate_refusals"]["terrain_here"] = refused.terrain_here;
+    }
   }
+  if (result.stands_on_refused_terrain) j["stands_on_refused_terrain"] = true;
   if (!result.path) {
     j["outcome"] = result.status == LocalStatus::kWaitingForMap ? "waiting_for_map"
                    : result.status == LocalStatus::kBlocked     ? "blocked"
