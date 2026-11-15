@@ -498,6 +498,35 @@ void LocalPlanningCore::withdrawAgainstZones(
   }
 }
 
+void LocalPlanningCore::noteBlocked(bool backing) {
+  planner_.noteBlocked(anchor_, backing);
+  if (backing) return;
+  const Eigen::Vector2d here = anchor_.head<2>();
+  // One per map cell (the newer report), and the newest kMaxBlocked: a
+  // bounded memory.
+  blocked_.erase(
+      std::remove_if(blocked_.begin(), blocked_.end(),
+                     [&](const BlockedSpot& spot) {
+                       return (spot.at - here).norm() < map_.getResolution();
+                     }),
+      blocked_.end());
+  if (blocked_.size() >= kMaxBlocked) blocked_.erase(blocked_.begin());
+  blocked_.push_back({here, std::chrono::steady_clock::now()});
+}
+
+bool LocalPlanningCore::blockedHereBefore() const {
+  // Within the reach of the planner's back-out (LocalPlanner::search): the
+  // refuge a spot's back-out ends at is no new spot, or a robot whose every
+  // way on stays refused from there too would be backed up its whole track,
+  // a spot each body length.
+  const double reach = 3 * params_.robot.size.x();
+  const auto now = std::chrono::steady_clock::now();
+  return std::any_of(blocked_.begin(), blocked_.end(), [&](const BlockedSpot& spot) {
+    return std::chrono::duration<double>(now - spot.when).count() < blocked_forget_s_ &&
+           (spot.at - anchor_.head<2>()).norm() <= reach;
+  });
+}
+
 void LocalPlanningCore::onFeedback(const LocalFeedback& feedback) {
   ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   if (session_id_.empty() || feedback.session_id != session_id_ ||
@@ -507,24 +536,9 @@ void LocalPlanningCore::onFeedback(const LocalFeedback& feedback) {
   if (feedback.blocked && have_pose_ && !aerial_) {
     // Before the report retires anything: whether it was backing out.
     const auto found = retained_.find(feedback.sequence_id);
-    const bool backing = found != retained_.end() &&
-                         !found->second.path.reverse.empty() &&
-                         found->second.path.reverse.front();
-    planner_.noteBlocked(anchor_, backing);
-    const Eigen::Vector2d here = anchor_.head<2>();
-    // One per map cell (the newer report), and the newest kMaxBlocked: a
-    // bounded memory.
-    if (!backing) {
-      blocked_.erase(
-          std::remove_if(blocked_.begin(), blocked_.end(),
-                         [&](const BlockedSpot& spot) {
-                           return (spot.at - here).norm() <
-                                  map_.getResolution();
-                         }),
-          blocked_.end());
-      if (blocked_.size() >= kMaxBlocked) blocked_.erase(blocked_.begin());
-      blocked_.push_back({here, std::chrono::steady_clock::now()});
-    }
+    noteBlocked(found != retained_.end() &&
+                !found->second.path.reverse.empty() &&
+                found->second.path.reverse.front());
   }
   if (feedback.refused) {
     if (feedback.sequence_id != 0) {
@@ -707,6 +721,14 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
       accumulateProfile(result.profile, first_profile);
     }
   }
+  // Standing on refused terrain is the executor's report that the robot
+  // did not move: the next path is the way back along its track, and
+  // exploration keeps away from the spot. Once for a spot while it is
+  // remembered: a robot sent on into it again (an operator's route is not
+  // kept away) stands there, and its route ends as one with no way on.
+  if (!result.path && result.stands_on_refused_terrain && !aerial_ &&
+      !blockedHereBefore())
+    noteBlocked(false);
   if (result.path) {
     const std::uint64_t sequence = next_sequence_++;
     retained_[sequence] = Retained{*result.path, false, false, false, standing_};
