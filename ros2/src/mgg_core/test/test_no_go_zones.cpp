@@ -226,6 +226,15 @@ TEST(NoGoZones, TheWayBackAlongItsTrackIsRefusedOnlyIfItEndsNearerTheCentre) {
   two.set({Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(-3.0, 0.0)}, 1.0);
   EXPECT_FALSE(two.wayBackAdmissible(path({{0.02, 0}, {-2.5, 0}})));
   EXPECT_TRUE(two.wayBackAdmissible(path({{0.02, 0}, {-1.5, 0}})));
+  // fleet6-integ2-r1 robot_1, ground truth: tipped at (62.17, -39.17), its
+  // tilt retreat left it 0.18 m beside its track; the 0.22 m back onto the
+  // track pass 4 cm nearer the centre than where it stood.
+  NoGoZones tilt;
+  tilt.set({Eigen::Vector2d(62.173, -39.170)}, 2.04);
+  const auto way_back = path({{62.313, -39.050}, {62.100, -39.003}, {61.952, -38.746},
+                              {61.806, -38.506}, {61.622, -37.862}, {61.512, -37.116}});
+  EXPECT_FALSE(tilt.pathAdmissible(way_back));
+  EXPECT_TRUE(tilt.wayBackAdmissible(way_back));
 }
 
 }  // namespace
