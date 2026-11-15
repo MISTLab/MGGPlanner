@@ -352,6 +352,60 @@ TEST(LocalPlanningCore, ExplorationTriesASpotAgainOnceItIsForgotten) {
   EXPECT_LT(nearest(*again.path, held), 0.3);
 }
 
+TEST(LocalPlanningCore, ARobotGivingWayIsBackedOutEachTimeItIsReportedBlocked) {
+  // SwarmDeck's give-way (adapters/local_execution.py): a robot standing
+  // with no way on before a robot of lower id reports BLOCKED and names no
+  // path (sequence 0), again each time the other has come on. Each report
+  // backs it out along its own track, a step further from the other.
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  ASSERT_TRUE(
+      core.setMode(follow("s1", "r1", drivingPoint(12.1, 0.1))).accepted);
+  const auto first = core.plan(soon(5));
+  ASSERT_TRUE(first.path) << first.reason;
+  robot.drive(*first.path, 4.0);
+  robot.report("idle", 0);
+  // The other robot, filling the corridor from wall to wall 2 m ahead.
+  corridor.obstacle = Eigen::AlignedBox3d(
+      Eigen::Vector3d(robot.at.x() + 2.0, -mgg_test::kWallY,
+                      mgg_test::kFloorTop),
+      Eigen::Vector3d(robot.at.x() + 3.0, mgg_test::kWallY,
+                      mgg_test::kFloorTop + 0.6));
+  observe(core, corridor, robot.at);
+  // It drives on as far as it can, and then has no way on: the status the
+  // adapter waits three seconds of before it reports.
+  LocalPlanResult stuck;
+  for (int cycle = 0; cycle < 6; ++cycle) {
+    stuck = core.plan(soon(5));
+    if (!stuck.path) break;
+    ASSERT_FALSE(stuck.path->reverse.front());
+    robot.drive(*stuck.path, mgg_test::pathLength(stuck.path->poses));
+    robot.report("idle", 0);
+  }
+  ASSERT_FALSE(stuck.path);
+  EXPECT_EQ(stuck.status, LocalStatus::kBlocked) << stuck.reason;
+  EXPECT_LT(robot.at.x(), corridor.obstacle->min().x() - 0.5);
+  // Each report backs it out the way it came (its creep to the nearest
+  // point had gone sideways first): most of a body length from where it
+  // stood each time, and a body length further from the other after two.
+  const double held = robot.at.x();
+  for (int round = 0; round < 2; ++round) {
+    const StateVec stood = robot.at;
+    robot.report("blocked", 0);
+    const auto back = core.plan(soon(5));
+    ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+    ASSERT_TRUE(back.path->reverse.front()) << "round " << round;
+    robot.drive(*back.path, mgg_test::pathLength(back.path->poses));
+    robot.report("idle", 0);
+    EXPECT_GT((robot.at - stood).head<2>().norm(), 0.8) << "round " << round;
+    EXPECT_LT(robot.at.x(), stood.x()) << "round " << round;
+  }
+  EXPECT_LT(robot.at.x(), held - 0.9);
+}
+
 TEST(LocalPlanningCore, NoGoZonesBlockPath) {
   mgg_test::Corridor corridor;
   const StateVec base = basePose(0.1, 0.1);
