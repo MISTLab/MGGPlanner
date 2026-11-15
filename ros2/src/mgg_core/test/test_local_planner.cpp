@@ -847,6 +847,10 @@ TEST(LocalPlanner, ExploringWithoutATargetDrivesTowardUnvisitedUnknown) {
   const auto following = planner.plan(shared, {});
   ASSERT_TRUE(following.path) << following.reason;
   EXPECT_GT(following.path->poses.back().x(), 1);
+  // Driven, and told to the global planner as nothing fresh: a frontier a
+  // robot left open comes before another robot's trail.
+  EXPECT_EQ(following.reason, "following another robot's trail: no_gain");
+  EXPECT_EQ(ahead.reason, "certified local path");
   // Everywhere visited: nothing to gain, and it says so.
   for (double x = 1; x <= 12; x += 1)
     for (double y = -12; y <= 12; y += 1) in.visited.push_back({x, y, .5});

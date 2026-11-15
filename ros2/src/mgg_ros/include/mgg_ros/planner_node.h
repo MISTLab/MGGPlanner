@@ -157,6 +157,34 @@ class PlannerNode : public rclcpp::Node {
   // How near a stall must be to the held target to give it up for good:
   // kFrontierReachM, or as far as the target lay from the trails.
   double coverage_target_reach_m_ = 0;
+  // The held target is a frontier another robot shared, not one of this
+  // robot's map: it does not end when this map holds no frontier there.
+  bool coverage_target_shared_ = false;
+  /// A frontier of this robot's map that may be a target: not in a cell
+  /// looked at, not beside a spent spot, not off its floor. `band`: between
+  /// kTrailSeenM and kFrontierReachM of a ground robot's trail, a way on.
+  struct OpenFrontier {
+    mgg::CoverageCellId cell;
+    Eigen::Vector3d surface;
+    double trail_gap = 0;
+    bool band = false;
+  };
+  struct TargetRefusals;
+  std::vector<OpenFrontier> openFrontiers(const Eigen::Vector3d& current_deployment,
+                                          TargetRefusals* refused = nullptr) const;
+  /// Shared frontiers. Each ground robot sends the kFrontiersSent ways on
+  /// nearest to it; a robot with nothing fresh in its window takes the
+  /// nearest of its own and the others' that is not another robot's.
+  static constexpr std::size_t kFrontiersSent = 16;
+  std::vector<Eigen::Vector3d> peerFrontiers() const;
+  /// What this robot sends: the open frontiers of its map between
+  /// kTrailSeenM and kFrontierReachM of a ground trail, the kFrontiersSent
+  /// nearest to it, nearest first (deployment frame).
+  std::vector<Eigen::Vector3d> sharedFrontiers() const;
+  // The local planner's last report was a path that only follows another
+  // robot's trail: nothing fresh, but not nothing to do. Then only a way on
+  // is a target, never a frontier outside the band.
+  bool coverage_following_ = false;
   // Attribution only. Why the last search for a ground target offered no
   // frontier: how many were another robot's or held back, where a robot
   // tipped or was blocked, in a cell already looked at, beside a spent
@@ -168,12 +196,14 @@ class PlannerNode : public rclcpp::Node {
   // A held ground target is dropped once the robot has come no nearer to it,
   // along its route, by kTargetProgressM for kTargetStalledS: blocked, or
   // driving back and forth short of it (a dead end's last 3 m, 2026-11-06).
-  // On the last leg to it, it is never offered again.
+  // On the last leg to it, it is never offered again. The clock starts when
+  // the local planner first reports a path while the target is held.
   static constexpr double kTargetStalledS = 10.0, kTargetProgressM = 0.5;
   struct TargetProgress {
     double route_m = 0;  // Its route's length from the robot, at its shortest.
     double since_s = 0;  // When that was last shortened by kTargetProgressM.
     bool peer_near = false;  // A ground robot was within kPeerNearM since then.
+    bool commanded = false;  // The local planner has reported a path toward it.
   };
   std::optional<TargetProgress> coverage_progress_;
   // This robot's trail in the deployment frame, a point every kVisitedStepM,

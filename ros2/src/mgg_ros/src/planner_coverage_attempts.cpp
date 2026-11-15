@@ -481,6 +481,42 @@ void PlannerNode::publishSharedBlocked() {
   shared_blocked_pub_->publish(message);
 }
 
+std::vector<Eigen::Vector3d> PlannerNode::peerFrontiers() const {
+  std::vector<Eigen::Vector3d> frontiers;
+  if (!coverage_attempts_ || !coverage_) return frontiers;
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    // Peer input: same deployment, ground robots, bounded, well-formed triples.
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+            coverage_->revision().deployment_frame ||
+        peer.snapshot.value("robot_type", 0) == 3) continue;
+    const auto sent = peer.snapshot.find("frontiers");
+    if (sent == peer.snapshot.end() || !sent->is_array() || sent->size() > kFrontiersSent) continue;
+    for (const auto& value : *sent) {
+      if (!value.is_array() || value.size() != 3 || !value[0].is_number() ||
+          !value[1].is_number() || !value[2].is_number()) continue;
+      const Eigen::Vector3d point(value[0].get<double>(), value[1].get<double>(),
+                                  value[2].get<double>());
+      if (point.allFinite()) frontiers.push_back(point);
+    }
+  }
+  return frontiers;
+}
+
+std::vector<Eigen::Vector3d> PlannerNode::sharedFrontiers() const {
+  std::vector<Eigen::Vector3d> shared;
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active) return shared;
+  const Eigen::Vector3d here = active->deployment_from_component *
+      active->component_from_navigation * current_state_.head<3>();
+  for (const auto& frontier : openFrontiers(here))
+    if (frontier.band) shared.push_back(frontier.surface);
+  std::sort(shared.begin(), shared.end(), [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+    return (a - here).squaredNorm() < (b - here).squaredNorm();
+  });
+  if (shared.size() > kFrontiersSent) shared.resize(kFrontiersSent);
+  return shared;
+}
+
 std::vector<Eigen::Vector2d> PlannerNode::peerLive(HeadingLines lines) const {
   std::vector<Eigen::Vector2d> points;
   for (const auto& peer : peerIntents()) {
@@ -732,6 +768,13 @@ void PlannerNode::publishCoverageAttempts() {
     // Seconds left to 10 s: the snapshot is not sent anew every second for them.
     for(const auto& s:spots) snapshot["blocked"].push_back(Json::array({
         std::round(s.at.x()*10)/10,std::round(s.at.y()*10)/10,std::ceil((s.until_s-now_s)/10)*10}));
+  }
+  // A ground robot's ways on: the kFrontiersSent open frontiers of its map
+  // nearest to it that lie between kTrailSeenM and kFrontierReachM of a trail.
+  if(objectiveRouteIsGuidance()) {
+    snapshot["frontiers"]=Json::array();
+    for(const auto& f:sharedFrontiers()) snapshot["frontiers"].push_back(Json::array({
+        std::round(f.x()*10)/10,std::round(f.y()*10)/10,std::round(f.z()*10)/10}));
   }
   operator_snapshot["offers"]=Json::array();
   operator_snapshot["results"]=Json::array();

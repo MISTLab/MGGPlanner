@@ -62,6 +62,7 @@ struct CoverageSkeletonTestPeer {
   static auto droneTrail(const PlannerNode& node) { return node.droneTrail(); }
   static auto refused(const PlannerNode& node) { return node.coverage_refused_; }
   static double width(const PlannerNode& node) { return node.bodyWidth(); }
+  static auto shared(const PlannerNode& node) { return node.sharedFrontiers(); }
   static bool closed(PlannerNode& node, const Eigen::Vector3d& point) {
     return node.inTroubleSpot(point);
   }
@@ -170,8 +171,20 @@ struct CoverageSkeletonTestPeer {
     // As after the local planner reported no exploration gain in its window.
     node.coverage_local_exhausted_ = true;
   }
+  // As driven: the local planner has reported a path toward the target.
   static auto target(PlannerNode& node, std::vector<geometry_msgs::msg::Point>& route) {
+    auto target = node.selectCoverageTarget(route);
+    if (node.coverage_progress_) node.coverage_progress_->commanded = true;
+    return target;
+  }
+  static auto targetUncommanded(PlannerNode& node, std::vector<geometry_msgs::msg::Point>& route) {
     return node.selectCoverageTarget(route);
+  }
+  static void localPath(PlannerNode& node) {
+    auto msg = std::make_shared<mgg_msgs::msg::LocalPlannerStatus>();
+    msg->status = msg->MOVING;
+    msg->reason = "certified local path";
+    node.onLocalPlannerStatus(msg);
   }
   static void equalGainFrontiers(PlannerNode& node, const std::vector<Eigen::Vector3d>& points,
                                  const Eigen::Vector3d& current) {
@@ -1838,5 +1851,134 @@ TEST_F(PlannerCoverageSkeleton, ARobotSendsWhereItWasBlockedWithItsWidth) {
   CoverageSkeletonTestPeer::at(*rig.node, 351);
   EXPECT_FALSE(CoverageSkeletonTestPeer::sent(rig.node).contains("blocked"));
   EXPECT_FALSE(CoverageSkeletonTestPeer::closed(*rig.node, Eigen::Vector3d(3, 1.02, .3)));
+}
+
+TEST_F(PlannerCoverageSkeleton, AGroundRobotSharesItsSixteenNearestWaysOn) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  // Nineteen frontiers 8 m off its trail, and one beside it.
+  std::vector<Eigen::Vector3d> frontiers{Eigen::Vector3d(9, 3, .4)};
+  for (double x = -4; x <= 14; x += 1) frontiers.emplace_back(x, 8, .4);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, frontiers, Eigen::Vector3d(10, 0, .3));
+  const auto shared = CoverageSkeletonTestPeer::shared(*rig.node);
+  ASSERT_EQ(shared.size(), 16u);
+  // The nearest first; not the one beside the trail, which is no way on.
+  EXPECT_NEAR((shared[0].head<2>() - Eigen::Vector2d(10, 8)).norm(), 0, 1e-6);
+  for (const auto& point : shared) EXPECT_NEAR(point.y(), 8, 1e-6);
+  // They go out with the snapshot.
+  EXPECT_TRUE(CoverageSkeletonTestPeer::sent(rig.node).contains("frontiers"));
+}
+
+TEST_F(PlannerCoverageSkeleton, AFollowerTakesTheWayOnAnotherRobotLeftOpen) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::robotId(*rig.node, 2);
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  // The follower drove 10 m along x; its own map holds one frontier, a hole
+  // 4.5 m from its trail. The leader drove on to (40, 0) and heads for (42, 6).
+  const Eigen::Vector3d hole(12, -4, .4);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {hole}, Eigen::Vector3d(10, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {8, 0}, {10, 0}});
+  std::vector<Eigen::Vector2d> trail;
+  for (double x = 0; x <= 40; x += 2) trail.emplace_back(x, 0);
+  auto leader = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, trail, {{40, 0}}, {{42, 6}});
+  const auto says = [&](const char* frontiers) {
+    leader["sequence"] = leader["sequence"].get<std::uint64_t>() + 1000;
+    leader["frontiers"] = nlohmann::json::parse(frontiers);
+    CoverageSkeletonTestPeer::hear(*rig.node, leader);
+  };
+  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, false);
+  // Following the leader's trail with nothing shared: no target, and the
+  // hole beside its own trail is none while it has a trail to follow.
+  CoverageSkeletonTestPeer::localStatus(*rig.node, "following another robot's trail: no_gain");
+  CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Seventeen frontiers are more than a robot sends: not read.
+  std::string many = "[";
+  for (int i = 0; i < 17; ++i) many += std::string(i ? "," : "") + "[20.0,9.0,0.4]";
+  says((many + "]").c_str());
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // The leader left a branch open at (20, 9) and one where it is heading:
+  // the follower takes the first, over the trails.
+  says("[[20.0,9.0,0.4],[41.0,8.0,0.4]]");
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  EXPECT_NEAR((target->position - Eigen::Vector3d(20, 9, .4)).head<2>().norm(), 0, .5);
+  ASSERT_GE(route.size(), 2u);
+  EXPECT_NEAR(route[route.size() - 2].x, 20, 1e-6);
+  EXPECT_NEAR(route[route.size() - 2].y, 0, 1e-6);
+  // Held though its own map holds no frontier there; ended once a robot's
+  // trail has come within 6 m of it.
+  EXPECT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{20, 2}, {20, 4}}, {{60, 60}});
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // With nothing at all to gain in its window it takes the hole, as before.
+  says("[]");
+  CoverageSkeletonTestPeer::localStatus(*rig.node, "no certified local progress toward global target: no_gain");
+  CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
+  const auto last = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(last);
+  EXPECT_NEAR((last->position - hole).head<2>().norm(), 0, .5);
+}
+
+// t2h3-r2, 2026-11-15: a robot waiting its turn in the hangar was given its
+// two frontiers, each given up after 10 s without a path, and stood there.
+TEST_F(PlannerCoverageSkeleton, TheNoProgressClockStartsWhenTheRobotIsCommandedAPath) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(14, 0, 0)},
+      Eigen::Vector3d(6, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {7.5, 0}});
+  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  ASSERT_TRUE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route));
+  // Half a minute with no path from the local planner: still held.
+  for (const double t : {105, 111, 120, 130}) {
+    CoverageSkeletonTestPeer::at(*rig.node, t);
+    ASSERT_TRUE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route)) << t;
+  }
+  // A path: from now on 10 s without progress end it.
+  CoverageSkeletonTestPeer::localPath(*rig.node);
+  CoverageSkeletonTestPeer::at(*rig.node, 139);
+  EXPECT_TRUE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route));
+  CoverageSkeletonTestPeer::at(*rig.node, 141);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route));
+}
+
+TEST_F(PlannerCoverageSkeleton, AHeldBackSharedFrontierLeavesTheOthersOnOffer) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::robotId(*rig.node, 2);
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  // Its own map holds no frontier; the leader drove on to (60, 0) and left
+  // two branches open.
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {}, Eigen::Vector3d(0, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}});
+  std::vector<Eigen::Vector2d> trail;
+  for (double x = 0; x <= 60; x += 2) trail.emplace_back(x, 0);
+  auto leader = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, trail, {{60, 0}}, {{66, 0}});
+  leader["sequence"] = leader["sequence"].get<std::uint64_t>() + 1000;
+  leader["frontiers"] = nlohmann::json::parse("[[20.0,9.0,0.4],[50.0,9.0,0.4]]");
+  CoverageSkeletonTestPeer::hear(*rig.node, leader);
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, false);
+  CoverageSkeletonTestPeer::localStatus(*rig.node, "no certified local progress toward global target: no_gain");
+  CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
+  std::vector<geometry_msgs::msg::Point> route;
+  const auto first = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(first);
+  EXPECT_NEAR((first->position - Eigen::Vector3d(20, 9, .4)).head<2>().norm(), 0, .5);
+  // No nearer for 10 s, 22 m short of it: released and held back. The
+  // other branch is offered at once.
+  CoverageSkeletonTestPeer::at(*rig.node, 110.5);
+  const auto second = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(second);
+  EXPECT_NEAR((second->position - Eigen::Vector3d(50, 9, .4)).head<2>().norm(), 0, .5);
 }
 }  // namespace mgg_ros
