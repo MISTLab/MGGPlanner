@@ -364,18 +364,19 @@ TEST(LocalPlanningCore, StandingOnRefusedTerrainIsABlockedReport) {
   // where it did not move as commanded, once for the spot.
   mgg_test::Corridor corridor;
   // The floor ends at x = 3.1 (its end face mid-voxel, in the lip's own
-  // column): beyond, a pit seen to its floor 6 m down.
+  // column): beyond, a pit seen to its floor 6 m down, which runs on under
+  // the lip so that every ray into the pit returns.
   corridor.solids[0] = Eigen::AlignedBox3d(
       Eigen::Vector3d(-30, -10, mgg_test::kFloorTop - 0.2),
       Eigen::Vector3d(3.1, 10, mgg_test::kFloorTop));
-  corridor.solids.emplace_back(Eigen::Vector3d(3.1, -10, mgg_test::kFloorTop - 6.2),
+  corridor.solids.emplace_back(Eigen::Vector3d(-30, -10, mgg_test::kFloorTop - 6.2),
                                Eigen::Vector3d(40, 10, mgg_test::kFloorTop - 6.0));
   LocalPlanningCore core(mgg_test::sceneParams());
   core.setGroundRecheckBudget(5);
-  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  Executor robot{core, corridor, "s1", basePose(1.0, 0.1)};
   observe(core, corridor, robot.at);
   // Driven up to it: its nose 0.25 m from the pit, with room to turn.
-  for (double x = 0.2; x <= 2.45 + 1e-9; x += 0.1) {
+  for (double x = 1.1; x <= 2.45 + 1e-9; x += 0.1) {
     robot.at = basePose(std::min(x, 2.45), 0.1);
     observe(core, corridor, robot.at, 1);
   }
@@ -385,16 +386,24 @@ TEST(LocalPlanningCore, StandingOnRefusedTerrainIsABlockedReport) {
   for (int i = 0; i < 3; ++i)
     core.onScan(surveyScan(corridor, Eigen::Vector3d(3.7, 0.1, 1.0)), robot.at);
   observe(core, corridor, robot.at, 2);
-  ASSERT_TRUE(
-      core.setMode(follow("s1", "r1", drivingPoint(-4.1, 0.1))).accepted);
+  // Exploring on its own: all there is to gain lies back the way it came,
+  // a turn on the spot away, and the turn swings its nose within the drop
+  // margin. (Sent to a goal behind it, it is first turned to look.)
+  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
   const auto stood = core.plan(soon(5));
   std::string verdicts;  // of the columns from x = 2.9 on, along the robot's line
   for (double x = 2.9; x < 4.0; x += 0.2)
     verdicts += std::to_string(static_cast<int>(core.ground().verdict({x, 0.1}))) + " ";
   ASSERT_EQ(core.ground().verdict({3.3, 0.1}), GroundVerdict::kRefusedDrop) << verdicts;
-  ASSERT_FALSE(stood.path) << (stood.path->reverse.front() ? "backed out unprompted" :
-                               "a path that swings its nose within reach of the pit")
-                           << "; verdicts " << verdicts;
+  ASSERT_FALSE(stood.path)
+      << (stood.path->reverse.front() ? "backed out unprompted" : "a forward path") << ": "
+      << stood.path->poses.size() << " poses from " << stood.path->poses.front().transpose()
+      << " to " << stood.path->poses.back().transpose() << "; " << stood.reason << " / "
+      << stood.blocked_cause << "; flag " << stood.stands_on_refused_terrain << "; refused "
+      << (stood.refusals ? stood.refusals->uncertified : 0) << ", unrouted "
+      << (stood.refusals ? stood.refusals->unrouted : 0) << "; verdicts " << verdicts;
   ASSERT_TRUE(stood.stands_on_refused_terrain)
       << stood.reason << " / " << stood.blocked_cause << ", terrain here "
       << (stood.refusals ? stood.refusals->terrain_here : 0) << " of "
