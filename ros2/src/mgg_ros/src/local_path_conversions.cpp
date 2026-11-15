@@ -115,6 +115,7 @@ LocalFeedback fromFeedbackMsg(const mgg_msgs::msg::LocalPathFeedback& msg) {
   feedback.sequence_id = msg.sequence_id;
   feedback.executing = msg.state == mgg_msgs::msg::LocalPathFeedback::EXECUTING;
   feedback.refused = msg.state == mgg_msgs::msg::LocalPathFeedback::REFUSED;
+  feedback.blocked = msg.state == mgg_msgs::msg::LocalPathFeedback::BLOCKED;
   feedback.progress_m = msg.progress_m;
   feedback.speed_mps = msg.speed_mps;
   feedback.deceleration_mps2 = msg.deceleration_mps2;

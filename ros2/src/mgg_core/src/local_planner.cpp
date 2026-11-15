@@ -248,15 +248,20 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
 bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to) const {
   if (!layer_.drivenSegment(from.head<2>(), to.head<2>())) return false;
   const Eigen::Vector3d step = to.head<3>() - from.head<3>();
-  const double heading = std::atan2(step.y(), step.x());
   // Only what now stands where the body was: a map cell straddling the
   // outline of a body that drove through is not that. Rubble cells 0.2 m
   // wide beside the track held a robot where it stood, every way back
-  // refused (2026-10-21 trials).
-  return map_.getOccupiedOnlyPathStatus(
-             from.head<3>() + robot_.physicalOffsetForHeading(heading),
-             to.head<3>() + robot_.physicalOffsetForHeading(heading),
-             bareBody()) != VoxelStatus::kOccupied;
+  // refused (2026-10-21 trials). The body turned along the segment, as
+  // every other sweep has it: a map-aligned box laid a Bunker driving along
+  // its map's y axis crosswise, and 0.3 m off the middle of a 1.7 m SubT
+  // passage its own track read as walled up; it stood 17.7 minutes, and two
+  // robots behind it (2026-11-14).
+  OrientedBox body;
+  body.heading = std::atan2(step.y(), step.x());
+  body.size = bareBody();
+  const Eigen::Vector3d offset = robot_.physicalOffsetForHeading(body.heading);
+  return orientedBoxPathStatus(map_, from.head<3>() + offset, to.head<3>() + offset,
+                               body, false, nullptr) != VoxelStatus::kOccupied;
 }
 Eigen::Vector3d LocalPlanner::bareBody() const {
   Eigen::Vector3d body = robot_.physicalSize();
@@ -571,6 +576,48 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // current pose with BREAK instead of attempting a mixed-direction splice.
     prefix = LocalPathPlan{};
   }
+  auto room = cache_.turnRoom([&](const StateVec& p) {
+    return roomToTurn(map_, robot_, planning_, p,
+                      standing_ ? &*standing_ : nullptr,
+                      StandingTurnBody::kWholeCellInDisk);
+  });
+  // Reverse is an escape to the first turn refuge along the robot's own
+  // track, never a new reverse plan through unexplored space. Validate all
+  // of it against today's map.
+  const auto back_out = [&]() -> bool {
+    auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
+    result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
+    auto path = identity;
+    for (const auto& p : back) {
+      path.poses.push_back(p);
+      path.reverse.push_back(true);
+      // A refuge counts once it is clear of where the robot stands now, the
+      // track's end too: a robot that had shuffled in place backed along a
+      // track that never left it, and arrived at once, over and over.
+      if (path.poses.size() > 1 &&
+          (p - in.pose).head<2>().norm() > robot_.size.x() &&
+          (room(p) || &p == &back.back())) {
+        path.reaches_goal =
+            target && (p.head<3>() - *target).norm() <= in.goal_tolerance_m;
+        if (publish(path)) return true;
+        result.reverse_attempt = std::string("refused:") + certify_refusal_;
+        break;
+      }
+    }
+    return false;
+  };
+  // What held the robot where it did not move as commanded (noteBlocked) is
+  // under the map's resolution: no way on from there can be certified
+  // against it, so it first backs out the way it came, clear of its own
+  // body's circle there. At the foot of SubT's ramp 5 to 14 cm planks
+  // stopped a Bunker, and every new path led into them again, for 16
+  // minutes (2026-11-14).
+  if (blocked_ &&
+      (in.pose.head<2>() - *blocked_).norm() > robot_.turningRadius())
+    blocked_.reset();
+  const bool blocked_here = blocked_ && prefix.poses.empty() &&
+                            planning_.departure_reverse_allowed;
+  if (blocked_here && back_out()) return result;
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   if (layer_.pending(dependency(root, root))) {
     result.status = LocalStatus::kWaitingForMap;
@@ -805,11 +852,6 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   profile.lattice_vertices += lattice.settled_count;
   profile.lattice_edges += lattice.admitted_edges;
   if (in.profile_grid) profile.grid_work.budget_exhausted = lattice.hit_limit;
-  auto room = cache_.turnRoom([&](const StateVec& p) {
-    return roomToTurn(map_, robot_, planning_, p,
-                      standing_ ? &*standing_ : nullptr,
-                      StandingTurnBody::kWholeCellInDisk);
-  });
   GraphManager turn_context;
   PathTurnCheck turns(turn_context, robot_, room);
   struct Candidate {
@@ -930,6 +972,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   });
   result.candidate_count = candidates.size();
   CandidateRefusals refusals;
+  // Whether a candidate refused for its turn is somewhere to go behind the
+  // robot, which backing out is for (below): its route sets off behind the
+  // robot, to a point more than a body length off (nearer gains nothing
+  // over standing still: a cell a few cm nearer the goal, reached by a step
+  // back and one forward, is no reason to back out).
+  bool turn_round_refused = false;
+  const Eigen::Vector2d facing(std::cos(root[3]), std::sin(root[3]));
+  const auto sets_off_behind = [&](const std::vector<StateVec>& route) {
+    return route.size() >= 2 &&
+           (route[1].head<2>() - route[0].head<2>()).dot(facing) < 0 &&
+           (route.back().head<2>() - route[0].head<2>()).norm() >= robot_.size.x();
+  };
   for (const auto& candidate : candidates) {
     planningCheckpoint();
     const auto route = lattice.route(candidate.id);
@@ -941,6 +995,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // from the robot's heading (see certify).
     if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
       ++refusals.unrouted;
+      turn_round_refused |= sets_off_behind(route);
       continue;
     }
     auto path = identity;
@@ -981,8 +1036,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     ++refusals.uncertified;
     ++refusals.uncertified_by[*certify_refusal_ ? certify_refusal_ : "admission"];
+    turn_round_refused |= std::string(certify_refusal_) == "turn" && sets_off_behind(route);
   }
   result.refusals = refusals;
+  // Not one edge out of where the robot stands was admitted.
+  bool boxed_in = prefix.poses.empty() && lattice.admitted_edges == 0;
   // Stopped with no way on, once more at the map's own resolution near the
   // robot: 0.4 m cells and 45 degree steps missed a SubT tube bend's lane,
   // 0.1 to 0.2 m wide, that 0.2 m cells follow (2026-10-26).
@@ -993,34 +1051,21 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     fine.grid_resolution_m = map_.getResolution();
     auto retry = search(fine, deadline, profile);
     if (retry.path) return retry;
+    boxed_in = boxed_in && retry.blocked_cause == "boxed_in";
   }
-  // Reverse is an escape to the first turn refuge, never a new reverse plan
-  // through unexplored space. Validate all of it against today's map.
-  // Known gap: only where the robot cannot turn. Backing out wherever no
-  // forward path was certified shuttled in and out of a SubT pocket for the
-  // rest of every run (2026-11-14), so a robot with room to turn but no
-  // certified turn (nose over a drop) stands instead.
-  if (planning_.departure_reverse_allowed && !room(in.pose)) {
-    auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
-    result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
-    auto path = identity;
-    for (const auto& p : back) {
-      path.poses.push_back(p);
-      path.reverse.push_back(true);
-      // A refuge counts once it is clear of where the robot stands now, the
-      // track's end too: a robot that had shuffled in place backed along a
-      // track that never left it, and arrived at once, over and over.
-      if (path.poses.size() > 1 &&
-          (p - in.pose).head<2>().norm() > robot_.size.x() &&
-          (room(p) || &p == &back.back())) {
-        path.reaches_goal =
-            target && (p.head<3>() - *target).norm() <= in.goal_tolerance_m;
-        if (publish(path)) return result;
-        result.reverse_attempt = std::string("refused:") + certify_refusal_;
-        break;
-      }
-    }
-  }
+  // Only where the robot cannot turn, and only to reach somewhere behind
+  // it: a candidate that sets off behind it, refused for the turn it has no
+  // room to make. Backing out wherever no forward path was certified
+  // shuttled in and out of a SubT pocket for the rest of every run
+  // (2026-11-14); backing out with no such candidate, the robot saw its
+  // goal or the same gain again from the refuge and drove back in, 35 laps
+  // in 172 s short of a point it could not reach (2026-11-14). With nowhere
+  // to go it stands and reports why.
+  // Known gap: a robot with room to turn but no certified turn (nose over
+  // a drop) stands too.
+  if (planning_.departure_reverse_allowed && !blocked_here &&
+      turn_round_refused && !room(in.pose) && back_out())
+    return result;
   // The moving executor still owns its commitment. Once measured stopped,
   // one fresh-root BREAK may replace a prefix that prevented extension.
   // Reuse this cycle's absolute deadline and identity; no prefix on the
@@ -1038,12 +1083,17 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   if (!result.checks_complete) {
   } else if (prefix_rejected_edge) {
     result.blocked_cause = "prefix";
+  } else if (goal && (goal->head<2>() - root.head<2>()).norm() <= in.goal_tolerance_m) {
+    result.blocked_cause = "at_goal";
+  } else if (boxed_in) {
+    // The robot's trouble, whatever it was looking for: called nothing left
+    // to gain, a Bunker boxed in beside a wall passed for finished ground
+    // and nothing else was tried (2026-11-14).
+    result.blocked_cause = "boxed_in";
   } else if (roam) {
     result.blocked_cause = "no_gain";
   } else if (!goal) {
     result.blocked_cause = "no_goal";
-  } else if ((goal->head<2>() - root.head<2>()).norm() <= in.goal_tolerance_m) {
-    result.blocked_cause = "at_goal";
   } else if (!layer_.observedGroundHeight(root.head<2>()).has_value()) {
     result.blocked_cause = "root_ground_unobserved";
   } else if (!in.no_go_zones.pathAdmissible({goal->head<3>()})) {

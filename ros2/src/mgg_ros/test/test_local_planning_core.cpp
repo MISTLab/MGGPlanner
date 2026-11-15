@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "local_planner_scene.h"
+#include "mgg_ros/local_path_conversions.h"
 #include "mgg_ros/local_planning_core.h"
 
 using namespace mgg;
@@ -201,6 +202,208 @@ TEST(LocalPlanningCore, FeedbackIsSessionFenced) {
   core.onFeedback(fb);
   EXPECT_DOUBLE_EQ(core.progress(), fb.progress_m);
   EXPECT_EQ(core.executingSequenceId(), 1u);
+}
+
+namespace {
+
+/// The executor's reports as the node hears them, and the robot driven
+/// along the paths it reports on.
+struct Executor {
+  LocalPlanningCore& core;
+  const mgg_test::Corridor& corridor;
+  std::string session;
+  StateVec at;
+
+  void report(const std::string& state, std::uint64_t sequence,
+              double progress = 0) {
+    mgg_msgs::msg::LocalPathFeedback msg;
+    msg.session_id = session;
+    msg.epoch = core.epoch();
+    msg.sequence_id = sequence;
+    msg.state = state;
+    msg.progress_m = progress;
+    core.onFeedback(fromFeedbackMsg(msg));
+  }
+  /// Drives `metres` of `path`, keeping the heading it has (as backing does).
+  void drive(const LocalPathPlan& path, double metres) {
+    for (double progress = 0.25; progress <= metres + 1e-9; progress += 0.25) {
+      report("executing", path.sequence_id, progress);
+      const StateVec on = mgg_test::poseAt(path.poses, progress);
+      at = basePose(on.x(), on.y(), at[3]);
+      observe(core, corridor, at, 1);
+    }
+  }
+};
+
+double nearest(const LocalPathPlan& path, const Eigen::Vector2d& point) {
+  double distance = std::numeric_limits<double>::infinity();
+  for (const auto& pose : path.poses)
+    distance = std::min(distance, (pose.head<2>() - point).norm());
+  return distance;
+}
+
+}  // namespace
+
+TEST(LocalPlanningCore, ABlockedReportSendsTheRobotBackTheWayItCame) {
+  // The executor's report of a robot that did not move as commanded:
+  // nothing in the map changed, and the way on is certified.
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  ASSERT_TRUE(
+      core.setMode(follow("s1", "r1", drivingPoint(9.1, 0.1))).accepted);
+  const auto first = core.plan(soon(5));
+  ASSERT_TRUE(first.path) << first.reason;
+  robot.drive(*first.path, 2.0);
+  const Eigen::Vector2d held = robot.at.head<2>();
+  robot.report("blocked", first.path->sequence_id);
+  const auto back = core.plan(soon(5));
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+  EXPECT_EQ(back.path->kind, LocalPathKind::kStart);
+  EXPECT_TRUE(back.path->reverse.front());
+  EXPECT_LT(back.path->poses.back().x(), held.x() - 1.0);
+  // The way back did not move it either: the next path leads on, and an
+  // operator's route is not held away from where the robot did not move.
+  robot.report("executing", back.path->sequence_id);
+  robot.report("blocked", back.path->sequence_id);
+  const auto on = core.plan(soon(5));
+  ASSERT_TRUE(on.path) << on.reason;
+  EXPECT_FALSE(on.path->reverse.front());
+  EXPECT_GT(on.path->poses.back().x(), held.x() + 1.0);
+  EXPECT_LT(nearest(*on.path, held), 0.05);
+}
+
+TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereTheRobotDidNotMove) {
+  // What held it is under the map's resolution: the same path would lead
+  // into it again (SubT's ramp foot, 2026-11-14).
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
+  LocalGuidance guidance;
+  guidance.session_id = "s1";
+  guidance.sequence_id = 1;
+  guidance.kind = GuidanceKind::kTarget;
+  guidance.target = drivingPoint(7.1, 0.1);
+  guidance.route = {drivingPoint(0.1, 0.1), guidance.target};
+  core.setGuidance(guidance);
+  const auto first = core.plan(soon(5));
+  ASSERT_TRUE(first.path) << first.reason;
+  robot.drive(*first.path, 2.0);
+  const Eigen::Vector2d held = robot.at.head<2>();
+  EXPECT_LT(nearest(*first.path, held), 0.15);
+  robot.report("blocked", first.path->sequence_id);
+  const auto back = core.plan(soon(5));
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+  ASSERT_TRUE(back.path->reverse.front());
+  robot.drive(*back.path, mgg_test::pathLength(back.path->poses));
+  robot.report("idle", 0);
+  const auto round = core.plan(soon(5));
+  ASSERT_TRUE(round.path) << round.reason << " / " << round.blocked_cause;
+  EXPECT_FALSE(round.path->reverse.front());
+  EXPECT_GE(nearest(*round.path, held),
+            mgg_test::sceneParams().robot.turningRadius() - 1e-6);
+  EXPECT_GT(round.path->poses.back().x(), held.x() + 1.0);
+  // An operator's route from here is not held away from it.
+  ASSERT_TRUE(
+      core.setMode(follow("s2", "r2", drivingPoint(7.1, 0.1))).accepted);
+  const auto route = core.plan(soon(5));
+  ASSERT_TRUE(route.path) << route.reason;
+  EXPECT_LT(nearest(*route.path, held), 0.3);
+}
+
+TEST(LocalPlanningCore, ExplorationTriesASpotAgainOnceItIsForgotten) {
+  // A report where nothing holds the robot must not close a tunnel for
+  // good: after kBlockedForgetS the way through is planned again.
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
+  LocalGuidance guidance;
+  guidance.session_id = "s1";
+  guidance.sequence_id = 1;
+  guidance.kind = GuidanceKind::kTarget;
+  guidance.target = drivingPoint(7.1, 0.1);
+  guidance.route = {drivingPoint(0.1, 0.1), guidance.target};
+  core.setGuidance(guidance);
+  const auto first = core.plan(soon(5));
+  ASSERT_TRUE(first.path) << first.reason;
+  robot.drive(*first.path, 2.0);
+  const Eigen::Vector2d held = robot.at.head<2>();
+  robot.report("blocked", first.path->sequence_id);
+  const auto back = core.plan(soon(5));
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+  robot.drive(*back.path, mgg_test::pathLength(back.path->poses));
+  robot.report("idle", 0);
+  core.setBlockedForget(0);
+  const auto again = core.plan(soon(5));
+  ASSERT_TRUE(again.path) << again.reason << " / " << again.blocked_cause;
+  EXPECT_FALSE(again.path->reverse.front());
+  EXPECT_LT(nearest(*again.path, held), 0.3);
+}
+
+TEST(LocalPlanningCore, ARobotGivingWayIsBackedOutEachTimeItIsReportedBlocked) {
+  // SwarmDeck's give-way (adapters/local_execution.py): a robot standing
+  // with no way on before a robot of lower id reports BLOCKED and names no
+  // path (sequence 0), again each time the other has come on. Each report
+  // backs it out along its own track, a step further from the other.
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  ASSERT_TRUE(
+      core.setMode(follow("s1", "r1", drivingPoint(12.1, 0.1))).accepted);
+  const auto first = core.plan(soon(5));
+  ASSERT_TRUE(first.path) << first.reason;
+  robot.drive(*first.path, 4.0);
+  robot.report("idle", 0);
+  // The other robot, filling the corridor from wall to wall 2 m ahead.
+  corridor.obstacle = Eigen::AlignedBox3d(
+      Eigen::Vector3d(robot.at.x() + 2.0, -mgg_test::kWallY,
+                      mgg_test::kFloorTop),
+      Eigen::Vector3d(robot.at.x() + 3.0, mgg_test::kWallY,
+                      mgg_test::kFloorTop + 0.6));
+  observe(core, corridor, robot.at);
+  // It drives on as far as it can, and then has no way on: the status the
+  // adapter waits three seconds of before it reports.
+  LocalPlanResult stuck;
+  for (int cycle = 0; cycle < 6; ++cycle) {
+    stuck = core.plan(soon(5));
+    if (!stuck.path) break;
+    ASSERT_FALSE(stuck.path->reverse.front());
+    robot.drive(*stuck.path, mgg_test::pathLength(stuck.path->poses));
+    robot.report("idle", 0);
+  }
+  ASSERT_FALSE(stuck.path);
+  EXPECT_EQ(stuck.status, LocalStatus::kBlocked) << stuck.reason;
+  EXPECT_LT(robot.at.x(), corridor.obstacle->min().x() - 0.5);
+  // Each report backs it out the way it came (its creep to the nearest
+  // point had gone sideways first): most of a body length from where it
+  // stood each time, and a body length further from the other after two.
+  const double held = robot.at.x();
+  for (int round = 0; round < 2; ++round) {
+    const StateVec stood = robot.at;
+    robot.report("blocked", 0);
+    const auto back = core.plan(soon(5));
+    ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+    ASSERT_TRUE(back.path->reverse.front()) << "round " << round;
+    robot.drive(*back.path, mgg_test::pathLength(back.path->poses));
+    robot.report("idle", 0);
+    EXPECT_GT((robot.at - stood).head<2>().norm(), 0.8) << "round " << round;
+    EXPECT_LT(robot.at.x(), stood.x()) << "round " << round;
+  }
+  EXPECT_LT(robot.at.x(), held - 0.9);
 }
 
 TEST(LocalPlanningCore, NoGoZonesBlockPath) {

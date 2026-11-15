@@ -110,9 +110,11 @@ struct LocalPlanResult {
   // operational failure, never a proof that no physical route exists.
   bool terminal_failure = false;
   // Attribution only, of a completed blocked search: "terminal", or why it
-  // was not one: "prefix", "no_goal", "at_goal", "root_ground_unobserved",
-  // "goal_excluded", "start_uncertified", or "no_gain" (exploring without a
-  // target and nothing worth driving to in the window). Empty otherwise.
+  // was not one: "prefix", "at_goal", "boxed_in" (not one edge out of where
+  // the robot stands was admitted: its trouble, whatever it was looking
+  // for), "no_goal", "root_ground_unobserved", "goal_excluded",
+  // "start_uncertified", or "no_gain" (exploring without a target and
+  // nothing worth driving to in the window). Empty otherwise.
   std::string blocked_cause;
   // Attribution only: a backing-out escape was tried and found "no_track"
   // to follow or was "refused" by certification. Empty when not tried.
@@ -158,10 +160,20 @@ class LocalPlanner {
   }
   /// The certification check that refused the last path checked ("" if none).
   const char* lastRefusal() const { return certify_refusal_; }
+  /// The executor's report that the robot, commanded along a path, did not
+  /// move at `pose`: until it is out of its body's circle there
+  /// (RobotParams::turningRadius), the next path is the way back along its
+  /// own track (search). `backing` says the path was that way back: it is
+  /// not tried again.
+  void noteBlocked(const StateVec& pose, bool backing) {
+    if (backing) blocked_.reset();
+    else blocked_ = pose.head<2>();
+  }
   void reset() {
     track_.clear();
     travel_.setZero();
     travel_from_.reset();
+    blocked_.reset();
     cache_.flushAll();
   }
   /// The robot stands in the standing disk (StandingStart, which the v2
@@ -231,6 +243,8 @@ class LocalPlanner {
   const char* certify_refusal_ = "";
   Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
   std::optional<Eigen::Vector2d> travel_from_;
+  /// Where the robot last did not move as commanded (noteBlocked).
+  std::optional<Eigen::Vector2d> blocked_;
 };
 }  // namespace mgg
 #endif
