@@ -24,6 +24,12 @@ namespace mgg {
 class AerialLocalPlanner {
  public:
   static constexpr double kBlindRadiusM = 0.8;
+  /// The free space kept under the body, three voxels: over the floor (the
+  /// lowest viewpoint, 1.07 m above it, still certifies with the floor's
+  /// voxel 0.2 m thick) and over a robot (the body's centre then 0.8 m or
+  /// more above a Bunker's top). Not within kStartM horizontally of a
+  /// path's first pose: the take-off, or a drone already low.
+  static constexpr double kUnderM = 0.6, kStartM = 1.0;
   AerialLocalPlanner(const MapInterface&, const PlanningParams&,
                      const RobotParams&);
   LocalPlanResult plan(const LocalPlanInputs&);

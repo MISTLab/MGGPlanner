@@ -28,7 +28,13 @@ The aerial local planner (`mgg_core/aerial_local_planner.h`) certifies the
 flight through known-free space. Round a path's first pose it excuses
 unknown voxels within 0.8 m, and the occupied voxels the body there already
 touches wherever the body is no nearer to them: a drone held against a
-mapped wall may leave it.
+mapped wall may leave it. Under the body it keeps 0.6 m free of occupied
+voxels (`kUnderM`), floor and robot alike, except within 1 m horizontally
+of the path's first pose (the take-off, or a drone already low): a route
+used to fly as low as its body certified, 0.28 m over a parked Bunker on
+the way home and below 1.0 m above the floor for 26 s of that flight
+(`d4-after-r2`, 2026-11-15). A gap less than 0.9 m high over an obstacle
+(the body, 0.3 m, and the 0.6 m) is no longer a way through.
 
 Each guidance tick logs a `drone_goal` event: `viewpoint`, `passed_view`,
 `roadmap` or `none`.
