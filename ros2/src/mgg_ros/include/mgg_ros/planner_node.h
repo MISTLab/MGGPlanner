@@ -184,8 +184,12 @@ class PlannerNode : public rclcpp::Node {
   std::vector<double> coverage_visited_z_;
   /// What the local planner counts as another robot's trail in its gain
   /// (navigation frame): the other robots' trails, and where each is, its
-  /// heading point and the line between.
-  std::vector<geometry_msgs::msg::Point> coverageVisited() const;
+  /// heading point and the line between. For the drone's own goals
+  /// (droneTrail) not the heading line of a robot following it; for where
+  /// robots have been, no heading line.
+  enum class HeadingLines { kAll, kNotOfFollowers, kNone };
+  std::vector<geometry_msgs::msg::Point> coverageVisited(
+      HeadingLines lines = HeadingLines::kAll) const;
   // What a robot tells the others beside its trail: where it is and its
   // heading point (the ground target it holds, else the end of its latest
   // path, else where it stands). A peer's lapse kPeerIntentS after its last
@@ -213,7 +217,7 @@ class PlannerNode : public rclcpp::Node {
   std::vector<Eigen::Vector2d> peerPoints(bool driven) const;
   /// Where each peer is, its heading point and the line between (a point
   /// every kVisitedStepM, to a heading point within kFrontierReachM).
-  std::vector<Eigen::Vector2d> peerLive() const;
+  std::vector<Eigen::Vector2d> peerLive(HeadingLines lines) const;
   /// This robot's position and heading point in the deployment frame.
   std::optional<Eigen::Vector2d> coveragePosition() const;
   std::optional<Eigen::Vector2d> coverageHeading() const;

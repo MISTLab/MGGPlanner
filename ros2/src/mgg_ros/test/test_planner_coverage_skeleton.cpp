@@ -59,6 +59,7 @@ struct CoverageSkeletonTestPeer {
   static void robotId(PlannerNode& node, unsigned id) { node.planning_params_.robot_id = id; }
   static auto others(const PlannerNode& node) { return node.coverageVisited(); }
   static auto intents(const PlannerNode& node) { return node.peerIntents(); }
+  static auto droneTrail(const PlannerNode& node) { return node.droneTrail(); }
   static auto refused(const PlannerNode& node) { return node.coverage_refused_; }
   static void pathEnd(PlannerNode& node, const Eigen::Vector3d& point) {
     node.noteCoveragePathEnd(point);
@@ -1573,6 +1574,37 @@ TEST_F(PlannerCoverageSkeleton, APeersPositionHeadingPointAndTheLineBetweenCount
   others = CoverageSkeletonTestPeer::others(*rig.node);
   EXPECT_TRUE(among(others, 2, 5));
   EXPECT_EQ(others.size(), 2u);
+}
+
+TEST_F(PlannerCoverageSkeleton, ARobotFollowingTheDroneDoesNotCoverItsGoalsWithItsHeadingLine) {
+  // The drone has flown 10 m along x; viewpoints within kDroneVisitedM of
+  // its trail (droneTrail) are no goals.
+  SkeletonRig drone(false, {}, true);
+  CoverageSkeletonTestPeer::sample(*drone.node, 0, 0, .1, 1.5);
+  CoverageSkeletonTestPeer::refresh(*drone.node);
+  CoverageSkeletonTestPeer::coverage(*drone.node, 3);
+  CoverageSkeletonTestPeer::robotId(*drone.node, 6);
+  CoverageSkeletonTestPeer::visited(*drone.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {8, 0}, {10, 0}});
+  CoverageSkeletonTestPeer::moveCurrent(*drone.node, Eigen::Vector3d(10, 0, 1.5));
+  CoverageSkeletonTestPeer::at(*drone.node, 100);
+  const auto in_trail = [&](double x, double y) {
+    const auto trail = CoverageSkeletonTestPeer::droneTrail(*drone.node);
+    return std::any_of(trail->begin(), trail->end(), [&](const Eigen::Vector2d& point) {
+      return (point - Eigen::Vector2d(x, y)).norm() < 1e-6;
+    });
+  };
+  // A ground robot 3 m off the drone's trail is following it: where it is
+  // counts, its heading point and the line to it do not, or it would take
+  // the goals ahead of the drone.
+  CoverageSkeletonTestPeer::peer(*drone.node, 1, 0, {}, {{4, 3}}, {{14, 3}});
+  EXPECT_TRUE(in_trail(4, 3));
+  EXPECT_FALSE(in_trail(8, 3));
+  EXPECT_FALSE(in_trail(14, 3));
+  // One elsewhere is going its own way: its heading line counts.
+  CoverageSkeletonTestPeer::peer(*drone.node, 1, 0, {}, {{4, 9}}, {{14, 9}});
+  EXPECT_TRUE(in_trail(4, 9));
+  EXPECT_TRUE(in_trail(8, 9));
+  EXPECT_TRUE(in_trail(14, 9));
 }
 
 TEST_F(PlannerCoverageSkeleton, ADronesTrailIsSeenNotDriven) {

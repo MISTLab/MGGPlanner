@@ -38,7 +38,11 @@ std::shared_ptr<const std::vector<Eigen::Vector2d>> PlannerNode::droneTrail() co
   // 2026-11-14.)
   constexpr std::size_t kRecentPoints = 2;
   auto trail = std::make_shared<std::vector<Eigen::Vector2d>>();
-  for (const auto& other : coverageVisited()) trail->emplace_back(other.x, other.y);
+  // The other robots' trails and positions, and their heading lines, bar
+  // that of a robot standing within kDroneVisitedM of the drone's own trail:
+  // a ground robot driving behind the drone would cover the drone's goals.
+  for (const auto& other : coverageVisited(HeadingLines::kNotOfFollowers))
+    trail->emplace_back(other.x, other.y);
   if (const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt) {
     const Eigen::Isometry3d navigation_from_deployment =
         (active->deployment_from_component * active->component_from_navigation).inverse();
@@ -204,7 +208,8 @@ bool PlannerNode::answerDronePlanRequest(
         for (long dy = -2; dy <= 2; ++dy) flown.emplace(at.first + dx, at.second + dy);
     }
     std::optional<Eigen::Vector3d> nearest;
-    for (const auto& point : coverageVisited()) {
+    // Where a robot has been: its trail and where it is, not where it heads.
+    for (const auto& point : coverageVisited(HeadingLines::kNone)) {
       const Eigen::Vector3d at(point.x, point.y, current_state_.z());
       if (!at.allFinite() || flown.count(cell(at.head<2>()))) continue;
       if (!nearest || (at - current_state_.head<3>()).norm() <
