@@ -972,14 +972,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   });
   result.candidate_count = candidates.size();
   CandidateRefusals refusals;
-  // Whether the robot has somewhere to go that it could not set off to,
-  // which backing out is for (below): a candidate refused here that lies
-  // more than a body length off (nearer gains nothing over standing still:
-  // a cell a few cm nearer the goal, reached by a step back and one
-  // forward, is no reason to back out).
-  bool somewhere_refused = false;
-  const auto somewhere = [&](const std::vector<StateVec>& route) {
+  // Whether a candidate refused for its turn is somewhere to go behind the
+  // robot, which backing out is for (below): its route sets off behind the
+  // robot, to a point more than a body length off (nearer gains nothing
+  // over standing still: a cell a few cm nearer the goal, reached by a step
+  // back and one forward, is no reason to back out).
+  bool turn_round_refused = false;
+  const Eigen::Vector2d facing(std::cos(root[3]), std::sin(root[3]));
+  const auto sets_off_behind = [&](const std::vector<StateVec>& route) {
     return route.size() >= 2 &&
+           (route[1].head<2>() - route[0].head<2>()).dot(facing) < 0 &&
            (route.back().head<2>() - route[0].head<2>()).norm() >= robot_.size.x();
   };
   for (const auto& candidate : candidates) {
@@ -993,7 +995,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // from the robot's heading (see certify).
     if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
       ++refusals.unrouted;
-      somewhere_refused |= somewhere(route);
+      turn_round_refused |= sets_off_behind(route);
       continue;
     }
     auto path = identity;
@@ -1034,7 +1036,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     ++refusals.uncertified;
     ++refusals.uncertified_by[*certify_refusal_ ? certify_refusal_ : "admission"];
-    somewhere_refused |= somewhere(route);
+    turn_round_refused |= std::string(certify_refusal_) == "turn" && sets_off_behind(route);
   }
   result.refusals = refusals;
   // Not one edge out of where the robot stands was admitted.
@@ -1051,18 +1053,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     if (retry.path) return retry;
     boxed_in = boxed_in && retry.blocked_cause == "boxed_in";
   }
-  // Only where the robot cannot turn, and only to get somewhere: a
-  // candidate it could not set off to from here (its turn, or what its
-  // footprint stands on, may pass from the refuge). Backing out wherever no
-  // forward path was certified shuttled in and out of a SubT pocket for the
-  // rest of every run (2026-11-14); backing out with no candidate at all,
-  // the robot saw its goal or the same gain again from the refuge and drove
-  // back in, 35 laps in 172 s short of a point it could not reach
-  // (2026-11-14). With nowhere to go it stands and reports why.
+  // Only where the robot cannot turn, and only to reach somewhere behind
+  // it: a candidate that sets off behind it, refused for the turn it has no
+  // room to make. Backing out wherever no forward path was certified
+  // shuttled in and out of a SubT pocket for the rest of every run
+  // (2026-11-14); backing out with no such candidate, the robot saw its
+  // goal or the same gain again from the refuge and drove back in, 35 laps
+  // in 172 s short of a point it could not reach (2026-11-14). With nowhere
+  // to go it stands and reports why.
   // Known gap: a robot with room to turn but no certified turn (nose over
   // a drop) stands too.
   if (planning_.departure_reverse_allowed && !blocked_here &&
-      somewhere_refused && !room(in.pose) && back_out())
+      turn_round_refused && !room(in.pose) && back_out())
     return result;
   // The moving executor still owns its commitment. Once measured stopped,
   // one fresh-root BREAK may replace a prefix that prevented extension.
