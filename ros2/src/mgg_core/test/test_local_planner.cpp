@@ -1737,6 +1737,40 @@ TEST(LocalPlanner, LeavesANoGoZoneItStandsIn) {
   EXPECT_GT(from_centre, 2.2);
 }
 
+// Where it cannot turn, a robot standing in a zone leaves it the way it
+// came. Its way back was refused for the zone's whole life in SubT
+// (2026-11-14): a keep-away spot's 300 s where the robot, reported not to
+// move, had settled or crept past the reported spot (three robots), and a
+// tilt zone's 600 s with the robot 0.15 m from the centre (integ2 robot_1,
+// 165 to 718 s).
+TEST(LocalPlanner, BacksOutOfAZoneItStandsInTheWayItCame) {
+  struct Zone { Eigen::Vector2d centre; double reach; bool reported; const char* what; };
+  for (const Zone& zone :
+       {Zone{{3.95, 0}, 0.6, true, "a spot's centre a hair behind the robot on its track"},
+        Zone{{3.6, 0}, 0.6, true, "a spot the robot has crept 0.4 m past"},
+        Zone{{4.15, 0}, 4.0, false, "the first refuge on its track within the reach"}}) {
+    mgg_test::LocalScene s;
+    s.map.narrow = true;  // A 0.8 m corridor from x = 0.7 on.
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+    for (double x = 0; x <= 4.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
+    auto in = s.inputs();
+    in.pose = {4, 0, .5, 0};
+    in.speed_mps = 0;
+    in.target = Eigen::Vector3d(-3, 0, .5);
+    in.no_go_zones.set({zone.centre}, zone.reach);
+    ASSERT_TRUE(in.no_go_zones.inside(in.pose.head<3>()));
+    ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+    if (zone.reported) planner.noteBlocked(in.pose, false);
+    const auto back = planner.plan(in, {});
+    ASSERT_TRUE(back.path) << zone.what << ": " << back.reason << " / "
+                           << back.blocked_cause << " / " << back.reverse_attempt;
+    EXPECT_TRUE(back.path->reverse.front()) << zone.what;
+    EXPECT_LT(back.path->poses.back().x(), 4 - s.robot.size.x()) << zone.what;
+    EXPECT_GT((back.path->poses.back().head<2>() - zone.centre).norm(),
+              (in.pose.head<2>() - zone.centre).norm()) << zone.what;
+  }
+}
+
 // The SubT start gate: a strip of ground the robot never saw, beside it and
 // out of the camera's view, closed the only way on (2026-10-23).
 TEST(LocalPlanner, TurnsToLookAtUnseenGroundThatBlocksIt) {

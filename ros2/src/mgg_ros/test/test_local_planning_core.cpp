@@ -319,13 +319,13 @@ TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereTheRobotDidNotMove)
 }
 
 TEST(LocalPlanningCore, ARobotStillInTheSpotItDidNotMoveAtIsBackedOutOfIt) {
-  // The spot is kept away from once the robot has left it. While it stands
-  // in it, a disc centred where the report found it refused its way back
-  // whenever the robot had since settled a hair past that centre: fleet
+  // A disc centred where the report found the robot refused its way back
+  // whenever the robot had since settled or crept past that centre: fleet
   // robot_3 stood wedged for the disc's whole 300 s, its back-out refused
   // "no_go_zone" 581 cycles running, and backed out 0.9 m the cycle the
-  // disc was forgotten (SubT, fleet6-integ1-r1, 679.8 to 979.8 s).
-  for (const double crept : {1e-4, 0.02}) {
+  // disc was forgotten (SubT, fleet6-integ1-r1, 679.8 to 979.8 s); integ2's
+  // robot_4 had crept 0.4 m on.
+  for (const double crept : {1e-4, 0.02, 0.4}) {
     mgg_test::Corridor corridor;
     LocalPlanningCore core(mgg_test::sceneParams());
     core.setGroundRecheckBudget(5);

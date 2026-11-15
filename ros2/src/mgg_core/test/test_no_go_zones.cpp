@@ -206,6 +206,28 @@ TEST(NoGoZones, AStartInsideTwoOverlappingZonesDepartsBoth) {
   EXPECT_TRUE(zones.pathAdmissible(path({{0.3, 0}, {0.3, 3}, {3, 3}, {3, 2}})));
 }
 
+TEST(NoGoZones, TheWayBackAlongItsTrackIsRefusedOnlyIfItEndsNearerTheCentre) {
+  const NoGoZones zones = zoneAtOrigin();
+  // The centre a hair behind the robot on its track: the way back crosses
+  // it, which no other path may.
+  EXPECT_FALSE(zones.pathAdmissible(path({{0.02, 0}, {-3, 0}})));
+  EXPECT_TRUE(zones.wayBackAdmissible(path({{0.02, 0}, {-0.25, 0}, {-3, 0}})));
+  // Its first refuge within the zone's reach: farther out, though not out.
+  EXPECT_FALSE(zones.pathAdmissible(path({{-0.2, 0}, {-0.8, 0}})));
+  EXPECT_TRUE(zones.wayBackAdmissible(path({{-0.2, 0}, {-0.8, 0}})));
+  // Never to end nearer the centre than it started.
+  EXPECT_FALSE(zones.wayBackAdmissible(path({{0.8, 0}, {0.3, 0}})));
+  EXPECT_FALSE(zones.wayBackAdmissible(path({{0.8, 0}, {-0.5, 0}})));
+  // A zone it does not start in is never entered.
+  EXPECT_FALSE(zones.wayBackAdmissible(path({{3, 0}, {0.5, 0}})));
+  EXPECT_FALSE(zones.wayBackAdmissible(path({{3, 0}, {-3, 0}})));
+  EXPECT_TRUE(zones.wayBackAdmissible(path({{3, 2}, {-3, 2}})));
+  NoGoZones two;
+  two.set({Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(-3.0, 0.0)}, 1.0);
+  EXPECT_FALSE(two.wayBackAdmissible(path({{0.02, 0}, {-2.5, 0}})));
+  EXPECT_TRUE(two.wayBackAdmissible(path({{0.02, 0}, {-1.5, 0}})));
+}
+
 }  // namespace
 
 TEST(NoGoZones, PerDiscReachPreservesTerrainAndAllowsPadDeparture) {

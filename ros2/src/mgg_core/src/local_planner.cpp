@@ -121,7 +121,15 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   if (window)
     for (const auto& p : path.poses)
       if (!window->contains(p.head<3>())) return refuse("outside_window");
-  if (!zones.pathAdmissible(points(path))) return refuse("no_go_zone");
+  // A path marked reverse is the way back along the robot's own track, the
+  // way it came. Held to leaving straight away from the centre, the way
+  // back out of a zone was refused whenever the robot stood a hair past
+  // the centre, or its first refuge lay within the zone's reach: for the
+  // zone's whole life (SubT 2026-11-14: a keep-away spot's 300 s, three
+  // robots; a tilt zone's 600 s).
+  if (!(path.reverse.front() ? zones.wayBackAdmissible(points(path))
+                             : zones.pathAdmissible(points(path))))
+    return refuse("no_go_zone");
   GroundProjection ground(map_, planning_, true);
   ground.setSupportedGroundOnly(true);  // as the ground layer measures it
   ground.setStandingStart(standing_);

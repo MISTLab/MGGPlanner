@@ -103,6 +103,24 @@ bool NoGoZones::pathAdmissible(const std::vector<Eigen::Vector3d>& path) const {
   return !inside(path.back());
 }
 
+bool NoGoZones::wayBackAdmissible(const std::vector<Eigen::Vector3d>& path) const {
+  if (centres_.empty() || path.empty()) return true;
+  const Eigen::Vector2d start = path.front().head<2>();
+  const Eigen::Vector2d end = path.back().head<2>();
+  for (std::size_t z = 0; z < centres_.size(); ++z) {
+    const Eigen::Vector2d& c = centres_[z];
+    if ((start - c).norm() < reaches_[z]) {
+      if ((end - c).norm() < (start - c).norm() - kEps) return false;
+      continue;
+    }
+    for (std::size_t i = 1; i < path.size(); ++i) {
+      if (nearestDistance(path[i - 1].head<2>(), path[i].head<2>(), c) < reaches_[z])
+        return false;
+    }
+  }
+  return true;
+}
+
 bool NoGoZones::blocksEdge(const Eigen::Vector3d& a3, const Eigen::Vector3d& b3,
                            const Eigen::Vector3d& robot) const {
   const Eigen::Vector2d a = a3.head<2>();

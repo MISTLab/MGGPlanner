@@ -36,6 +36,13 @@ class NoGoZones {
   /// (review r0, I-3). A zone the path does not start in is never entered.
   bool pathAdmissible(const std::vector<Eigen::Vector3d>& path) const;
 
+  /// Whether the way back along the robot's own track may be taken. It is
+  /// the way the robot came: a zone it starts in refuses it only if it
+  /// would end nearer the zone's centre than it started, whatever it
+  /// passes on the way and whether or not it ends out of the zone. A zone
+  /// it does not start in is never entered, as for any path.
+  bool wayBackAdmissible(const std::vector<Eigen::Vector3d>& path) const;
+
   /// Whether a graph edge, which a search may take either way, is closed:
   /// it passes within reach of a zone, unless the robot, at `robot`, stands
   /// in that zone and the edge's nearest point to the centre is one of its

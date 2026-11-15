@@ -467,13 +467,6 @@ std::optional<NoGoZones> LocalPlanningCore::zonesInOdom(
       if (std::chrono::duration<double>(now - spot.when).count() >=
           blocked_forget_s_)
         continue;
-      // Kept away from once the robot is out of it, where the planner's own
-      // back-out ends (LocalPlanner::noteBlocked): a robot standing in the
-      // disc is leaving it, and a zone lets a path out only straight away
-      // from its centre, which the way back is not for a robot that has
-      // settled a hair past where the report found it.
-      if ((spot.at - anchor_.head<2>()).norm() <= params_.robot.turningRadius())
-        continue;
       centres.push_back(spot.at);
       reaches.push_back(params_.robot.turningRadius());
     }
@@ -498,7 +491,9 @@ void LocalPlanningCore::withdrawAgainstZones(
         committedPrefix(retained.path, progress, pathLength(retained.path));
     std::vector<Eigen::Vector3d> points;
     for (const auto& p : remaining.poses) points.push_back(p.head<3>());
-    if (!zones->pathAdmissible(points))
+    // The way back along its track, as the planner certifies it.
+    const bool way_back = !remaining.reverse.empty() && remaining.reverse.front();
+    if (!(way_back ? zones->wayBackAdmissible(points) : zones->pathAdmissible(points)))
       invalidate(sequence, "path enters a no-go zone");
   }
 }
