@@ -467,6 +467,13 @@ std::optional<NoGoZones> LocalPlanningCore::zonesInOdom(
       if (std::chrono::duration<double>(now - spot.when).count() >=
           blocked_forget_s_)
         continue;
+      // Kept away from once the robot is out of it, where the planner's own
+      // back-out ends (LocalPlanner::noteBlocked): a robot standing in the
+      // disc is leaving it, and a zone lets a path out only straight away
+      // from its centre, which the way back is not for a robot that has
+      // settled a hair past where the report found it.
+      if ((spot.at - anchor_.head<2>()).norm() <= params_.robot.turningRadius())
+        continue;
       centres.push_back(spot.at);
       reaches.push_back(params_.robot.turningRadius());
     }

@@ -318,6 +318,44 @@ TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereTheRobotDidNotMove)
   EXPECT_LT(nearest(*route.path, held), 0.3);
 }
 
+TEST(LocalPlanningCore, ARobotStillInTheSpotItDidNotMoveAtIsBackedOutOfIt) {
+  // The spot is kept away from once the robot has left it. While it stands
+  // in it, a disc centred where the report found it refused its way back
+  // whenever the robot had since settled a hair past that centre: fleet
+  // robot_3 stood wedged for the disc's whole 300 s, its back-out refused
+  // "no_go_zone" 581 cycles running, and backed out 0.9 m the cycle the
+  // disc was forgotten (SubT, fleet6-integ1-r1, 679.8 to 979.8 s).
+  for (const double crept : {1e-4, 0.02}) {
+    mgg_test::Corridor corridor;
+    LocalPlanningCore core(mgg_test::sceneParams());
+    core.setGroundRecheckBudget(5);
+    Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+    observe(core, corridor, robot.at);
+    auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+    request.mode = LocalMode::kExplore;
+    ASSERT_TRUE(core.setMode(request).accepted);
+    LocalGuidance guidance;
+    guidance.session_id = "s1";
+    guidance.sequence_id = 1;
+    guidance.kind = GuidanceKind::kTarget;
+    guidance.target = drivingPoint(7.1, 0.1);
+    guidance.route = {drivingPoint(0.1, 0.1), guidance.target};
+    core.setGuidance(guidance);
+    const auto first = core.plan(soon(5));
+    ASSERT_TRUE(first.path) << first.reason;
+    robot.drive(*first.path, 2.0);
+    robot.report("blocked", first.path->sequence_id);
+    const Eigen::Vector2d held = robot.at.head<2>();
+    robot.at.x() += crept;
+    observe(core, corridor, robot.at, 1);
+    const auto back = core.plan(soon(5));
+    ASSERT_TRUE(back.path) << "crept " << crept << ": " << back.reason << " / "
+                           << back.blocked_cause << " / " << back.reverse_attempt;
+    EXPECT_TRUE(back.path->reverse.front()) << "crept " << crept;
+    EXPECT_LT(back.path->poses.back().x(), held.x() - 0.5) << "crept " << crept;
+  }
+}
+
 TEST(LocalPlanningCore, ExplorationTriesASpotAgainOnceItIsForgotten) {
   // A report where nothing holds the robot must not close a tunnel for
   // good: after kBlockedForgetS the way through is planned again.

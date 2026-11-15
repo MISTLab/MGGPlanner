@@ -316,9 +316,9 @@ class LocalPlanningCore {
   std::string zones_frame_;
   /// Where and when the robot, driving on, did not move as commanded
   /// (LocalFeedback blocked), in the odometry frame, newest last: what held
-  /// it is under the map's resolution, so exploration keeps a body's radius
-  /// away for blocked_forget_s_. An operator's route (Navigate, Return Home)
-  /// is not held to them.
+  /// it is under the map's resolution, so exploration, once the robot is
+  /// out of that radius, keeps a body's radius away for blocked_forget_s_.
+  /// An operator's route (Navigate, Return Home) is not held to them.
   struct BlockedSpot {
     Eigen::Vector2d at;
     std::chrono::steady_clock::time_point when;
