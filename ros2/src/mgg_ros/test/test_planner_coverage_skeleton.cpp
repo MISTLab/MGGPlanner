@@ -119,6 +119,13 @@ struct CoverageSkeletonTestPeer {
                          std::vector<geometry_msgs::msg::Point>& route) {
     return node.coverageTrailRoute(goal, route);
   }
+  static auto dronePlan(PlannerNode& node) {
+    auto request = std::make_shared<mgg_msgs::srv::PlannerSrv::Request>();
+    request->session_id = "explore";
+    auto response = std::make_shared<mgg_msgs::srv::PlannerSrv::Response>();
+    node.answerDronePlanRequest(request, response);
+    return response;
+  }
   static void localExhausted(PlannerNode& node, bool value) {
     node.coverage_local_exhausted_ = value;
   }
@@ -1331,6 +1338,37 @@ TEST_F(PlannerCoverageSkeleton, GroundArrivalFilterDoesNotChangeAerialRepresenta
   ASSERT_TRUE(again);
   EXPECT_EQ(first->position, again->position);
 }
+
+TEST_F(PlannerCoverageSkeleton, ADroneWithNothingOpenFliesOverTheRobotsTrailsToWhereItHasNotFlown) {
+  // No viewpoint in its window (no scan) and none left behind. A ground
+  // robot has driven 30 m east from where the drone is.
+  SkeletonRig rig(false,{},true);
+  CoverageSkeletonTestPeer::sample(*rig.node,0,0,.1,1.5);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageAttemptTestPeer::configure(*rig.node,1,3);
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(CoverageSkeletonTestPeer::target(*rig.node,route));
+  const auto rev=*CoverageAttemptTestPeer::cell(*rig.node,
+      *CoverageSkeletonTestPeer::selectedCell(*rig.node)).evidence;
+  using Json=nlohmann::json;
+  // Alone it has nowhere to go.
+  EXPECT_TRUE(CoverageSkeletonTestPeer::dronePlan(*rig.node)->path.empty());
+  const Json evidence{{"map_epoch",rev.map_epoch},{"map_revision",rev.map_revision},
+      {"solution_order",{rev.solution_revision,rev.solution_optimizer}},{"solution_origin",rev.solution_origin}};
+  Json trail=Json::array();
+  for (double x=0;x<=30;x+=2) trail.push_back({x,0.0});
+  const Json peer{{"version",1},{"source_robot",2},{"robot_type",1},{"boot",1},{"sequence",1},
+      {"deployment_frame",rev.deployment_frame},{"evidence",evidence},
+      {"component_id",rig.request.component_id},{"geometry_revision",rig.request.geometry_revision},
+      {"offers",Json::array()},{"results",Json::array()},{"trail",trail}};
+  CoverageAttemptTestPeer::receive(*rig.node,peer);
+  const auto response=CoverageSkeletonTestPeer::dronePlan(*rig.node);
+  ASSERT_GE(response->path.size(),3u);
+  // Along its trail, as far as the first point the drone has not been near.
+  for (const auto& pose : response->path) EXPECT_NEAR(pose.position.y,0,1e-6);
+  EXPECT_GE(response->path.back().position.x,8.0);
+  EXPECT_LE(response->path.back().position.x,12.0);
+}
 }  // namespace mgg_ros
 
 // What exploring robots tell each other, and what each does with it.
@@ -1651,4 +1689,3 @@ TEST_F(PlannerCoverageSkeleton, AFrontierInTheBandComesBeforeANearerOneOutsideIt
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
 }
 }  // namespace mgg_ros
-
