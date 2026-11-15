@@ -1,4 +1,5 @@
 #include "mgg_ros/planner_node.h"
+#include "mgg_core/trail_route.h"
 #include <nlohmann/json.hpp>
 #include <set>
 #include <algorithm>
@@ -333,10 +334,16 @@ void PlannerNode::noteCoverageVisited() {
   if (!mola_map_ || !coverage_ || !have_odometry_) return;
   const auto active = mola_map_->activeRequest();
   if (!active) return;
-  const Eigen::Vector2d at = (active->deployment_from_component *
-      active->component_from_navigation * current_state_.head<3>()).head<2>();
-  if (coverage_visited_.empty() || (coverage_visited_.back() - at).norm() > kVisitedStepM)
-    coverage_visited_.push_back(at);
+  const Eigen::Vector3d at = active->deployment_from_component *
+      active->component_from_navigation * current_state_.head<3>();
+  if (coverage_visited_.empty() ||
+      (coverage_visited_.back() - at.head<2>()).norm() > kVisitedStepM) {
+    // Points noted without a height (the trail was replaced) have none.
+    coverage_visited_z_.resize(coverage_visited_.size(),
+                               std::numeric_limits<double>::quiet_NaN());
+    coverage_visited_.push_back(at.head<2>());
+    coverage_visited_z_.push_back(at.z());
+  }
 }
 
 bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
@@ -347,74 +354,54 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
   if (!active) return false;
   const Eigen::Isometry3d deployment_from_navigation =
       active->deployment_from_component * active->component_from_navigation;
-  const Eigen::Vector3d robot = deployment_from_navigation * current_state_.head<3>();
-  // No goal means home: where this robot's own trail begins.
-  if (!goal.allFinite() && coverage_visited_.empty()) return false;
-  const Eigen::Vector2d end = goal.allFinite()
-      ? (deployment_from_navigation * goal).head<2>().eval() : coverage_visited_.front();
-  // Nodes: every trail point. Edges: neighbours along a trail, and any two
-  // points close enough that the ground between them was driven or seen.
-  std::vector<Eigen::Vector2d> nodes(coverage_visited_.begin(), coverage_visited_.end());
-  std::vector<std::size_t> trail_end{nodes.size()};
+  const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
+  const Eigen::Vector3d robot = current_state_.head<3>();
+  const double robot_height = (deployment_from_navigation * robot).z();
+  constexpr double kUnknown = std::numeric_limits<double>::quiet_NaN();
+  // Every robot's trail in the navigation frame, where the no-go zones are.
+  // A point without a height is placed at the robot's and keeps none.
+  const auto placed = [&](const Eigen::Vector2d& point, double height) {
+    Eigen::Vector3d at = navigation_from_deployment * Eigen::Vector3d(
+        point.x(), point.y(), std::isfinite(height) ? height : robot_height);
+    if (!std::isfinite(height)) at.z() = kUnknown;
+    return at;
+  };
+  std::vector<mgg::Trail> trails(1);
+  const bool own_heights = coverage_visited_z_.size() == coverage_visited_.size();
+  for (std::size_t i = 0; i < coverage_visited_.size(); ++i)
+    trails.front().push_back(placed(coverage_visited_[i],
+                                    own_heights ? coverage_visited_z_[i] : kUnknown));
   if (coverage_attempts_)
     for (const auto& [source, peer] : coverage_attempts_->peers) {
       if (peer.snapshot.value("deployment_frame", std::string{}) !=
           coverage_->revision().deployment_frame) continue;
+      // A drone's trail (robot type 3) is not ground a robot can drive.
+      if (peer.snapshot.value("robot_type", 0u) == 3u) continue;
       const auto trail = peer.snapshot.find("trail");
       if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
-      for (const auto& point : *trail)
+      const auto heights = peer.snapshot.find("trail_z");
+      const bool known = heights != peer.snapshot.end() && heights->is_array() &&
+          heights->size() == trail->size();
+      trails.emplace_back();
+      for (std::size_t i = 0; i < trail->size(); ++i) {
+        const auto& point = (*trail)[i];
         if (point.is_array() && point.size() == 2 && point[0].is_number() && point[1].is_number() &&
             std::isfinite(point[0].get<double>()) && std::isfinite(point[1].get<double>()))
-          nodes.emplace_back(point[0].get<double>(), point[1].get<double>());
-      trail_end.push_back(nodes.size());
+          trails.back().push_back(placed({point[0].get<double>(), point[1].get<double>()},
+              known && (*heights)[i].is_number() ? (*heights)[i].get<double>() : kUnknown));
+      }
     }
-  if (nodes.empty()) return false;
-  const auto nearest = [&](const Eigen::Vector2d& to) {
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < nodes.size(); ++i)
-      if ((nodes[i] - to).norm() < (nodes[best] - to).norm()) best = i;
-    return best;
-  };
-  const std::size_t from = nearest(robot.head<2>()), to = nearest(end);
-  // A goal off every trail is still reached over the trail to its nearest
-  // point: a straight line from the robot drove it into a side tunnel's wall
-  // (2026-10-25).
-  // Known gap: nearest by straight line, so across a wall from the goal the
-  // last leg is the local planner's alone; route over seen floor if that bites.
-  if ((nodes[from] - robot.head<2>()).norm() > kTrailReachM) return false;
-  constexpr double kAlongM = 2.5 * kVisitedStepM, kAcrossM = 1.25 * kVisitedStepM;
-  const auto linked = [&](std::size_t a, std::size_t b) {
-    const double gap = (nodes[a] - nodes[b]).norm();
-    const bool consecutive = b == a + 1 &&
-        std::find(trail_end.begin(), trail_end.end(), b) == trail_end.end();
-    return gap <= (consecutive ? kAlongM : kAcrossM);
-  };
-  // Dijkstra without a queue: a few thousand nodes at most, once a second.
-  std::vector<double> cost(nodes.size(), std::numeric_limits<double>::infinity());
-  std::vector<int> parent(nodes.size(), -1);
-  std::vector<bool> done(nodes.size(), false);
-  cost[from] = 0;
-  for (;;) {
-    int at = -1;
-    for (std::size_t i = 0; i < nodes.size(); ++i)
-      if (!done[i] && std::isfinite(cost[i]) && (at < 0 || cost[i] < cost[at])) at = int(i);
-    if (at < 0 || std::size_t(at) == to) break;
-    done[at] = true;
-    for (std::size_t next = 0; next < nodes.size(); ++next) {
-      if (done[next] || !linked(std::min<std::size_t>(at, next), std::max<std::size_t>(at, next))) continue;
-      const double through = cost[at] + (nodes[at] - nodes[next]).norm();
-      if (through < cost[next]) { cost[next] = through; parent[next] = at; }
-    }
-  }
-  if (!std::isfinite(cost[to])) return false;
-  std::vector<std::size_t> path;
-  for (int at = int(to); at >= 0; at = parent[at]) path.push_back(std::size_t(at));
-  const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
-  for (auto node = path.rbegin(); node != path.rend(); ++node) {
-    const Eigen::Vector3d placed = navigation_from_deployment *
-        Eigen::Vector3d(nodes[*node].x(), nodes[*node].y(), robot.z());
+  // No goal means home: where this robot's own trail begins.
+  if (!goal.allFinite() && trails.front().empty()) return false;
+  // Known gap: the goal joins the trail at the point nearest in a straight
+  // line, so across a wall from the goal the last leg is the local
+  // planner's alone (KNOWN_GAPS.md item 8).
+  const auto points = mgg::trailRoute(trails, robot,
+      goal.allFinite() ? goal : trails.front().front(), no_go_, kVisitedStepM, kTrailReachM);
+  if (points.empty()) return false;
+  for (const auto& at : points) {
     geometry_msgs::msg::Point point;
-    point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
+    point.x = at.x(); point.y = at.y(); point.z = std::isfinite(at.z()) ? at.z() : robot.z();
     route.push_back(point);
   }
   if (goal.allFinite()) {
@@ -514,11 +501,17 @@ void PlannerNode::publishCoverageAttempts() {
   // trail. A ground robot's only: the drone scouts ahead, and ground the
   // drone has flown over is still ground to explore.
   snapshot["trail"]=Json::array();
+  // The points' heights, in the same order (null: none).
+  snapshot["trail_z"]=Json::array();
+  const bool heights=coverage_visited_z_.size()==coverage_visited_.size();
   for(std::size_t i=!objectiveRouteIsGuidance() ? coverage_visited_.size() :
       coverage_visited_.size()>kTrailPoints ? coverage_visited_.size()-kTrailPoints : 0;
-      i<coverage_visited_.size();++i)
+      i<coverage_visited_.size();++i) {
     snapshot["trail"].push_back({std::round(coverage_visited_[i].x()*10)/10,
                                  std::round(coverage_visited_[i].y()*10)/10});
+    snapshot["trail_z"].push_back(heights && std::isfinite(coverage_visited_z_[i])
+        ? Json(std::round(coverage_visited_z_[i]*10)/10) : Json());
+  }
   operator_snapshot["offers"]=Json::array();
   operator_snapshot["results"]=Json::array();
   const auto operator_content=operator_snapshot.dump();

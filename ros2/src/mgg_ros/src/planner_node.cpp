@@ -4931,16 +4931,16 @@ void PlannerNode::onObjectiveRequestImpl(
           : "anchored skeleton/home guidance unavailable";
       return;
     }
-    if (aerial_navigate) {
-      // Whoever flies the guidance flies it as given; nothing after this
-      // keeps it out of a no-go zone.
-      std::vector<Eigen::Vector3d> points{current_state_.head<3>()};
-      for (const auto& point : guidance) points.emplace_back(point.x, point.y, point.z);
-      if (!no_go_.pathAdmissible(points)) {
-        response->status = Service::Response::BLOCKED;
-        response->reason = "the route enters a no-go zone";
-        return;
-      }
+    // A route that enters a no-go zone is no route: whoever flies the
+    // guidance flies it as given, and a ground robot's local planner refuses
+    // every path into the zone and stands before it (fleet6-base-r1,
+    // 2026-11-14).
+    std::vector<Eigen::Vector3d> points{current_state_.head<3>()};
+    for (const auto& point : guidance) points.emplace_back(point.x, point.y, point.z);
+    if (!no_go_.pathAdmissible(points)) {
+      response->status = Service::Response::BLOCKED;
+      response->reason = "the route enters a no-go zone";
+      return;
     }
     for (const auto& point : guidance) {
       geometry_msgs::msg::Pose pose;

@@ -21,8 +21,8 @@ item lives in one place.
 
 | # | Gap | Where | Simplest remedy |
 |---|---|---|---|
-| 8 | The trail route joins the goal at the trail point nearest in a straight line, so the last leg can be across a wall. | `mgg_ros/src/planner_coverage_attempts.cpp:382` | Join over seen floor instead. |
-| 9 | The trail has no heights, so the robot's own height stands in for a target's level. | `mgg_ros/src/planner_coverage.cpp:244` | Store z with each trail point. |
+| 8 | The trail route joins the goal at the trail point nearest in a straight line, so the last leg can be across a wall. | `mgg_ros/src/planner_coverage_attempts.cpp:393` (`mgg::trailRoute`) | Join over seen floor instead. |
+| 9 | A target's level is taken from the robot's own height, not from the trail. | `mgg_ros/src/planner_coverage.cpp:244` | Use the trail points' heights, stored since the route home needed them (`coverage_visited_z_`; peers' in the snapshot's `trail_z`). |
 | 10 | A frontier part's target is its middle column in storage order, which can lie off the frontier. | `mgg_map_octomap/src/native_coverage.cpp:228` | Use the member nearest the centroid. |
 | 11 | Roaming gain is a 2D count of rays on the ground grid; overhead structure can hide or fake it. | `mgg_core/src/local_planner.cpp:827` | 3D voxel rays, only if a trial shows the fault. |
 | 12 | Until coverage evidence arrives, ground guidance falls back to the frontier tour over the lattice graph (`buildLocalGraph`, `refreshTour`); the `build` service and the tests `GroundRoomAndCorridorPlanTiming`, `V2OffsetGuidance*` and `test_exploration_replay` keep it alive. | `mgg_ros/src/planner_guidance.cpp:159-185`, `mgg_ros/src/planner_node.cpp:4283` | Wait for coverage evidence instead; then delete the tour with the parameters and tests only it uses. |
