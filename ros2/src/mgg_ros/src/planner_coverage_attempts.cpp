@@ -380,19 +380,10 @@ std::vector<Eigen::Vector2d> PlannerNode::peerPoints(bool driven) const {
   return points;
 }
 
-std::vector<Eigen::Vector2d> PlannerNode::peerLive(HeadingLines lines) const {
+std::vector<Eigen::Vector2d> PlannerNode::peerLive() const {
   std::vector<Eigen::Vector2d> points;
   for (const auto& peer : peerIntents()) {
     points.push_back(peer.at);
-    if (lines == HeadingLines::kNone) continue;
-    // A robot standing within kDroneVisitedM of this drone's own trail is
-    // following it: its heading line would cover the drone's goals.
-    if (lines == HeadingLines::kNotOfFollowers &&
-        std::any_of(coverage_visited_.begin(), coverage_visited_.end(),
-                    [&](const Eigen::Vector2d& flown) {
-                      return (flown - peer.at).norm() <= kDroneVisitedM;
-                    }))
-      continue;
     // The line between too, a point every kVisitedStepM, so that no robot
     // slips in between: only to a heading point within the lidar's reach
     // over floor. To one farther the way is not the straight line.
@@ -405,7 +396,7 @@ std::vector<Eigen::Vector2d> PlannerNode::peerLive(HeadingLines lines) const {
   return points;
 }
 
-std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited(HeadingLines lines) const {
+std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
   std::vector<geometry_msgs::msg::Point> visited;
   if (!mola_map_ || !coverage_) return visited;
   const auto active = mola_map_->activeRequest();
@@ -426,7 +417,7 @@ std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited(HeadingLines
   // heading: all count as seen in the local planner's gain.
   add(peerPoints(true));
   add(peerPoints(false));
-  add(peerLive(lines));
+  add(peerLive());
   return visited;
 }
 

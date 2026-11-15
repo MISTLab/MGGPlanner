@@ -6,20 +6,19 @@ Every aerial planner answers a plan request in this order
 (`mgg_ros/src/drone_plan_request.cpp`):
 
 1. The viewpoint selector's committed viewpoint in its rolling 3D window.
-   A viewpoint within 4 m of where any robot has been or is heading is not
-   a goal; the drone's own trail counts bar its last 4 m.
+   A viewpoint within 4 m of the drone's own trail, bar its last 4 m, is
+   not a goal. No other robot's trail, position or heading closes one: among
+   five ground robots every viewpoint in the hangar and the one tunnel out
+   lay within 4 m of a trail, and the drone had no goal (SubT, 2026-11-14).
 2. When its window holds no such viewpoint: the way back along its own
    flown trail (`mgg_core/flown_graph.h`: the space it has flown, as a
    graph) to the nearest open viewpoint it passed
-   (`mgg_core/passed_views.h`). A passed viewpoint is forgotten once a robot
-   covers it, once the window is back over it (the selector then decides),
-   or once the drone has come no nearer to it for 10 s.
-3. When it has left none behind either: over the robots' trails
-   (`coverageTrailRoute`, the ground robots' route) to the nearest place a
-   robot has been and the drone has not flown within about 6 m of. The open
-   ground is out where the robots are; the ways they pass by are the drone's.
+   (`mgg_core/passed_views.h`). A passed viewpoint is forgotten once the
+   drone's own trail covers it, once the window is back over it (the
+   selector then decides), or once the drone has come no nearer to it for
+   10 s.
 
-Without coverage evidence steps 2 and 3 are a route over the global graph to
+Without coverage evidence step 2 is a route over the global graph to
 the frontier tour's target, at most 20 m of it.
 
 A Navigate goal and Return Home are reached by the shortest way over the
@@ -32,7 +31,7 @@ touches wherever the body is no nearer to them: a drone held against a
 mapped wall may leave it.
 
 Each guidance tick logs a `drone_goal` event: `viewpoint`, `passed_view`,
-`robot_trail`, `roadmap` or `none`.
+`roadmap` or `none`.
 
 The next two paragraphs (lifted peer frontiers, tour valuation) describe the
 frontier tour of step 2 without coverage evidence. The battery reach cap on

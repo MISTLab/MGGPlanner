@@ -184,12 +184,8 @@ class PlannerNode : public rclcpp::Node {
   std::vector<double> coverage_visited_z_;
   /// What the local planner counts as another robot's trail in its gain
   /// (navigation frame): the other robots' trails, and where each is, its
-  /// heading point and the line between. For the drone's own goals
-  /// (droneTrail) not the heading line of a robot following it; for where
-  /// robots have been, no heading line.
-  enum class HeadingLines { kAll, kNotOfFollowers, kNone };
-  std::vector<geometry_msgs::msg::Point> coverageVisited(
-      HeadingLines lines = HeadingLines::kAll) const;
+  /// heading point and the line between.
+  std::vector<geometry_msgs::msg::Point> coverageVisited() const;
   // What a robot tells the others beside its trail: where it is and its
   // heading point (the ground target it holds, else the end of its latest
   // path, else where it stands). A peer's lapse kPeerIntentS after its last
@@ -217,19 +213,19 @@ class PlannerNode : public rclcpp::Node {
   std::vector<Eigen::Vector2d> peerPoints(bool driven) const;
   /// Where each peer is, its heading point and the line between (a point
   /// every kVisitedStepM, to a heading point within kFrontierReachM).
-  std::vector<Eigen::Vector2d> peerLive(HeadingLines lines) const;
+  std::vector<Eigen::Vector2d> peerLive() const;
   /// This robot's position and heading point in the deployment frame.
   std::optional<Eigen::Vector2d> coveragePosition() const;
   std::optional<Eigen::Vector2d> coverageHeading() const;
   // The end of this robot's latest path (deployment frame), and when planned.
   std::optional<std::pair<Eigen::Vector2d, double>> coverage_path_end_;
   void noteCoveragePathEnd(const Eigen::Vector3d& navigation_point);
-  /// Where the robots have been, in the navigation frame: the other
-  /// robots' trails and the drone's own, bar its last 4 m.
+  /// Where the drone itself has been, in the navigation frame: its own
+  /// trail bar its last 4 m. No other robot's trail, position or heading.
   std::shared_ptr<const std::vector<Eigen::Vector2d>> droneTrail() const;
-  /// A viewpoint this near a trail is not a goal. A coverage target with its
-  /// frontier kDroneFrontierSeenM near one is not over open floor: had it
-  /// been resolvable, the robot would have resolved it (a dead end's floor,
+  /// A viewpoint this near the drone's trail is not a goal. A coverage target
+  /// with its frontier kDroneFrontierSeenM near it is not over open floor: had
+  /// it been resolvable, the drone would have resolved it (a dead end's floor,
   /// rubble at the start), and it would draw the drone back for ever.
   static constexpr double kDroneVisitedM = 4.0, kDroneFrontierSeenM = 6.0;
   /// Where the drone has flown (deployment frame): its way home, to a
