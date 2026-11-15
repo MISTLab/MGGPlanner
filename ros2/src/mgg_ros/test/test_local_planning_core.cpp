@@ -458,6 +458,50 @@ TEST(LocalPlanningCore, ExplorationTriesASpotAgainOnceItIsForgotten) {
   EXPECT_LT(nearest(*again.path, held), 0.3);
 }
 
+TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereAnotherRobotDidNotMove) {
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
+  LocalGuidance guidance;
+  guidance.session_id = "s1";
+  guidance.sequence_id = 1;
+  guidance.kind = GuidanceKind::kTarget;
+  guidance.target = drivingPoint(7.1, 0.1);
+  guidance.route = {drivingPoint(0.1, 0.1), guidance.target};
+  core.setGuidance(guidance);
+  // Straight on first: nothing is known of the spot at (3.1, 0.1).
+  const Eigen::Vector2d spot(3.1, 0.1);
+  const auto straight = core.plan(soon(5));
+  ASSERT_TRUE(straight.path) << straight.reason;
+  EXPECT_LT(nearest(*straight.path, spot), 0.15);
+  EXPECT_TRUE(core.blockedSpots().empty());
+  // Another robot, no narrower, was blocked there and keeps away for 200 s
+  // more: so does this one, as from a spot of its own.
+  core.setSharedBlocked({Eigen::Vector3d(spot.x(), spot.y(), 200)});
+  const auto round = core.plan(soon(5));
+  ASSERT_TRUE(round.path) << round.reason << " / " << round.blocked_cause;
+  EXPECT_GE(nearest(*round.path, spot),
+            mgg_test::sceneParams().robot.turningRadius() - 1e-6);
+  EXPECT_GT(round.path->poses.back().x(), spot.x() + 1.0);
+  // Its time over: straight on again.
+  core.setSharedBlocked({Eigen::Vector3d(spot.x(), spot.y(), 0)});
+  const auto again = core.plan(soon(5));
+  ASSERT_TRUE(again.path) << again.reason;
+  EXPECT_LT(nearest(*again.path, spot), 0.3);
+  // This robot's own spot is told with the seconds it is still kept away from.
+  robot.drive(*again.path, 2.0);
+  robot.report("blocked", again.path->sequence_id);
+  const auto own = core.blockedSpots();
+  ASSERT_EQ(own.size(), 1u);
+  EXPECT_NEAR((own[0].head<2>() - robot.at.head<2>()).norm(), 0, 1e-6);
+  EXPECT_GT(own[0].z(), kBlockedForgetS - 5);
+}
+
 TEST(LocalPlanningCore, ARobotGivingWayIsBackedOutEachTimeItIsReportedBlocked) {
   // SwarmDeck's give-way (adapters/local_execution.py): a robot standing
   // with no way on before a robot of lower id reports BLOCKED and names no

@@ -61,6 +61,16 @@ struct CoverageSkeletonTestPeer {
   static auto intents(const PlannerNode& node) { return node.peerIntents(); }
   static auto droneTrail(const PlannerNode& node) { return node.droneTrail(); }
   static auto refused(const PlannerNode& node) { return node.coverage_refused_; }
+  static double width(const PlannerNode& node) { return node.bodyWidth(); }
+  static bool closed(PlannerNode& node, const Eigen::Vector3d& point) {
+    return node.inTroubleSpot(point);
+  }
+  static void noGo(PlannerNode& node, std::vector<Eigen::Vector2d> centres) {
+    node.no_go_zones_ = std::move(centres);
+  }
+  static void blocked(PlannerNode& node, const geometry_msgs::msg::PoseArray& spots) {
+    node.onBlockedSpots(std::make_shared<geometry_msgs::msg::PoseArray>(spots));
+  }
   static void pathEnd(PlannerNode& node, const Eigen::Vector3d& point) {
     node.noteCoveragePathEnd(point);
   }
@@ -649,9 +659,11 @@ TEST_F(PlannerCoverageSkeleton, GroundKeepsATargetItStalledOnTheWayTo) {
   CoverageSkeletonTestPeer::at(*rig.node, 100);
   const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(target);
-  // Wedged on its own trail, 22 m short of it: released, not given up.
+  // Wedged on its own trail, 22 m short of it: released, not given up. Kept
+  // for later: offered again once the robot has moved 6 m from there.
   CoverageSkeletonTestPeer::at(*rig.node, 110);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(-1.5, 0, .3));
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
   const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(again);
@@ -1513,11 +1525,14 @@ TEST_F(PlannerCoverageSkeleton, ATargetStalledBesideARobotIsReleasedAndHeldBackW
   }
   CoverageSkeletonTestPeer::at(*rig.node, 110);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // Not offered while that robot stands there.
+  // Not offered while this robot stands where it stalled, whether or not
+  // the other robot is still there.
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // Not spent: once the robot has left, it is offered again.
   CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{40, 40}});
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Not spent: once this robot has moved 6 m from there, it is offered again.
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(0, 0, .3));
   const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(again);
   EXPECT_EQ(again->position, target->position);
@@ -1692,5 +1707,109 @@ TEST_F(PlannerCoverageSkeleton, AFrontierInTheBandComesBeforeANearerOneOutsideIt
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+}
+
+// integ2, 2026-11-15: a robot that could not move took one target 26 times
+// in 349 s, released each time for lack of progress and retaken at once.
+TEST_F(PlannerCoverageSkeleton, ATargetStalledOnTheWayIsNotRetakenUntilTheRobotHasMoved) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  // A frontier 10 m past the end of a 20 m trail; the robot is 24 m short of it.
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(30, 0, .4)},
+      Eigen::Vector3d(6, 0, .3));
+  std::vector<Eigen::Vector2d> trail;
+  for (double x = 0; x <= 20; x += 2) trail.emplace_back(x, 0);
+  CoverageSkeletonTestPeer::visited(*rig.node, trail);
+  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  // No nearer for 10 s, on its own trail: released, not spent.
+  CoverageSkeletonTestPeer::at(*rig.node, 110.5);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Not offered again while it stands where it stalled, nor 5 m from there.
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(11, 0, .3));
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Moved 6 m: offered again.
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(12.5, 0, .3));
+  const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(again);
+  EXPECT_EQ(again->position, target->position);
+}
+
+TEST_F(PlannerCoverageSkeleton, WhereARobotNoNarrowerWasBlockedIsNoTarget) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  std::vector<geometry_msgs::msg::Point> route;
+  const double width = CoverageSkeletonTestPeer::width(*rig.node);
+  ASSERT_GT(width, 0.1);
+  // Another ground robot was blocked at the nearer branch's frontier and
+  // keeps away from it for 200 s more.
+  const auto told = [&](double peer_width) {
+    auto heard = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {}, {{60, 60}});
+    heard["sequence"] = heard["sequence"].get<std::uint64_t>() + 1000;
+    heard["width"] = peer_width;
+    heard["blocked"] = nlohmann::json::array({nlohmann::json::array({kUp.x(), kUp.y(), 200.0})});
+    CoverageSkeletonTestPeer::hear(*rig.node, heard);
+  };
+  const auto taken = [&] {
+    CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+    const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+    EXPECT_TRUE(target);
+    const Eigen::Vector3d at = target ? target->position : Eigen::Vector3d::Zero();
+    // Let go again, unmarked: the frontiers are installed anew.
+    CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {}, Eigen::Vector3d(10, 0, .3));
+    CoverageSkeletonTestPeer::target(*rig.node, route);
+    CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {kUp, kDown}, Eigen::Vector3d(10, 0, .3));
+    return at;
+  };
+  // From a wider robot: nothing to this one, which takes the nearer branch.
+  told(width + 0.05);
+  EXPECT_NEAR((taken() - kUp).head<2>().norm(), 0, .5);
+  // From one as wide, or narrower: this robot's own. The other branch.
+  told(width);
+  EXPECT_TRUE(CoverageSkeletonTestPeer::closed(*rig.node, kUp));
+  EXPECT_NEAR((taken() - kDown).head<2>().norm(), 0, .5);
+  told(width - 0.05);
+  EXPECT_NEAR((taken() - kDown).head<2>().norm(), 0, .5);
+  // It is handed to the local planner, with the seconds left.
+  // The reporter's time over: the nearer branch again.
+  CoverageSkeletonTestPeer::at(*rig.node, 301);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::closed(*rig.node, kUp));
+  EXPECT_NEAR((taken() - kUp).head<2>().norm(), 0, .5);
+  // Where a robot tipped is a no-go zone for every platform: no target.
+  CoverageSkeletonTestPeer::noGo(*rig.node, {{kUp.x(), kUp.y() + 1}});
+  EXPECT_TRUE(CoverageSkeletonTestPeer::closed(*rig.node, kUp));
+  EXPECT_NEAR((taken() - kDown).head<2>().norm(), 0, .5);
+}
+
+TEST_F(PlannerCoverageSkeleton, ARobotSendsWhereItWasBlockedWithItsWidth) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  // Its local planner reports two spots, 250 s and 40 s left.
+  geometry_msgs::msg::PoseArray spots;
+  spots.header.frame_id = "world";
+  for (const auto& spot : {Eigen::Vector3d(3, 1, 250), Eigen::Vector3d(7, -1, 40)}) {
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = spot.x(); pose.position.y = spot.y(); pose.position.z = spot.z();
+    spots.poses.push_back(pose);
+  }
+  CoverageSkeletonTestPeer::blocked(*rig.node, spots);
+  EXPECT_TRUE(CoverageSkeletonTestPeer::closed(*rig.node, Eigen::Vector3d(3, 1.02, .3)));
+  auto sent = CoverageSkeletonTestPeer::sent(rig.node);
+  EXPECT_NEAR(sent.value("width", 0.0), CoverageSkeletonTestPeer::width(*rig.node), 0.006);
+  EXPECT_EQ(sent.value("blocked", nlohmann::json()),
+            nlohmann::json::parse("[[3.0,1.0,250.0],[7.0,-1.0,40.0]]"));
+  // Once lapsed they are neither sent nor kept away from.
+  CoverageSkeletonTestPeer::at(*rig.node, 141);
+  sent = CoverageSkeletonTestPeer::sent(rig.node);
+  EXPECT_EQ(sent.value("blocked", nlohmann::json()), nlohmann::json::parse("[[3.0,1.0,210.0]]"));
+  CoverageSkeletonTestPeer::at(*rig.node, 351);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::sent(rig.node).contains("blocked"));
+  EXPECT_FALSE(CoverageSkeletonTestPeer::closed(*rig.node, Eigen::Vector3d(3, 1.02, .3)));
 }
 }  // namespace mgg_ros

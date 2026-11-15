@@ -41,6 +41,7 @@ LocalPlannerNode::LocalPlannerNode(const rclcpp::NodeOptions& options)
       create_publisher<mgg_msgs::msg::LocalPlannerStatus>("status", latched());
   grid_pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>("traversability",
                                                              latched());
+  blocked_pub_ = create_publisher<geometry_msgs::msg::PoseArray>("blocked_spots", latched());
 
   cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       "pointcloud", rclcpp::QoS(2).best_effort(),
@@ -81,6 +82,11 @@ LocalPlannerNode::LocalPlannerNode(const rclcpp::NodeOptions& options)
       "no_go_zones", latched(),
       [this](geometry_msgs::msg::PoseArray::ConstSharedPtr msg) {
         onNoGoZones(*msg);
+      });
+  shared_blocked_sub_ = create_subscription<geometry_msgs::msg::PoseArray>(
+      "shared_blocked_spots", latched(),
+      [this](geometry_msgs::msg::PoseArray::ConstSharedPtr msg) {
+        onSharedBlocked(*msg);
       });
   set_mode_srv_ = create_service<SetMode>(
       "set_mode", [this](const std::shared_ptr<SetMode::Request> request,
@@ -271,6 +277,17 @@ void LocalPlannerNode::onNoGoZones(const geometry_msgs::msg::PoseArray& msg) {
   publishInvalidations(true);
 }
 
+void LocalPlannerNode::onSharedBlocked(const geometry_msgs::msg::PoseArray& msg) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<Eigen::Vector3d> spots;
+  for (const auto& pose : msg.poses)
+    if (std::isfinite(pose.position.x) && std::isfinite(pose.position.y) &&
+        std::isfinite(pose.position.z))
+      spots.emplace_back(pose.position.x, pose.position.y, pose.position.z);
+  core_.setSharedBlocked(spots, msg.header.frame_id);
+  publishInvalidations(true);
+}
+
 void LocalPlannerNode::onSetMode(const SetMode::Request& request,
                                  SetMode::Response& response) {
   const std::lock_guard<std::mutex> lock(mutex_);
@@ -334,6 +351,22 @@ void LocalPlannerNode::runPlan() {
   status.stamp = now();
   status.guidance_sequence_id = core_.guidanceSequenceId();
   status_pub_->publish(status);
+  // Where it was reported blocked and still keeps away from (z: seconds
+  // left); once more, empty, when the last has lapsed.
+  const auto blocked = core_.blockedSpots();
+  if (!odom_frame_.empty() && (!blocked.empty() || blocked_published_ > 0)) {
+    geometry_msgs::msg::PoseArray spots;
+    spots.header.frame_id = odom_frame_;
+    spots.header.stamp = status.stamp;
+    for (const auto& spot : blocked) {
+      geometry_msgs::msg::Pose pose;
+      pose.position.x = spot.x(); pose.position.y = spot.y(); pose.position.z = spot.z();
+      pose.orientation.w = 1;
+      spots.poses.push_back(pose);
+    }
+    blocked_pub_->publish(spots);
+    blocked_published_ = blocked.size();
+  }
   if (core_.sessionId().empty() || core_.requestId().empty()) return;
   if (core_.mode() != LocalMode::kIdle)
     emitEvent("local_plan",

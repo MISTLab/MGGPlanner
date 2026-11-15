@@ -62,7 +62,8 @@ Json authorityJson(const mgg::MolaSnapshotRequest& authority) {
 struct CoverageAttemptState {
   struct Offer { mgg::CoverageCellId cell; mgg::CoverageRevision evidence; Json wire; };
   // received_s: when its latest snapshot last arrived, by this robot's clock.
-  struct Peer { std::uint64_t boot=0, sequence=0; std::set<std::uint64_t> retired; Json snapshot; double received_s=0; };
+  // accepted_s: when this snapshot first arrived (received_s also moves when it is sent again).
+  struct Peer { std::uint64_t boot=0, sequence=0; std::set<std::uint64_t> retired; Json snapshot; double received_s=0, accepted_s=0; };
   struct Result { mgg::CoverageCellId cell; mgg::CoverageRevision evidence; Json wire; };
   struct DroneAdmission {
     std::string session, request;
@@ -380,6 +381,106 @@ std::vector<Eigen::Vector2d> PlannerNode::peerPoints(bool driven) const {
   return points;
 }
 
+double PlannerNode::bodyWidth() const {
+  const Eigen::Vector3d body = robot_params_.physicalSize();
+  return std::min(body.x(), body.y());
+}
+
+void PlannerNode::onBlockedSpots(geometry_msgs::msg::PoseArray::ConstSharedPtr msg) {
+  const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active || msg->header.frame_id.empty()) return;
+  Eigen::Isometry3d navigation_from_spots = Eigen::Isometry3d::Identity();
+  if (msg->header.frame_id != world_frame_) {
+    try {
+      const auto transform = tf_buffer_->lookupTransform(world_frame_, msg->header.frame_id,
+                                                         tf2::TimePointZero);
+      const auto& t = transform.transform.translation;
+      const auto& q = transform.transform.rotation;
+      navigation_from_spots.linear() = Eigen::Quaterniond(q.w, q.x, q.y, q.z).toRotationMatrix();
+      navigation_from_spots.translation() = Eigen::Vector3d(t.x, t.y, t.z);
+      if (!navigation_from_spots.matrix().allFinite()) return;
+    } catch (const tf2::TransformException&) { return; }
+  }
+  // A message replaces the set: position x, y where the robot was blocked
+  // (its local planner's frame), z the seconds it still keeps away.
+  const Eigen::Isometry3d deployment_from_spots = active->deployment_from_component *
+      active->component_from_navigation * navigation_from_spots;
+  const double now_s = now().seconds();
+  coverage_blocked_.clear();
+  for (const auto& pose : msg->poses) {
+    const Eigen::Vector3d at(pose.position.x, pose.position.y, 0);
+    if (!at.allFinite() || !std::isfinite(pose.position.z) || pose.position.z <= 0) continue;
+    coverage_blocked_.push_back({(deployment_from_spots * at).head<2>().eval(),
+                                 now_s + pose.position.z});
+  }
+}
+
+std::vector<PlannerNode::BlockedSpot> PlannerNode::peerBlocked() const {
+  std::vector<BlockedSpot> spots;
+  if (!coverage_attempts_ || !coverage_) return spots;
+  const double now_s = now().seconds();
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    // Peer input: same deployment, a ground robot no wider than this one,
+    // bounded, well-formed [x, y, seconds left] triples.
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+            coverage_->revision().deployment_frame ||
+        peer.snapshot.value("robot_type", 0) == 3) continue;
+    const auto width = peer.snapshot.find("width");
+    const auto sent = peer.snapshot.find("blocked");
+    if (width == peer.snapshot.end() || !width->is_number() ||
+        !(width->get<double>() <= bodyWidth() + 1e-6) ||
+        sent == peer.snapshot.end() || !sent->is_array() || sent->size() > kBlockedSent) continue;
+    for (const auto& value : *sent) {
+      if (!value.is_array() || value.size() != 3 || !value[0].is_number() ||
+          !value[1].is_number() || !value[2].is_number()) continue;
+      const Eigen::Vector3d spot(value[0].get<double>(), value[1].get<double>(),
+                                 value[2].get<double>());
+      // Never longer than the sender's own rule keeps it: five minutes.
+      const double until_s = peer.accepted_s + std::min(spot.z(), 300.0);
+      if (spot.allFinite() && until_s > now_s) spots.push_back({spot.head<2>().eval(), until_s});
+    }
+  }
+  return spots;
+}
+
+bool PlannerNode::inTroubleSpot(const Eigen::Vector3d& deployment_point) {
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active) return false;
+  refreshNoGoZones();
+  if (no_go_.inside(active->component_from_navigation.inverse() *
+                    active->deployment_from_component.inverse() * deployment_point)) return true;
+  const double now_s = now().seconds();
+  const auto near = [&](const BlockedSpot& spot) {
+    return spot.until_s > now_s &&
+        (spot.at - deployment_point.head<2>()).norm() < robot_params_.turningRadius();
+  };
+  const auto shared = peerBlocked();
+  return std::any_of(coverage_blocked_.begin(), coverage_blocked_.end(), near) ||
+      std::any_of(shared.begin(), shared.end(), near);
+}
+
+void PlannerNode::publishSharedBlocked() {
+  const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
+  if (!active || !shared_blocked_pub_) return;
+  const Eigen::Isometry3d navigation_from_deployment =
+      active->component_from_navigation.inverse() * active->deployment_from_component.inverse();
+  geometry_msgs::msg::PoseArray message;
+  message.header.frame_id = world_frame_;
+  message.header.stamp = now();
+  const double now_s = now().seconds();
+  for (const auto& spot : peerBlocked()) {
+    const Eigen::Vector3d placed = navigation_from_deployment *
+        Eigen::Vector3d(spot.at.x(), spot.at.y(), 0);
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = placed.x(); pose.position.y = placed.y();
+    pose.position.z = spot.until_s - now_s;  // Seconds left.
+    pose.orientation.w = 1;
+    message.poses.push_back(pose);
+  }
+  shared_blocked_pub_->publish(message);
+}
+
 std::vector<Eigen::Vector2d> PlannerNode::peerLive() const {
   std::vector<Eigen::Vector2d> points;
   for (const auto& peer : peerIntents()) {
@@ -606,6 +707,23 @@ void PlannerNode::publishCoverageAttempts() {
   }
   if(const auto at=coveragePosition()) snapshot["position"]=wire(*at);
   if(const auto heading=coverageHeading()) snapshot["heading"]=wire(*heading);
+  // Where it was reported blocked and still keeps away, the newest
+  // kBlockedSent as [x, y, seconds left], with its body's width: a robot
+  // at least as wide keeps away too.
+  if(objectiveRouteIsGuidance()) {
+    snapshot["width"]=std::round(bodyWidth()*100)/100;
+    auto spots=coverage_blocked_;
+    const double now_s=now().seconds();
+    spots.erase(std::remove_if(spots.begin(),spots.end(),
+        [&](const BlockedSpot& s){return s.until_s<=now_s;}),spots.end());
+    std::sort(spots.begin(),spots.end(),
+        [](const BlockedSpot& a,const BlockedSpot& b){return a.until_s>b.until_s;});
+    if(spots.size()>kBlockedSent) spots.resize(kBlockedSent);
+    if(!spots.empty()) snapshot["blocked"]=Json::array();
+    // Seconds left to 10 s: the snapshot is not sent anew every second for them.
+    for(const auto& s:spots) snapshot["blocked"].push_back(Json::array({
+        std::round(s.at.x()*10)/10,std::round(s.at.y()*10)/10,std::ceil((s.until_s-now_s)/10)*10}));
+  }
   operator_snapshot["offers"]=Json::array();
   operator_snapshot["results"]=Json::array();
   const auto operator_content=operator_snapshot.dump();
@@ -688,7 +806,8 @@ void PlannerNode::onCoveragePeerState(std_msgs::msg::String::ConstSharedPtr mess
     if(changed) for(const auto& [id,cell]:coverage_->cells())
       for(unsigned t=0;t<cell.failures.size();++t)
         if(cell.failures[t].attempt.source_robot==source) coverage_->withdrawFailure(id,t);
-    peer.boot=boot; peer.sequence=sequence; peer.snapshot=snapshot; peer.received_s=now().seconds();
+    peer.boot=boot; peer.sequence=sequence; peer.snapshot=snapshot;
+    peer.received_s=peer.accepted_s=now().seconds();
     for(const auto& result:snapshot.at("results")) {
       if(result.at("source_robot")!=planning_params_.robot_id || !result.at("terminal").get<bool>()) continue;
       const auto id=cellFrom(result.at("cell"));

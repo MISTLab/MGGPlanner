@@ -22,6 +22,13 @@ void PlannerNode::setupCoverageRoutes() {
   coverage_route_sub_ = create_subscription<mgg_msgs::msg::LocalPath>(
       "local_planner/local_path", rclcpp::QoS(10).reliable(),
       [this](mgg_msgs::msg::LocalPath::ConstSharedPtr message) { onCoverageLocalPath(message); }, options);
+  // Trouble spots: the local planner's blocked spots come in; the other
+  // robots' go out to it.
+  blocked_spots_sub_ = create_subscription<geometry_msgs::msg::PoseArray>(
+      "local_planner/blocked_spots", rclcpp::QoS(1).reliable().transient_local(),
+      [this](geometry_msgs::msg::PoseArray::ConstSharedPtr message) { onBlockedSpots(message); }, options);
+  shared_blocked_pub_ = create_publisher<geometry_msgs::msg::PoseArray>(
+      "local_planner/shared_blocked_spots", rclcpp::QoS(1).reliable().transient_local());
 }
 
 bool PlannerNode::coverageRouteAuthorityMatches(const mgg::MolaSnapshotRequest& authority) const {

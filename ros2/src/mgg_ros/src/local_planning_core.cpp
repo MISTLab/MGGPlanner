@@ -470,10 +470,51 @@ std::optional<NoGoZones> LocalPlanningCore::zonesInOdom(
       centres.push_back(spot.at);
       reaches.push_back(params_.robot.turningRadius());
     }
+    // Other robots' spots: placed if their frame resolves, else left out
+    // (they are advice; this robot's own zones still stand).
+    std::string unplaced;
+    const auto T = shared_blocked_.empty() ? std::nullopt
+                                           : resolve(shared_blocked_frame_, unplaced);
+    if (T)
+      for (const auto& spot : shared_blocked_) {
+        if (spot.until <= now) continue;
+        centres.push_back((*T * Eigen::Vector3d(spot.at.x(), spot.at.y(), 0)).head<2>());
+        reaches.push_back(params_.robot.turningRadius());
+      }
   }
   NoGoZones zones;
   zones.set(std::move(centres), std::move(reaches));
   return zones;
+}
+
+void LocalPlanningCore::setSharedBlocked(const std::vector<Eigen::Vector3d>& spots,
+                                         const std::string& frame_id) {
+  const auto now = std::chrono::steady_clock::now();
+  bool moved = frame_id != shared_blocked_frame_ || spots.size() != shared_blocked_.size();
+  std::vector<SharedBlocked> next;
+  for (std::size_t i = 0; i < spots.size(); ++i) {
+    next.push_back({spots[i].head<2>(),
+                    now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(std::max(0.0, spots[i].z())))});
+    moved = moved || (shared_blocked_[i].at - next.back().at).norm() > 1e-3;
+  }
+  shared_blocked_ = std::move(next);
+  shared_blocked_frame_ = frame_id;
+  // Only a changed set withdraws retained paths: the same one arrives every second.
+  if (!moved) return;
+  std::string failed;
+  withdrawAgainstZones(zonesInOdom(failed), failed);
+}
+
+std::vector<Eigen::Vector3d> LocalPlanningCore::blockedSpots() const {
+  std::vector<Eigen::Vector3d> spots;
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto& spot : blocked_) {
+    const double left = blocked_forget_s_ -
+        std::chrono::duration<double>(now - spot.when).count();
+    if (left > 0) spots.emplace_back(spot.at.x(), spot.at.y(), left);
+  }
+  return spots;
 }
 
 void LocalPlanningCore::withdrawAgainstZones(
