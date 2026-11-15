@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <tuple>
 
 #include "mgg_core/global_graph.h"
@@ -182,6 +183,40 @@ bool PlannerNode::answerDronePlanRequest(
                deployment_from_navigation * current_state_.head<3>(), stamp.seconds(), in_window))
         way_back.push_back(navigation_from_deployment * point);
   }
+  // With nothing open in its window and nothing left behind, the drone
+  // flies over the robots' trails to the nearest place a robot has been and
+  // it has not (about kDroneFrontierSeenM from all it has flown): the open
+  // ground is out where the robots are, and the ways they pass by are the
+  // drone's. (Without this it hovered in a dead end for good once a Bunker
+  // had driven past every viewpoint it had left behind: SubT, one Bunker
+  // and the drone, 2026-11-14.)
+  bool following = false;
+  if (active && coverage_mode && !answer.goal && way_back.empty()) {
+    const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
+    // The 3 m cells within two cells of where it has flown.
+    const auto cell = [](const Eigen::Vector2d& p) {
+      return std::make_pair(std::lround(std::floor(p.x() / 3.0)), std::lround(std::floor(p.y() / 3.0)));
+    };
+    std::set<std::pair<long, long>> flown;
+    for (const auto& node : drone_flown_.nodes()) {
+      const auto at = cell((navigation_from_deployment * node).head<2>());
+      for (long dx = -2; dx <= 2; ++dx)
+        for (long dy = -2; dy <= 2; ++dy) flown.emplace(at.first + dx, at.second + dy);
+    }
+    std::optional<Eigen::Vector3d> nearest;
+    for (const auto& point : coverageVisited()) {
+      const Eigen::Vector3d at(point.x, point.y, current_state_.z());
+      if (!at.allFinite() || flown.count(cell(at.head<2>()))) continue;
+      if (!nearest || (at - current_state_.head<3>()).norm() <
+                          (*nearest - current_state_.head<3>()).norm()) nearest = at;
+    }
+    std::vector<geometry_msgs::msg::Point> route;
+    if (nearest && coverageTrailRoute(*nearest, route)) {
+      for (const auto& point : route) way_back.emplace_back(point.x, point.y, point.z);
+      following = way_back.size() >= 2;
+      if (!following) way_back.clear();
+    }
+  }
   if (answer.goal) {
     best_path_ = {current_state_, answer.goal->state};
     response->goal_id = answer.goal_id;
@@ -255,7 +290,7 @@ bool PlannerNode::answerDronePlanRequest(
     // What the drone was sent to, and why.
     nlohmann::json payload = {
         {"source", answer.goal ? "viewpoint" : best_path_.empty() ? "none" :
-            coverage_mode ? "passed_view" : "roadmap"},
+            !coverage_mode ? "roadmap" : following ? "robot_trail" : "passed_view"},
         {"selector", {mgg::statusName(answer.report.status), answer.report.reason}},
         {"views", {open_views, snapshot.viewpoints.size()}},
         {"passed_views", drone_passed_.size()}, {"flown_nodes", drone_flown_.nodes().size()},
