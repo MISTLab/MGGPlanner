@@ -278,6 +278,10 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         gone = std::any_of(driven.begin(), driven.end(), [&](const Eigen::Vector2d& point) {
           return (point - coverage_target_position_->head<2>()).norm() < mgg::kTrailSeenM;
         });
+        // Seen by a robot: not offered to this one again. Left unmarked, one
+        // exactly kTrailSeenM from a trail was taken and ended nine times
+        // running (t3h3-r1, 2026-11-15).
+        if (gone && !arrived) coverage_spent_.push_back(*coverage_target_position_);
       }
       // Two robots holding targets that close: the one nearer to its own
       // keeps it, the lower id when as near; the other drops it unmarked.

@@ -1915,6 +1915,11 @@ TEST_F(PlannerCoverageSkeleton, AFollowerTakesTheWayOnAnotherRobotLeftOpen) {
   EXPECT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
   CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{20, 2}, {20, 4}}, {{60, 60}});
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  // Seen by a robot: not taken again, though that robot's trail is no
+  // longer known here and the leader still shares it.
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {}, {{60, 60}});
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   // With nothing at all to gain in its window it takes the hole, as before.
   says("[]");
   CoverageSkeletonTestPeer::localStatus(*rig.node, "no certified local progress toward global target: no_gain");
