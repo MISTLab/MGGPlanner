@@ -462,9 +462,14 @@ std::optional<NoGoZones> LocalPlanningCore::zonesInOdom(
     reaches = zones_.reaches();
   }
   if (mode_ == LocalMode::kExplore) {
-    centres.insert(centres.end(), blocked_.begin(), blocked_.end());
-    reaches.insert(reaches.end(), blocked_.size(),
-                   params_.robot.turningRadius());
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& spot : blocked_) {
+      if (std::chrono::duration<double>(now - spot.when).count() >=
+          blocked_forget_s_)
+        continue;
+      centres.push_back(spot.at);
+      reaches.push_back(params_.robot.turningRadius());
+    }
   }
   NoGoZones zones;
   zones.set(std::move(centres), std::move(reaches));
@@ -505,14 +510,18 @@ void LocalPlanningCore::onFeedback(const LocalFeedback& feedback) {
                          found->second.path.reverse.front();
     planner_.noteBlocked(anchor_, backing);
     const Eigen::Vector2d here = anchor_.head<2>();
-    // One per map cell, and the newest kMaxBlocked: a bounded memory.
-    if (!backing &&
-        std::none_of(blocked_.begin(), blocked_.end(),
-                     [&](const Eigen::Vector2d& spot) {
-                       return (spot - here).norm() < map_.getResolution();
-                     })) {
+    // One per map cell (the newer report), and the newest kMaxBlocked: a
+    // bounded memory.
+    if (!backing) {
+      blocked_.erase(
+          std::remove_if(blocked_.begin(), blocked_.end(),
+                         [&](const BlockedSpot& spot) {
+                           return (spot.at - here).norm() <
+                                  map_.getResolution();
+                         }),
+          blocked_.end());
       if (blocked_.size() >= kMaxBlocked) blocked_.erase(blocked_.begin());
-      blocked_.push_back(here);
+      blocked_.push_back({here, std::chrono::steady_clock::now()});
     }
   }
   if (feedback.refused) {

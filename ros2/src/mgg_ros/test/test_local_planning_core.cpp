@@ -318,6 +318,40 @@ TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereTheRobotDidNotMove)
   EXPECT_LT(nearest(*route.path, held), 0.3);
 }
 
+TEST(LocalPlanningCore, ExplorationTriesASpotAgainOnceItIsForgotten) {
+  // A report where nothing holds the robot must not close a tunnel for
+  // good: after kBlockedForgetS the way through is planned again.
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
+  LocalGuidance guidance;
+  guidance.session_id = "s1";
+  guidance.sequence_id = 1;
+  guidance.kind = GuidanceKind::kTarget;
+  guidance.target = drivingPoint(7.1, 0.1);
+  guidance.route = {drivingPoint(0.1, 0.1), guidance.target};
+  core.setGuidance(guidance);
+  const auto first = core.plan(soon(5));
+  ASSERT_TRUE(first.path) << first.reason;
+  robot.drive(*first.path, 2.0);
+  const Eigen::Vector2d held = robot.at.head<2>();
+  robot.report("blocked", first.path->sequence_id);
+  const auto back = core.plan(soon(5));
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+  robot.drive(*back.path, mgg_test::pathLength(back.path->poses));
+  robot.report("idle", 0);
+  core.setBlockedForget(0);
+  const auto again = core.plan(soon(5));
+  ASSERT_TRUE(again.path) << again.reason << " / " << again.blocked_cause;
+  EXPECT_FALSE(again.path->reverse.front());
+  EXPECT_LT(nearest(*again.path, held), 0.3);
+}
+
 TEST(LocalPlanningCore, NoGoZonesBlockPath) {
   mgg_test::Corridor corridor;
   const StateVec base = basePose(0.1, 0.1);

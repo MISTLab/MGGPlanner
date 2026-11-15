@@ -39,8 +39,11 @@ namespace mgg {
 /// local_path.py RETAINED_PATHS ancestor-invalidation window.
 inline constexpr std::size_t kMaxRetained = 8;
 /// Places where the robot did not move as commanded that exploration keeps
-/// away from (LocalPlanningCore::blocked_), the newest.
+/// away from (LocalPlanningCore::blocked_), the newest, and for how long: a
+/// spot is tried again after five minutes, so that one reported where
+/// nothing holds the robot does not close a narrow tunnel for good.
 inline constexpr std::size_t kMaxBlocked = 32;
+inline constexpr double kBlockedForgetS = 300.0;
 
 /// One scan in the odometry frame: its returns and the sensor's origin, both
 /// from TF at the scan stamp.
@@ -184,6 +187,8 @@ class LocalPlanningCore {
   void setFrameLookup(FrameLookup lookup) { lookup_ = std::move(lookup); }
   /// Replaces params.ground_recheck_s for later calls (replay, tests).
   void setGroundRecheckBudget(double seconds);
+  /// Replaces kBlockedForgetS for later calls (tests).
+  void setBlockedForget(double seconds) { blocked_forget_s_ = seconds; }
   /// Offline diagnostics only; live execution leaves nested geometry timers off.
   void setGridProfiling(bool enabled) { profile_grid_ = enabled; }
   const LocalCallbackProfile& callbackProfile() const { return callback_profile_; }
@@ -309,11 +314,17 @@ class LocalPlanningCore {
   bool departed_ = false;
   NoGoZones zones_;
   std::string zones_frame_;
-  /// Where the robot, driving on, did not move as commanded (LocalFeedback
-  /// blocked), in the odometry frame, newest last: what held it is under
-  /// the map's resolution, so exploration keeps a body's radius away.
-  /// An operator's route (Navigate, Return Home) is not held to them.
-  std::vector<Eigen::Vector2d> blocked_;
+  /// Where and when the robot, driving on, did not move as commanded
+  /// (LocalFeedback blocked), in the odometry frame, newest last: what held
+  /// it is under the map's resolution, so exploration keeps a body's radius
+  /// away for blocked_forget_s_. An operator's route (Navigate, Return Home)
+  /// is not held to them.
+  struct BlockedSpot {
+    Eigen::Vector2d at;
+    std::chrono::steady_clock::time_point when;
+  };
+  std::vector<BlockedSpot> blocked_;
+  double blocked_forget_s_ = kBlockedForgetS;
 
   std::map<std::uint64_t, Retained> retained_;
   std::uint64_t next_sequence_ = 1;
