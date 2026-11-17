@@ -1853,20 +1853,57 @@ TEST_F(PlannerCoverageSkeleton, ARobotSendsWhereItWasBlockedWithItsWidth) {
   EXPECT_FALSE(CoverageSkeletonTestPeer::closed(*rig.node, Eigen::Vector3d(3, 1.02, .3)));
 }
 
-TEST_F(PlannerCoverageSkeleton, AGroundRobotSharesItsSixteenNearestWaysOn) {
+// t3h3-r1 and -r2, 2026-11-15: each robot sent the sixteen ways on nearest
+// to itself, the ones it was about to take. 30 of the two followers' 55
+// targets lay where the leader was, 75 m of route away (median); 2 were
+// reached, and the branches the leader had passed were never sent.
+TEST_F(PlannerCoverageSkeleton, ARobotSendsTheWaysOnAnotherGroundRobotIsNearerTo) {
   SkeletonRig rig;
-  atJunction(rig, 2);
-  // Nineteen frontiers 8 m off its trail, and one beside it.
-  std::vector<Eigen::Vector3d> frontiers{Eigen::Vector3d(9, 3, .4)};
+  atJunction(rig, 1);
+  // The leader drove 50 m along x to (10, 0). Round it, nineteen ways on
+  // 8 m off its trail and a hole beside it; 40 m back, a branch it passed.
+  std::vector<Eigen::Vector2d> trail;
+  for (double x = -40; x <= 10; x += 2) trail.emplace_back(x, 0);
+  CoverageSkeletonTestPeer::visited(*rig.node, trail);
+  const Eigen::Vector3d passed(-30, 8, .4);
+  std::vector<Eigen::Vector3d> frontiers{passed, Eigen::Vector3d(9, 3, .4)};
   for (double x = -4; x <= 14; x += 1) frontiers.emplace_back(x, 8, .4);
   CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, frontiers, Eigen::Vector3d(10, 0, .3));
-  const auto shared = CoverageSkeletonTestPeer::shared(*rig.node);
-  ASSERT_EQ(shared.size(), 16u);
-  // The nearest first; not the one beside the trail, which is no way on.
-  EXPECT_NEAR((shared[0].head<2>() - Eigen::Vector2d(10, 8)).norm(), 0, 1e-6);
-  for (const auto& point : shared) EXPECT_NEAR(point.y(), 8, 1e-6);
+  // Alone, or with only a drone about, it sends none: no ground robot is
+  // nearer to any of them.
+  EXPECT_TRUE(CoverageSkeletonTestPeer::shared(*rig.node).empty());
+  CoverageSkeletonTestPeer::peer(*rig.node, 5, 3, {}, {{-30, 2}});
+  EXPECT_TRUE(CoverageSkeletonTestPeer::shared(*rig.node).empty());
+  // A follower 48 m behind: the branch the leader passed, and none of the
+  // ways on round the leader.
+  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{-38, 0}});
+  auto shared = CoverageSkeletonTestPeer::shared(*rig.node);
+  ASSERT_EQ(shared.size(), 1u);
+  EXPECT_NEAR((shared[0] - passed).head<2>().norm(), 0, 1e-6);
   // They go out with the snapshot.
   EXPECT_TRUE(CoverageSkeletonTestPeer::sent(rig.node).contains("frontiers"));
+  // The follower has come up to 6 m behind the leader: the ways on behind
+  // the leader (x < 7) are sent too, the nearest to the follower first; never
+  // the hole beside the trail, which is no way on.
+  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{4, 0}});
+  shared = CoverageSkeletonTestPeer::shared(*rig.node);
+  ASSERT_EQ(shared.size(), 12u);
+  EXPECT_NEAR((shared[0].head<2>() - Eigen::Vector2d(4, 8)).norm(), 0, 1e-6);
+  EXPECT_NEAR((shared[11] - passed).head<2>().norm(), 0, 1e-6);
+  for (const auto& point : shared) {
+    EXPECT_NEAR(point.y(), 8, 1e-6);
+    EXPECT_LT(point.x(), 7);
+  }
+  // A third robot beside the ways on ahead (x > 8.5) makes eighteen that
+  // are not the leader's: it sends the sixteen nearest to the others.
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {}, {{14, 14}});
+  shared = CoverageSkeletonTestPeer::shared(*rig.node);
+  ASSERT_EQ(shared.size(), 16u);
+  for (const auto& point : shared) {
+    EXPECT_GT((point - passed).norm(), 1);
+    EXPECT_GT((point.head<2>() - Eigen::Vector2d(-4, 8)).norm(), .5);
+    EXPECT_TRUE(point.x() < 7 || point.x() > 8.5) << point.x();
+  }
 }
 
 TEST_F(PlannerCoverageSkeleton, AFollowerTakesTheWayOnAnotherRobotLeftOpen) {

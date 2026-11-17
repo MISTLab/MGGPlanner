@@ -172,14 +172,16 @@ class PlannerNode : public rclcpp::Node {
   struct TargetRefusals;
   std::vector<OpenFrontier> openFrontiers(const Eigen::Vector3d& current_deployment,
                                           TargetRefusals* refused = nullptr) const;
-  /// Shared frontiers. Each ground robot sends the kFrontiersSent ways on
-  /// nearest to it; a robot with nothing fresh in its window takes the
+  /// Shared frontiers. Each ground robot sends the ways on it has left
+  /// behind (those another ground robot is nearer to, at most
+  /// kFrontiersSent); a robot with nothing fresh in its window takes the
   /// nearest of its own and the others' that is not another robot's.
   static constexpr std::size_t kFrontiersSent = 16;
   std::vector<Eigen::Vector3d> peerFrontiers() const;
   /// What this robot sends: the open frontiers of its map between
-  /// kTrailSeenM and kFrontierReachM of a ground trail, the kFrontiersSent
-  /// nearest to it, nearest first (deployment frame).
+  /// kTrailSeenM and kFrontierReachM of a ground trail that another ground
+  /// robot is nearer to than it is, the kFrontiersSent nearest to those
+  /// robots, nearest first (deployment frame).
   std::vector<Eigen::Vector3d> sharedFrontiers() const;
   // The local planner's last report was a path that only follows another
   // robot's trail: nothing fresh, but not nothing to do. Then only a way on
