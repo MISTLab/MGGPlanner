@@ -679,8 +679,10 @@ struct Replay {
     return row;
   }
   /// The ground layer's columns (those judged or holding a verdict) and the
-  /// local map's known voxels, in the odometry frame. Cells are named by
-  /// their world-anchored indices (floor(coordinate / cell_m)).
+  /// local map's known voxels, in the odometry frame: per column a string of
+  /// u|f|o from the window's floor up, and for each occupied voxel its index
+  /// and highest measured return. Cells are named by their world-anchored
+  /// indices (floor(coordinate / cell_m)).
   json groundDump(double sim_s) const {
     const auto& layer = core->ground();
     const auto& map = core->map();
@@ -706,16 +708,23 @@ struct Replay {
                                int(layer.driven(c.centre)) << 4});
       }
       std::string states(nz, 'u');
+      json surfaces = json::array();
       bool known = false;
       for (int k = 0; k < nz; ++k) {
-        const auto status = map.getVoxelStatus(
-            {c.centre.x(), c.centre.y(), window.min().z() + (k + 0.5) * cell});
+        const double z = window.min().z() + (k + 0.5) * cell;
+        const auto status = map.getVoxelStatus({c.centre.x(), c.centre.y(), z});
         if (status == VoxelStatus::kUnknown) continue;
         known = true;
         states[k] = status == VoxelStatus::kOccupied ? 'o' : 'f';
+        Eigen::Vector3d hit;
+        if (status == VoxelStatus::kOccupied &&
+            map.getGroundRayStatus({c.centre.x(), c.centre.y(), z + 0.49 * cell},
+                                   {c.centre.x(), c.centre.y(), z - 0.49 * cell},
+                                   false, hit) == VoxelStatus::kOccupied)
+          surfaces.push_back({k, hit.z()});
       }
       if (known)
-        voxels.push_back({key(c.centre.x()), key(c.centre.y()), states});
+        voxels.push_back({key(c.centre.x()), key(c.centre.y()), states, surfaces});
     }
     json row = {{"sim_s", sim_s}, {"cell_m", cell}, {"columns", columns},
                 {"voxels", voxels}, {"voxel_z0", window.isEmpty() ? 0.0 : window.min().z()}};
