@@ -8,7 +8,8 @@
 int main(int argc, char** argv) {
   std::map<std::string, std::string> options;
   const std::set<std::string> names{
-      "--manifest", "--component", "--output", "--local-params"};
+      "--manifest", "--component", "--output", "--local-params",
+      "--ground-dump", "--ground-dump-period"};
   bool profile_grid = false;
   for (int i = 1; i < argc;) {
     if (std::string(argv[i]) == "--profile-grid" && !profile_grid) {
@@ -19,7 +20,8 @@ int main(int argc, char** argv) {
     if (!names.count(argv[i]) || i + 1 == argc ||
         !options.emplace(argv[i], argv[i + 1]).second) {
       std::cerr << "usage: mgg_local_replay --manifest FILE --component local "
-                   "--output FILE --local-params FILE [--profile-grid]\n";
+                   "--output FILE --local-params FILE [--profile-grid] "
+                   "[--ground-dump FILE [--ground-dump-period SIM_SECONDS]]\n";
       return 2;
     }
     i += 2;
@@ -29,6 +31,16 @@ int main(int argc, char** argv) {
     std::cerr << "mgg_local_replay requires --manifest FILE --component local --output FILE\n";
     return 2;
   }
+  double period = 1.0;
+  if (!options["--ground-dump-period"].empty()) {
+    try {
+      period = std::stod(options["--ground-dump-period"]);
+    } catch (const std::exception&) {
+      std::cerr << "mgg_local_replay: --ground-dump-period is not a number\n";
+      return 2;
+    }
+  }
   return mgg::runLocalReplay(options["--manifest"], options["--output"],
-                             options["--local-params"], profile_grid);
+                             options["--local-params"], profile_grid,
+                             options["--ground-dump"], period);
 }

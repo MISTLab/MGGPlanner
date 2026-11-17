@@ -687,4 +687,9 @@ std::vector<int8_t> GroundLayer::occupancy() const {
   }
   return result;
 }
+GroundLayer::ColumnState GroundLayer::columnState(int i) const {
+  const auto& column = columns_.at(i);
+  return {center(i), column.verdict, column.observed, column.standing,
+          column.dirty, column.ground_z, column.parent};
+}
 }  // namespace mgg

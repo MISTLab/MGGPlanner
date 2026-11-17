@@ -322,6 +322,7 @@ struct Replay {
   std::unique_ptr<LocalPlanningCore> core;
   tf2::BufferCore tf;
   std::optional<StateVec> base;
+  std::optional<Eigen::Vector3d> sensor;  // the last integrated scan's origin
   std::string odom_frame, boot;
   using Identity = std::tuple<std::string, std::uint64_t, std::uint64_t>;
   std::map<Identity, std::uint64_t> publications;
@@ -496,6 +497,7 @@ struct Replay {
       return;
     }
     ++integrated_scans;
+    sensor = scan->origin;
     core_has_scan = core_has_scan || !scan->points.empty();
   }
   void applyMessage(const Guidance& m, const std::string&) {
@@ -676,6 +678,51 @@ struct Replay {
                                    {"uncertified", result.refusals->uncertified}};
     return row;
   }
+  /// The ground layer's columns (those judged or holding a verdict) and the
+  /// local map's known voxels, in the odometry frame. Cells are named by
+  /// their world-anchored indices (floor(coordinate / cell_m)).
+  json groundDump(double sim_s) const {
+    const auto& layer = core->ground();
+    const auto& map = core->map();
+    const double cell = map.getResolution();
+    const auto window = map.window();
+    const auto key = [&](double v) { return std::lround(std::floor(v / cell)); };
+    json columns = json::array(), voxels = json::array();
+    const int nz = window.isEmpty() ? 0
+        : static_cast<int>(std::lround(window.sizes().z() / cell));
+    for (int i = 0; i < layer.columnCount(); ++i) {
+      const auto c = layer.columnState(i);
+      if (c.verdict != GroundVerdict::kUnknown || c.observed) {
+        json parent = nullptr;
+        if (c.parent >= 0) {
+          const auto p = layer.columnState(c.parent);
+          parent = {key(p.centre.x()), key(p.centre.y()), p.ground_z};
+        }
+        columns.push_back({key(c.centre.x()), key(c.centre.y()),
+                           static_cast<int>(c.verdict),
+                           c.observed ? json(c.ground_z) : json(nullptr), parent,
+                           int(c.observed) | int(c.standing) << 1 | int(c.dirty) << 2 |
+                               int(layer.swept(c.centre)) << 3 |
+                               int(layer.driven(c.centre)) << 4});
+      }
+      std::string states(nz, 'u');
+      bool known = false;
+      for (int k = 0; k < nz; ++k) {
+        const auto status = map.getVoxelStatus(
+            {c.centre.x(), c.centre.y(), window.min().z() + (k + 0.5) * cell});
+        if (status == VoxelStatus::kUnknown) continue;
+        known = true;
+        states[k] = status == VoxelStatus::kOccupied ? 'o' : 'f';
+      }
+      if (known)
+        voxels.push_back({key(c.centre.x()), key(c.centre.y()), states});
+    }
+    json row = {{"sim_s", sim_s}, {"cell_m", cell}, {"columns", columns},
+                {"voxels", voxels}, {"voxel_z0", window.isEmpty() ? 0.0 : window.min().z()}};
+    if (base) row["robot"] = {(*base)[0], (*base)[1], (*base)[2], (*base)[3]};
+    if (sensor) row["sensor"] = {sensor->x(), sensor->y(), sensor->z()};
+    return row;
+  }
 };
 }  // namespace
 
@@ -683,13 +730,20 @@ int runLocalReplay(const fs::path& manifest, const fs::path& output) {
   return runLocalReplay(manifest, output, {});
 }
 int runLocalReplay(const fs::path& manifest, const fs::path& output,
-                   const fs::path& local_params, bool profile_grid) {
+                   const fs::path& local_params, bool profile_grid,
+                   const fs::path& ground_dump, double ground_dump_period_s) {
   try {
     const auto started = Clock::now();
     const Bundle b = load(manifest, local_params);
     const double load_ms = milliseconds(Clock::now() - started);
     Replay replay(b, profile_grid);
     std::vector<json> rows;
+    std::ofstream dump;
+    if (!ground_dump.empty()) {
+      dump.open(ground_dump);
+      require(bool(dump), "cannot write " + ground_dump.string());
+    }
+    double dumped = -std::numeric_limits<double>::infinity();
     std::size_t bag_index = 0;
     // Stable bag receipt order, then exported event order at a tie. Nothing
     // recorded later is visible to a cycle, including dynamic TF.
@@ -699,7 +753,13 @@ int runLocalReplay(const fs::path& manifest, const fs::path& output,
       while (bag_index < b.bag.size() && b.bag[bag_index].time <= event.time)
         replay.apply(b.bag[bag_index++]);
       if (event.request) replay.request(event);
-      if (event.value.at("kind") == "local_plan") rows.push_back(replay.cycle(event));
+      if (event.value.at("kind") == "local_plan") {
+        rows.push_back(replay.cycle(event));
+        if (dump.is_open() && event.time >= dumped + ground_dump_period_s) {
+          dumped = event.time;
+          dump << replay.groundDump(event.time).dump() << '\n';
+        }
+      }
       replay.releaseFeedback(i + 1 == b.events.size() || b.events[i + 1].time != event.time);
     }
     // Consume trailing callbacks too, including drops and stale feedback,

@@ -106,6 +106,18 @@ class GroundLayer {
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
   Eigen::Vector2d origin() const { return origin_; }
+  /// Diagnostics only (mgg_local_replay --ground-dump): a column as the
+  /// flood left it. `parent` is the column its floor was judged from (the
+  /// reference of a drop), or -1.
+  struct ColumnState {
+    Eigen::Vector2d centre = Eigen::Vector2d::Zero();
+    GroundVerdict verdict = GroundVerdict::kUnknown;
+    bool observed = false, standing = false, dirty = false;
+    double ground_z = 0;
+    int parent = -1;
+  };
+  int columnCount() const { return static_cast<int>(columns_.size()); }
+  ColumnState columnState(int index) const;
 
  private:
   friend struct GroundLayerPendingTestPeer;
