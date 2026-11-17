@@ -872,6 +872,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   struct Candidate {
     int id;
     double gap, cost;
+    // Roaming: nothing fresh there, only another robot's trail to follow.
+    bool following = false;
   };
   std::vector<Candidate> candidates;
   // Exploration gain of standing at `p`: of 16 rays over the ground grid, the
@@ -973,7 +975,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       const double reversal = along < -0.5 ? 1e6 : 0.0;
       candidates.push_back({id, reversal - seen * std::exp(-0.05 * node.distance -
                                                              0.5 * (1 - along)),
-                            node.distance});
+                            node.distance, fresh == 0});
       continue;
     }
     const double gap = (node.state.head<2>() - aim->head<2>()).norm();
@@ -1049,6 +1051,10 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         result.explore_choice = {gain(node.state.head<3>()),
                                  node.state.x() - root.x(), node.state.y() - root.y(),
                                  double(candidates.size())};
+        // Still driven, but told to the global planner as nothing fresh: a
+        // frontier a robot left open comes before another robot's trail.
+        if (candidate.following)
+          result.reason = "following another robot's trail: no_gain";
       }
       return result;
     }

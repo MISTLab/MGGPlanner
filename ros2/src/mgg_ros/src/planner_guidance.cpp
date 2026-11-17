@@ -68,7 +68,15 @@ void PlannerNode::onLocalPlannerStatus(
     if (!coverage_no_gain_since_) coverage_no_gain_since_ = now().seconds();
   } else {
     coverage_no_gain_since_.reset();
+    // Fresh gain again before a target was found: the local planner explores
+    // on. Left set, a spell of following another robot's trail would hand
+    // the robot targets from then on, fresh ways in its window or not.
+    if (!coverage_target_cell_) coverage_local_exhausted_ = false;
   }
+  coverage_following_ = msg->reason.rfind("following another robot's trail", 0) == 0;
+  // A path while a target is held: the robot is commanded toward it.
+  if (msg->status == msg->MOVING && coverage_target_cell_ && coverage_progress_)
+    coverage_progress_->commanded = true;
   if (!objectiveRouteIsGuidance() || !guidance_target_ ||
       !guidance_.setsTargetAside(*msg)) return;
   // A held coverage target outlives refusals; a ground one is dropped by
