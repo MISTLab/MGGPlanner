@@ -624,8 +624,23 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
   // Known gap: the goal joins the trail at the point nearest in a straight
   // line, so across a wall from the goal the last leg is the local
   // planner's alone (KNOWN_GAPS.md item 8).
-  const auto points = mgg::trailRoute(trails, robot,
-      goal.allFinite() ? goal : trails.front().front(), no_go_, kVisitedStepM, kTrailReachM);
+  const Eigen::Vector3d end = goal.allFinite() ? goal : trails.front().front();
+  // To a goal on its own trail (home) the robot goes back over its own
+  // trail: ground it has driven needs no terrain proof (LocalPlanner::
+  // certify), another robot's does, and a Scout Mini sent home over a
+  // Bunker's trail stood in a passage it had never driven with every way
+  // on refused (fleet6-integ3-r1, 2026-11-17). Over the other robots'
+  // trails only when its own gives no route.
+  const bool on_own_trail = std::any_of(trails.front().begin(), trails.front().end(),
+      [&](const Eigen::Vector3d& point) {
+        return (point.head<2>() - end.head<2>()).norm() <= 1.25 * kVisitedStepM &&
+               !(std::abs(point.z() - end.z()) > mgg::kTrailLevelM);
+      });
+  auto points = on_own_trail
+      ? mgg::trailRoute({trails.front()}, robot, end, no_go_, kVisitedStepM, kTrailReachM)
+      : std::vector<Eigen::Vector3d>{};
+  if (points.empty())
+    points = mgg::trailRoute(trails, robot, end, no_go_, kVisitedStepM, kTrailReachM);
   if (points.empty()) return false;
   for (const auto& at : points) {
     geometry_msgs::msg::Point point;

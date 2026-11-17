@@ -1959,4 +1959,41 @@ TEST_F(PlannerCoverageSkeleton, AHeldBackSharedFrontierLeavesTheOthersOnOffer) {
   ASSERT_TRUE(second);
   EXPECT_NEAR((second->position - Eigen::Vector3d(50, 9, .4)).head<2>().norm(), 0, .5);
 }
+
+// fleet6-integ3-r1 (2026-11-17): a Scout Mini's route home took the shorter
+// way over a Bunker's trail through a passage it had never driven itself;
+// 40 m in, every way on was refused for the terrain under its footprint.
+// Its own trail, ground it had driven, led home the long way round.
+TEST_F(PlannerCoverageSkeleton, TheRouteHomeGoesOverTheRobotsOwnTrailNotAShorterOneOfAnothers) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  // Its own way out: 12 m along x, 6 m up, 10 m back along y = 6.
+  std::vector<Eigen::Vector2d> own;
+  for (double x = 0; x <= 12; x += 2) own.emplace_back(x, 0);
+  for (double y = 2; y <= 6; y += 2) own.emplace_back(12, y);
+  for (double x = 10; x >= 2; x -= 2) own.emplace_back(x, 6);
+  CoverageSkeletonTestPeer::visited(*rig.node, own);
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(2, 6, .3));
+  // Another robot drove straight down from where it stands to its trail.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{2, 6}, {2, 4}, {2, 2}, {2, 0}}, {{2, 0}});
+  const Eigen::Vector3d home(0, 0, .3);
+  const auto shortcut = [](const std::vector<geometry_msgs::msg::Point>& route) {
+    for (const auto& point : route)
+      if (std::abs(point.x - 2) < 1e-6 && std::abs(point.y - 4) < 1e-6) return true;
+    return false;
+  };
+  std::vector<geometry_msgs::msg::Point> route;
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, home, route));
+  EXPECT_FALSE(shortcut(route));
+  bool corner = false;
+  for (const auto& point : route) corner |= std::abs(point.x - 12) < 1e-6 && std::abs(point.y) < 1e-6;
+  EXPECT_TRUE(corner);
+  // A goal off its own trail still goes over every robot's.
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, Eigen::Vector3d(2, 3, .3), route));
+  EXPECT_TRUE(shortcut(route));
+  // Its own trail closed by a no-go zone: home over the other robot's.
+  CoverageSkeletonTestPeer::noGoZone(*rig.node, 12, 3);
+  ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, home, route));
+  EXPECT_TRUE(shortcut(route));
+}
 }  // namespace mgg_ros
