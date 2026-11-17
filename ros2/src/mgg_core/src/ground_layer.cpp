@@ -344,18 +344,16 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
                      {resolution_ - 1e-6, resolution_ - 1e-6, to_z - from_z},
                      true) == VoxelStatus::kFree;
         };
-        // And seen through to under the lowest floor observed beside it (of
-        // those no higher than the one it was reached from: a rock's top
-        // beside it says nothing of its floor). A voxel is free once one ray
-        // has crossed any part of it, so a floor voxel no return has landed
-        // in yet, crossed over its floor by the rays of returns beyond it,
-        // is free. Where that voxel lay under the one holding the floor the
-        // column was reached from (a rock's top, uneven floor), the column
-        // read as seen through under that floor, and stayed a drop inside
-        // the lidar's blind cone with floor observed all round it at its own
-        // level. In 13 recorded SubT runs 970 floor columns were drops that
-        // way; one, with its 0.6 m margin, refused every path of a robot
-        // standing 1.4 m from it for 180 s (2026-11-15).
+        // And, where floor is observed beside it within a step under the
+        // one it was reached from, seen through to under that floor. A voxel
+        // is free once one ray has crossed any part of it, so a floor voxel
+        // no return has landed in yet, crossed over its floor by the rays of
+        // returns beyond it, is free. Where that voxel lay under the one
+        // holding the floor the column was reached from (uneven floor), the
+        // column read as seen through under that floor, and stayed a drop
+        // inside the lidar's blind cone with floor observed all round it at
+        // its own level: one, with its 0.6 m margin, refused every path of a
+        // robot standing 1.4 m from it for 180 s (SubT rubble, 2026-11-09).
         double beside = std::numeric_limits<double>::infinity();
         neighbours(i, [&](int other) {
           const auto& column = columns_[other];
@@ -371,12 +369,15 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         if (lip && seen_through(xy, std::min(reference - 0.3, under)))
           checked.verdict = GroundVerdict::kRefusedDrop;
         // Not seen under that floor, a lip's column, or one kept a drop, is
-        // taken to stand at it: a step down from the floor it was reached
-        // from, or ground yet unseen.
+        // taken to stand at it, ground yet unseen; unless that floor is a
+        // step or more down from the one it was reached from, a ledge whose
+        // lower floor is seen beside the column: that stays a drop, and
+        // keeps a body its margin from the edge.
         else if (std::isfinite(under) && !seenUnder(i, under) &&
                  (checked.verdict == GroundVerdict::kRefusedDrop ||
                   (lip && !refused(checked.verdict))))
-          checked.verdict = standingAt(beside, reference);
+          checked.verdict = stepDown(reference - beside)
+              ? GroundVerdict::kRefusedDrop : GroundVerdict::kUnknown;
         // Any other refusal is kept until a complete certification
         // replaces it.
         else if (!refused(checked.verdict))
@@ -534,9 +535,9 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
             drop.verdict != GroundVerdict::kRefusedDrop)
           return;
         const double from = columns_[drop.parent].ground_z;
-        if (checked.ground_z <= from &&
+        if (checked.ground_z <= from && !stepDown(from - checked.ground_z) &&
             !seenUnder(child, checked.ground_z - resolution_))
-          drop.verdict = standingAt(checked.ground_z, from);
+          drop.verdict = GroundVerdict::kUnknown;
       });
     }
     // No interrupted work remains: columns unreachable from observed
@@ -741,12 +742,9 @@ bool GroundLayer::seenUnder(int i, double z) const {
   const Eigen::Vector2d xy = center(i);
   return map_.getVoxelStatus({xy.x(), xy.y(), z}) == VoxelStatus::kFree;
 }
-GroundVerdict GroundLayer::standingAt(double floor, double from) const {
+bool GroundLayer::stepDown(double height) const {
   // groundStepsAdmissible's limit over its two cells.
-  const double step = from - floor;
-  return step > planning_.max_step_height + 1e-6 &&
-                 std::atan2(step, 2 * resolution_) > planning_.max_inclination
-             ? GroundVerdict::kRefusedStepGrade
-             : GroundVerdict::kUnknown;
+  return height > planning_.max_step_height + 1e-6 &&
+         std::atan2(height, 2 * resolution_) > planning_.max_inclination;
 }
 }  // namespace mgg

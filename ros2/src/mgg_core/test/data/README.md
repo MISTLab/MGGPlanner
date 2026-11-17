@@ -32,7 +32,7 @@ It was dumped from the local planner and cropped to x 140..150, y -63.2..-56.8.
 file: a Bunker's local map on the lip of the SubT deployment-area pit on
 2026-10-22 (its header says where).
 
-Four more are floor that read as a drop (test_ground_layer), from the
+Four more are columns no return had landed in, read as drops (test_ground_layer), from the
 replays of recorded SubT spot runs (2026-11-15, `mgg_local_replay
 --ground-dump`). In these an occupied voxel's line ends with the highest
 return measured in it, the floor height the rolling map reports.

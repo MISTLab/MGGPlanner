@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -736,40 +737,32 @@ std::optional<double> observedFloor(const GroundLayer& layer, const Eigen::Vecto
   }
   return std::nullopt;
 }
-int dropsWithin(const GroundLayer& layer, const Eigen::Vector2d& centre, double radius) {
-  int drops = 0;
-  for (int i = 0; i < layer.columnCount(); ++i) {
-    const auto column = layer.columnState(i);
-    drops += column.verdict == GroundVerdict::kRefusedDrop &&
-             (column.centre - centre).norm() <= radius;
-  }
-  return drops;
-}
-
-// Two recorded SubT maps on which floor read as a drop, its 0.6 m margin
-// refusing the robot's paths (2026-11-09 and -14). No return had landed in
-// the column; the rays of returns beyond it had crossed the voxel its floor
-// lies in, over the floor, so that voxel was free; and the column the flood
-// reached it from was a rock's, a voxel or more higher. Floor is observed
-// beside each at its own level, and it is not seen through under that: it
-// stands at that floor, a step down from the rock, with no drop's margin.
-TEST(GroundLayer, AFloorVoxelNoReturnHasLandedInIsNoDropBesideObservedFloor) {
+// Two recorded SubT maps of a column with no ground of its own beside a
+// rock's top, 0.45 m and 0.8 m over the floor observed in the column on its
+// other side (2026-11-09 and -14): from the rock it is a ledge with its
+// lower floor seen beside it. The column is not seen under that floor, but
+// the floor is more than a step down: it stays a drop, and a footprint
+// heading for it from any of eight sides is stopped as far from it as it was
+// before the floor beside a column was read at all (measured on the ground
+// layer of fad2aa6).
+TEST(GroundLayer, ALedgeWithItsLowerFloorSeenBesideItKeepsItsDropAndMargin) {
   struct Scene {
     const char* file;
-    Eigen::Vector2d robot;
     Eigen::Vector3d seed;    // observed floor near the robot, to flood from
     Eigen::Vector2d column;
-    Eigen::Vector3d beside;  // a floor column beside it, and its height
+    Eigen::Vector3d beside;  // the lower floor beside it, and its height
+    double upper;            // the floor it is reached from
+    std::array<double, 8> kept;  // from the east, counter-clockwise (m)
   };
   for (const Scene& scene : {
-           // The ramp's floor in the lidar shadow of a rock 0.3 m high lying
-           // on the ramp, reached from the rock's top.
-           Scene{"subt_ramp_shadow.txt", {15.737, -0.804}, {16.3, -0.9, -4.13},
-                 {17.1, 0.3}, {17.3, 0.3, -4.47}},
-           // Level floor at the foot of a rock 0.9 m high against a wall,
-           // reached from the rock's flank.
-           Scene{"subt_rock_wall_foot.txt", {-29.185, -8.781}, {-29.185, -8.781, -0.149},
-                 {-27.7, -9.7}, {-27.7, -9.9, -0.13}}}) {
+           // A rock 0.3 m high lying on the SubT west ramp.
+           Scene{"subt_ramp_shadow.txt", {16.3, -0.9, -4.13}, {17.1, 0.3},
+                 {17.3, 0.3, -4.47}, -3.977,
+                 {2.00, 1.55, 0.95, 2.00, 1.15, 0.60, 2.00, 0.60}},
+           // A rock 0.9 m high against a wall.
+           Scene{"subt_rock_wall_foot.txt", {-29.185, -8.781, -0.149}, {-27.7, -9.7},
+                 {-27.7, -9.9, -0.13}, 0.698,
+                 {0.75, 0.75, 2.00, 2.00, 2.00, 0.60, 0.55, 1.15}}}) {
     mgg_test::VoxelRunsMap map(excerpt(scene.file));
     GroundLayer layer(map, bunkerPlanning(), bunker());
     layer.reset({scene.seed.x(), scene.seed.y(), scene.seed.z() + 0.525}, scene.seed.z());
@@ -777,9 +770,24 @@ TEST(GroundLayer, AFloorVoxelNoReturnHasLandedInIsNoDropBesideObservedFloor) {
     const auto beside = observedFloor(layer, scene.beside.head<2>());
     ASSERT_TRUE(beside) << scene.file;
     EXPECT_NEAR(*beside, scene.beside.z(), 0.03) << scene.file;
-    EXPECT_EQ(layer.verdict(scene.column), GroundVerdict::kRefusedStepGrade) << scene.file;
-    // Nor is any other column within the reach of a path's first metres a drop.
-    EXPECT_EQ(dropsWithin(layer, scene.robot, 2.5), 0) << scene.file;
+    EXPECT_GT(scene.upper - *beside, 0.3) << scene.file;
+    EXPECT_EQ(layer.verdict(scene.column), GroundVerdict::kRefusedDrop) << scene.file;
+    const Eigen::Vector2d size = bunker().getPlanningSize().head<2>();
+    for (int side = 0; side < 8; ++side) {
+      // The footprint's front this far from the column's near edge, facing
+      // it: how near it comes before it is refused (0.6 m margin).
+      const double bearing = side * M_PI / 4;
+      const Eigen::Vector2d from(std::cos(bearing), std::sin(bearing));
+      double kept = -1;
+      for (int step = 40; step >= -6 && kept < 0; --step) {
+        const double clear = 0.05 * step;
+        if (layer.refusedUnder(scene.column + from * (0.1 + clear + size.x() / 2),
+                               bearing + M_PI, size, 0.6))
+          kept = clear;
+      }
+      // To a step of the scan.
+      EXPECT_NEAR(kept, scene.kept[side], 0.05 + 1e-6) << scene.file << " side " << side;
+    }
   }
 }
 
