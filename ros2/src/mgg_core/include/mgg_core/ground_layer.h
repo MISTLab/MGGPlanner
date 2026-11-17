@@ -23,7 +23,9 @@ enum class GroundVerdict {
   kRefusedOverhang,
   /// No ground there at all: seen through, with the cell beyond it, to
   /// 0.3 m under the floor it was reached from, and to under the lowest
-  /// floor observed beside it.
+  /// floor observed beside it. Not seen under that floor, it is taken to
+  /// stand at it: a step (kRefusedStepGrade) where that is a step down from
+  /// the floor it was reached from, else unknown.
   kRefusedDrop
 };
 
@@ -144,6 +146,9 @@ class GroundLayer {
   void withdrawDescendants();
   /// Whether the voxel of column `index` holding height z is known free.
   bool seenUnder(int index, double z) const;
+  /// The verdict of a column with no ground of its own taken to stand at
+  /// `floor`, reached from a floor at `from`: a step down, or unknown.
+  GroundVerdict standingAt(double floor, double from) const;
   const MapInterface& map_;
   const PlanningParams planning_;
   const double projection_length_;  // one depth for rays and their dependencies

@@ -751,7 +751,8 @@ int dropsWithin(const GroundLayer& layer, const Eigen::Vector2d& centre, double 
 // the column; the rays of returns beyond it had crossed the voxel its floor
 // lies in, over the floor, so that voxel was free; and the column the flood
 // reached it from was a rock's, a voxel or more higher. Floor is observed
-// beside each at its own level, and it is not seen through under that.
+// beside each at its own level, and it is not seen through under that: it
+// stands at that floor, a step down from the rock, with no drop's margin.
 TEST(GroundLayer, AFloorVoxelNoReturnHasLandedInIsNoDropBesideObservedFloor) {
   struct Scene {
     const char* file;
@@ -776,8 +777,8 @@ TEST(GroundLayer, AFloorVoxelNoReturnHasLandedInIsNoDropBesideObservedFloor) {
     const auto beside = observedFloor(layer, scene.beside.head<2>());
     ASSERT_TRUE(beside) << scene.file;
     EXPECT_NEAR(*beside, scene.beside.z(), 0.03) << scene.file;
-    EXPECT_NE(layer.verdict(scene.column), GroundVerdict::kRefusedDrop) << scene.file;
-    // Nor is any other column within the reach of a path's first metres.
+    EXPECT_EQ(layer.verdict(scene.column), GroundVerdict::kRefusedStepGrade) << scene.file;
+    // Nor is any other column within the reach of a path's first metres a drop.
     EXPECT_EQ(dropsWithin(layer, scene.robot, 2.5), 0) << scene.file;
   }
 }
@@ -805,7 +806,8 @@ TEST(GroundLayer, ADropNotSeenUnderTheFloorObservedBesideItSinceIsReleased) {
        {Eigen::Vector2d(4.5, -2.7), Eigen::Vector2d(4.1, -2.7),
         Eigen::Vector2d(4.3, -2.5), Eigen::Vector2d(4.3, -2.9)})
     EXPECT_EQ(layer.verdict(beside), GroundVerdict::kAdmitted) << beside.transpose();
-  EXPECT_NE(layer.verdict(column), GroundVerdict::kRefusedDrop);
+  // The floor beside it lies within a step of the floor it was reached from.
+  EXPECT_EQ(layer.verdict(column), GroundVerdict::kUnknown);
   EXPECT_FALSE(layer.refusedUnder({3.584, -1.529}, 0.365, bunker().getPlanningSize().head<2>(),
                                   0.6));
 }

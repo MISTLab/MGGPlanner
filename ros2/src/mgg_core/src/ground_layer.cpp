@@ -365,15 +365,21 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         });
         // A point in the voxel under the one that floor lies in.
         const double under = beside - resolution_;
-        if (checked.parent >= 0 &&
-            seen_through(xy, std::min(reference - 0.3, under)) &&
-            seen_through(2 * xy - center(checked.parent), reference - 0.3))
+        const bool lip = checked.parent >= 0 &&
+            seen_through(xy, reference - 0.3) &&
+            seen_through(2 * xy - center(checked.parent), reference - 0.3);
+        if (lip && seen_through(xy, std::min(reference - 0.3, under)))
           checked.verdict = GroundVerdict::kRefusedDrop;
-        // A refusal is kept until a complete certification replaces it, but
-        // not a drop that is not seen through under the floor beside it.
-        else if (!refused(checked.verdict) ||
-                 (checked.verdict == GroundVerdict::kRefusedDrop &&
-                  std::isfinite(under) && !seenUnder(i, under)))
+        // Not seen under that floor, a lip's column, or one kept a drop, is
+        // taken to stand at it: a step down from the floor it was reached
+        // from, or ground yet unseen.
+        else if (std::isfinite(under) && !seenUnder(i, under) &&
+                 (checked.verdict == GroundVerdict::kRefusedDrop ||
+                  (lip && !refused(checked.verdict))))
+          checked.verdict = standingAt(beside, reference);
+        // Any other refusal is kept until a complete certification
+        // replaces it.
+        else if (!refused(checked.verdict))
           checked.verdict = GroundVerdict::kUnknown;
         planningCheckpoint();
         replaceColumn(i, checked);  // complete unknown; retry only after a change
@@ -524,11 +530,13 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         // A drop judged before this floor beside it was observed answers
         // to it now (the columns of one flood are judged nearest first).
         auto& drop = columns_[child];
-        if (!checked.standing && !drop.dirty && drop.parent >= 0 &&
-            drop.verdict == GroundVerdict::kRefusedDrop &&
-            checked.ground_z <= columns_[drop.parent].ground_z &&
+        if (checked.standing || drop.dirty || drop.parent < 0 ||
+            drop.verdict != GroundVerdict::kRefusedDrop)
+          return;
+        const double from = columns_[drop.parent].ground_z;
+        if (checked.ground_z <= from &&
             !seenUnder(child, checked.ground_z - resolution_))
-          drop.verdict = GroundVerdict::kUnknown;
+          drop.verdict = standingAt(checked.ground_z, from);
       });
     }
     // No interrupted work remains: columns unreachable from observed
@@ -732,5 +740,13 @@ GroundLayer::ColumnState GroundLayer::columnState(int i) const {
 bool GroundLayer::seenUnder(int i, double z) const {
   const Eigen::Vector2d xy = center(i);
   return map_.getVoxelStatus({xy.x(), xy.y(), z}) == VoxelStatus::kFree;
+}
+GroundVerdict GroundLayer::standingAt(double floor, double from) const {
+  // groundStepsAdmissible's limit over its two cells.
+  const double step = from - floor;
+  return step > planning_.max_step_height + 1e-6 &&
+                 std::atan2(step, 2 * resolution_) > planning_.max_inclination
+             ? GroundVerdict::kRefusedStepGrade
+             : GroundVerdict::kUnknown;
 }
 }  // namespace mgg
