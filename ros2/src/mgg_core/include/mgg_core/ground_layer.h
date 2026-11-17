@@ -21,7 +21,9 @@ enum class GroundVerdict {
   kAdmitted,
   kRefusedStepGrade,
   kRefusedOverhang,
-  /// Seen through below the floor beside it: no ground there at all.
+  /// No ground there at all: seen through, with the cell beyond it, to
+  /// 0.3 m under the floor it was reached from, and to under the lowest
+  /// floor observed beside it.
   kRefusedDrop
 };
 
@@ -140,6 +142,8 @@ class GroundLayer {
   void markPending(int index);
   void replaceColumn(int index, const Column& checked);
   void withdrawDescendants();
+  /// Whether the voxel of column `index` holding height z is known free.
+  bool seenUnder(int index, double z) const;
   const MapInterface& map_;
   const PlanningParams planning_;
   const double projection_length_;  // one depth for rays and their dependencies

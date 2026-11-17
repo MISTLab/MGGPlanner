@@ -337,15 +337,44 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         // ended with the body's front over a 5 m pit (SubT, 2026-10-22).
         // Clear over the floor, and wider than a cell, as a lip is: cracks
         // under a wall's foot and between floor tiles were drops too.
-        const auto seen_through = [&](const Eigen::Vector2d& at) {
-          return map_.getBoxStatus({at.x(), at.y(), reference + 0.3},
-                                   {resolution_ - 1e-6, resolution_ - 1e-6, 1.2},
-                                   true) == VoxelStatus::kFree;
+        const auto seen_through = [&](const Eigen::Vector2d& at, double from_z) {
+          const double to_z = reference + 0.9;
+          return map_.getBoxStatus(
+                     {at.x(), at.y(), (from_z + to_z) / 2},
+                     {resolution_ - 1e-6, resolution_ - 1e-6, to_z - from_z},
+                     true) == VoxelStatus::kFree;
         };
-        if (checked.parent >= 0 && seen_through(xy) &&
-            seen_through(2 * xy - center(checked.parent)))
+        // And seen through to under the lowest floor observed beside it (of
+        // those no higher than the one it was reached from: a rock's top
+        // beside it says nothing of its floor). A voxel is free once one ray
+        // has crossed any part of it, so a floor voxel no return has landed
+        // in yet, crossed over its floor by the rays of returns beyond it,
+        // is free. Where that voxel lay under the one holding the floor the
+        // column was reached from (a rock's top, uneven floor), the column
+        // read as seen through under that floor, and stayed a drop inside
+        // the lidar's blind cone with floor observed all round it at its own
+        // level. In 13 recorded SubT runs 970 floor columns were drops that
+        // way; one, with its 0.6 m margin, refused every path of a robot
+        // standing 1.4 m from it for 180 s (2026-11-15).
+        double beside = std::numeric_limits<double>::infinity();
+        neighbours(i, [&](int other) {
+          const auto& column = columns_[other];
+          if (!column.dirty && column.observed && !column.standing &&
+              column.ground_z <= reference)
+            beside = std::min(beside, column.ground_z);
+        });
+        // A point in the voxel under the one that floor lies in.
+        const double under = beside - resolution_;
+        if (checked.parent >= 0 &&
+            seen_through(xy, std::min(reference - 0.3, under)) &&
+            seen_through(2 * xy - center(checked.parent), reference - 0.3))
           checked.verdict = GroundVerdict::kRefusedDrop;
-        else if (!refused(checked.verdict)) checked.verdict = GroundVerdict::kUnknown;
+        // A refusal is kept until a complete certification replaces it, but
+        // not a drop that is not seen through under the floor beside it.
+        else if (!refused(checked.verdict) ||
+                 (checked.verdict == GroundVerdict::kRefusedDrop &&
+                  std::isfinite(under) && !seenUnder(i, under)))
+          checked.verdict = GroundVerdict::kUnknown;
         planningCheckpoint();
         replaceColumn(i, checked);  // complete unknown; retry only after a change
         continue;
@@ -492,6 +521,14 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         // evaluated unknown cells on every budget cycle.
         if (!columns_[child].evaluated) markPending(child);
         enqueue(child, i);
+        // A drop judged before this floor beside it was observed answers
+        // to it now (the columns of one flood are judged nearest first).
+        auto& drop = columns_[child];
+        if (!checked.standing && !drop.dirty && drop.parent >= 0 &&
+            drop.verdict == GroundVerdict::kRefusedDrop &&
+            checked.ground_z <= columns_[drop.parent].ground_z &&
+            !seenUnder(child, checked.ground_z - resolution_))
+          drop.verdict = GroundVerdict::kUnknown;
       });
     }
     // No interrupted work remains: columns unreachable from observed
@@ -691,5 +728,9 @@ GroundLayer::ColumnState GroundLayer::columnState(int i) const {
   const auto& column = columns_.at(i);
   return {center(i), column.verdict, column.observed, column.standing,
           column.dirty, column.ground_z, column.parent};
+}
+bool GroundLayer::seenUnder(int i, double z) const {
+  const Eigen::Vector2d xy = center(i);
+  return map_.getVoxelStatus({xy.x(), xy.y(), z}) == VoxelStatus::kFree;
 }
 }  // namespace mgg
