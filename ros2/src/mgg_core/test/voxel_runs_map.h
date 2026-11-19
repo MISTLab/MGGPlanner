@@ -1,6 +1,8 @@
 // A robot's live voxel map read from test/data: known voxels as runs per
 // 0.2 m column ("o"|"f" x y z_first z_last, voxel centres), every other
-// voxel unknown (test/data/README.md).
+// voxel unknown (test/data/README.md). A sixth field on an "o" line of one
+// voxel is the highest return measured in it, which ground rays then report
+// as the rolling map does; without it they report the voxel's centre.
 
 #ifndef MGG_CORE_TEST_VOXEL_RUNS_MAP_H_
 #define MGG_CORE_TEST_VOXEL_RUNS_MAP_H_
@@ -20,7 +22,12 @@ namespace mgg_test {
 
 class VoxelRunsMap : public TerrainFixture {
  public:
-  explicit VoxelRunsMap(const std::string& path) : TerrainFixture(0.2, {}) {
+  explicit VoxelRunsMap(const std::string& path) : TerrainFixture(0.2, {}) { read(path); }
+  /// Replaces the map with another file's: the same place, later.
+  void read(const std::string& path) {
+    cells_.clear();
+    surfaces_.clear();
+    box_.setEmpty();
     std::ifstream in(path);
     std::string line;
     while (std::getline(in, line)) {
@@ -28,6 +35,9 @@ class VoxelRunsMap : public TerrainFixture {
       std::string kind;
       double x, y, z0, z1;
       if (!(fields >> kind >> x >> y >> z0 >> z1) || (kind != "o" && kind != "f")) continue;
+      double surface;
+      if (kind == "o" && key(z0) == key(z1) && fields >> surface)
+        surfaces_[{key(x), key(y), key(z0)}] = surface;
       for (long z = key(z0); z <= key(z1); ++z)
         cells_[{key(x), key(y), z}] =
             kind == "o" ? mgg::VoxelStatus::kOccupied : mgg::VoxelStatus::kFree;
@@ -39,6 +49,15 @@ class VoxelRunsMap : public TerrainFixture {
   std::optional<Eigen::AlignedBox3d> windowBounds() const override { return box_; }
   mgg::VoxelStatus getVoxelStatus(const Eigen::Vector3d& p) const override {
     return at(key(p.x()), key(p.y()), key(p.z()));
+  }
+  mgg::VoxelStatus getGroundRayStatus(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+                                      bool stop, Eigen::Vector3d& end) const override {
+    const auto status = getRayStatus(a, b, stop, end);
+    if (status == mgg::VoxelStatus::kOccupied) {
+      const auto found = surfaces_.find({key(end.x()), key(end.y()), key(end.z())});
+      if (found != surfaces_.end()) end.z() = found->second;
+    }
+    return status;
   }
   // Vertical ground rays step voxel by voxel; any other is sampled.
   mgg::VoxelStatus getRayStatus(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
@@ -93,6 +112,7 @@ class VoxelRunsMap : public TerrainFixture {
     return it == cells_.end() ? mgg::VoxelStatus::kUnknown : it->second;
   }
   std::map<std::tuple<long, long, long>, mgg::VoxelStatus> cells_;
+  std::map<std::tuple<long, long, long>, double> surfaces_;
   Eigen::AlignedBox3d box_;
 };
 

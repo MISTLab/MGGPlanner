@@ -21,7 +21,10 @@ enum class GroundVerdict {
   kAdmitted,
   kRefusedStepGrade,
   kRefusedOverhang,
-  /// Seen through below the floor beside it: no ground there at all.
+  /// No ground there at all: seen through, with the cell beyond it, to
+  /// 0.3 m under the floor it was reached from; and, where floor is
+  /// observed beside it within a step under that one, to under that floor
+  /// too (else it is taken to stand at it: unknown).
   kRefusedDrop
 };
 
@@ -106,6 +109,18 @@ class GroundLayer {
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
   Eigen::Vector2d origin() const { return origin_; }
+  /// Diagnostics only (mgg_local_replay --ground-dump): a column as the
+  /// flood left it. `parent` is the column its floor was judged from (the
+  /// reference of a drop), or -1.
+  struct ColumnState {
+    Eigen::Vector2d centre = Eigen::Vector2d::Zero();
+    GroundVerdict verdict = GroundVerdict::kUnknown;
+    bool observed = false, standing = false, dirty = false;
+    double ground_z = 0;
+    int parent = -1;
+  };
+  int columnCount() const { return static_cast<int>(columns_.size()); }
+  ColumnState columnState(int index) const;
 
  private:
   friend struct GroundLayerPendingTestPeer;
@@ -128,6 +143,11 @@ class GroundLayer {
   void markPending(int index);
   void replaceColumn(int index, const Column& checked);
   void withdrawDescendants();
+  /// Whether the voxel of column `index` holding height z is known free.
+  bool seenUnder(int index, double z) const;
+  /// Whether a floor `height` under another is a step down from it by the
+  /// step-and-grade limit.
+  bool stepDown(double height) const;
   const MapInterface& map_;
   const PlanningParams planning_;
   const double projection_length_;  // one depth for rays and their dependencies
