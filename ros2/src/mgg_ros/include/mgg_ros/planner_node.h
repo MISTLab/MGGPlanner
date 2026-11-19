@@ -316,8 +316,10 @@ class PlannerNode : public rclcpp::Node {
                           std::vector<geometry_msgs::msg::Point>& route) const;
   // The local planner last reported no exploration gain in its window.
   bool coverage_local_exhausted_ = false;
-  // Since when it has reported no gain, with no other status since. Only a
-  // report standing kNoGainS counts: a single empty planning cycle sent the
+  // Since when it has reported no gain, with no path since: a robot with
+  // nothing to gain is given a target after kNoGainS without a path,
+  // whatever else its local planner reports meanwhile. Only a report
+  // standing that long counts: a single empty planning cycle sent the
   // robot 20 m back to an old frontier (2026-10-22 trials).
   std::optional<double> coverage_no_gain_since_;
   static constexpr double kNoGainS = 1.0;

@@ -612,11 +612,38 @@ TEST_F(PlannerCoverageSkeleton, GroundTargetWaitsUntilNoGainHasStood) {
   // One empty planning cycle, then gain again: no target.
   CoverageSkeletonTestPeer::localStatus(*rig.node, no_gain);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  CoverageSkeletonTestPeer::localStatus(*rig.node, "certified local path");
+  CoverageSkeletonTestPeer::localPath(*rig.node);
   CoverageSkeletonTestPeer::ageNoGain(*rig.node, 2);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   // No gain standing kNoGainS: the target.
   CoverageSkeletonTestPeer::localStatus(*rig.node, no_gain);
+  CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
+  EXPECT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
+}
+
+// disp-r1 and -r2, 2026-11-17: at a tunnel's end a Bunker's local planner
+// reported nothing to gain and, every second cycle, a search it had not
+// finished; each of those restarted the wait and the robot stood 178 s and
+// 56 s with no target, open frontiers in its map.
+TEST_F(PlannerCoverageSkeleton, NothingToGainStandsUntilTheLocalPlannerReportsAPath) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(11, 0, 0)},
+      Eigen::Vector3d(0, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {4, 0}});
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, false);
+  std::vector<geometry_msgs::msg::Point> route;
+  // Nothing to gain, then searches that did not finish, and no path for
+  // kNoGainS: the target.
+  CoverageSkeletonTestPeer::localStatus(*rig.node,
+      "no certified local progress toward global target: no_gain");
+  for (const char* unfinished : {"bounded search incomplete; not physical unreachability",
+                                 "local search budget exhausted; reachability not established",
+                                 "all departures depend on pending map"})
+    CoverageSkeletonTestPeer::localStatus(*rig.node, unfinished);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
   EXPECT_TRUE(CoverageSkeletonTestPeer::target(*rig.node, route));
 }
