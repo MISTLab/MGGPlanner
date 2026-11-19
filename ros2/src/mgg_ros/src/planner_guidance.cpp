@@ -66,7 +66,11 @@ void PlannerNode::onLocalPlannerStatus(
   if (msg->reason.size() >= no_gain.size() && msg->reason.compare(
           msg->reason.size() - no_gain.size(), no_gain.size(), no_gain) == 0) {
     if (!coverage_no_gain_since_) coverage_no_gain_since_ = now().seconds();
-  } else {
+  } else if (msg->status == msg->MOVING) {
+    // Only a path ends it. A search the local planner did not finish says
+    // nothing about gain: taken as an end, alternating with `no_gain` at a
+    // tunnel's end under load, it kept a robot standing 178 s with no
+    // target (disp-r1, 2026-11-17).
     coverage_no_gain_since_.reset();
     // Fresh gain again before a target was found: the local planner explores
     // on. Left set, a spell of following another robot's trail would hand

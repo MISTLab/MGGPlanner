@@ -172,14 +172,16 @@ class PlannerNode : public rclcpp::Node {
   struct TargetRefusals;
   std::vector<OpenFrontier> openFrontiers(const Eigen::Vector3d& current_deployment,
                                           TargetRefusals* refused = nullptr) const;
-  /// Shared frontiers. Each ground robot sends the kFrontiersSent ways on
-  /// nearest to it; a robot with nothing fresh in its window takes the
+  /// Shared frontiers. Each ground robot sends the ways on it has left
+  /// behind (those another ground robot is nearer to, at most
+  /// kFrontiersSent); a robot with nothing fresh in its window takes the
   /// nearest of its own and the others' that is not another robot's.
   static constexpr std::size_t kFrontiersSent = 16;
   std::vector<Eigen::Vector3d> peerFrontiers() const;
   /// What this robot sends: the open frontiers of its map between
-  /// kTrailSeenM and kFrontierReachM of a ground trail, the kFrontiersSent
-  /// nearest to it, nearest first (deployment frame).
+  /// kTrailSeenM and kFrontierReachM of a ground trail that another ground
+  /// robot is nearer to than it is, the kFrontiersSent nearest to those
+  /// robots, nearest first (deployment frame).
   std::vector<Eigen::Vector3d> sharedFrontiers() const;
   // The local planner's last report was a path that only follows another
   // robot's trail: nothing fresh, but not nothing to do. Then only a way on
@@ -310,8 +312,10 @@ class PlannerNode : public rclcpp::Node {
                           std::vector<geometry_msgs::msg::Point>& route) const;
   // The local planner last reported no exploration gain in its window.
   bool coverage_local_exhausted_ = false;
-  // Since when it has reported no gain, with no other status since. Only a
-  // report standing kNoGainS counts: a single empty planning cycle sent the
+  // Since when it has reported no gain, with no path since: a robot with
+  // nothing to gain is given a target after kNoGainS without a path,
+  // whatever else its local planner reports meanwhile. Only a report
+  // standing that long counts: a single empty planning cycle sent the
   // robot 20 m back to an old frontier (2026-10-22 trials).
   std::optional<double> coverage_no_gain_since_;
   static constexpr double kNoGainS = 1.0;

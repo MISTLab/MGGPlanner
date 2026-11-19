@@ -508,12 +508,31 @@ std::vector<Eigen::Vector3d> PlannerNode::sharedFrontiers() const {
   if (!active) return shared;
   const Eigen::Vector3d here = active->deployment_from_component *
       active->component_from_navigation * current_state_.head<3>();
-  for (const auto& frontier : openFrontiers(here))
-    if (frontier.band) shared.push_back(frontier.surface);
-  std::sort(shared.begin(), shared.end(), [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
-    return (a - here).squaredNorm() < (b - here).squaredNorm();
-  });
-  if (shared.size() > kFrontiersSent) shared.resize(kFrontiersSent);
+  // Only the ways on that another ground robot is nearer to than this one:
+  // what it has left behind. The ways on round it are the ones it is about
+  // to take itself; sent, they drew the other robots to where it was, 75 m
+  // of route away, to find them taken or seen, and the branches it had
+  // passed were never sent (t3h3-r1 and -r2, 2026-11-15: 30 of the two
+  // followers' 55 targets, 2 reached).
+  const auto peers = peerIntents();
+  std::vector<std::pair<double, Eigen::Vector3d>> left;
+  for (const auto& frontier : openFrontiers(here)) {
+    if (!frontier.band) continue;
+    double nearest = (frontier.surface - here).head<2>().norm();
+    bool another = false;
+    for (const auto& peer : peers) {
+      const double gap = (peer.at - frontier.surface.head<2>()).norm();
+      if (!peer.ground || gap >= nearest) continue;
+      nearest = gap;
+      another = true;
+    }
+    if (another) left.emplace_back(nearest, frontier.surface);
+  }
+  // Those nearest to the robots that may take them first.
+  std::stable_sort(left.begin(), left.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (left.size() > kFrontiersSent) left.resize(kFrontiersSent);
+  for (const auto& way : left) shared.push_back(way.second);
   return shared;
 }
 
@@ -775,8 +794,9 @@ void PlannerNode::publishCoverageAttempts() {
     for(const auto& s:spots) snapshot["blocked"].push_back(Json::array({
         std::round(s.at.x()*10)/10,std::round(s.at.y()*10)/10,std::ceil((s.until_s-now_s)/10)*10}));
   }
-  // A ground robot's ways on: the kFrontiersSent open frontiers of its map
-  // nearest to it that lie between kTrailSeenM and kFrontierReachM of a trail.
+  // The ways on a ground robot has left behind: the open frontiers of its
+  // map between kTrailSeenM and kFrontierReachM of a trail that another
+  // ground robot is nearer to, the kFrontiersSent nearest to those robots.
   if(objectiveRouteIsGuidance()) {
     snapshot["frontiers"]=Json::array();
     for(const auto& f:sharedFrontiers()) snapshot["frontiers"].push_back(Json::array({
