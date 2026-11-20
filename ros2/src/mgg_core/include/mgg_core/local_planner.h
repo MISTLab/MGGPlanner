@@ -90,14 +90,16 @@ struct LocalPlanInputs {
       std::chrono::steady_clock::time_point::max();
 };
 /// Disjoint wall-clock phases within cycle_ms. Lattice includes exact-goal
-/// linking; certification includes retained-prefix and candidate certificates.
-/// Other includes projection/setup, candidate routing/turn checks and bookkeeping.
+/// linking; certification includes retained-prefix and candidate
+/// certificates and the leaps that straighten a lattice route. Other
+/// includes projection/setup, candidate routing/turn checks and bookkeeping.
 /// Callback work before plan() is deliberately outside these phases.
 struct LocalPlanProfile {
   double ground_ms = 0, lattice_ms = 0, dijkstra_ms = 0,
          certification_ms = 0, other_ms = 0;
   std::size_t lattice_vertices = 0, lattice_edges = 0,
-              certification_calls = 0, certification_poses = 0;
+              certification_calls = 0, certification_poses = 0,
+              certification_leaps = 0;
   /// Inclusive, overlapping geometry work inside direct grid search.
   /// These counters are children of lattice_ms, never additional phases.
   /// grid_build_total counts ordinary connection checks; grid_goal_link_total

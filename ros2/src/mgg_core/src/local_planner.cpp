@@ -8,6 +8,7 @@
 #include "mgg_core/departure.h"
 #include "mgg_core/rolling_ground_search.h"
 #include "mgg_core/local_route.h"
+#include "mgg_core/trajectory.h"
 #include "mgg_core/planning_cancellation.h"
 namespace mgg {
 namespace {
@@ -1012,6 +1013,113 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
            (route[1].head<2>() - route[0].head<2>()).dot(facing) < 0 &&
            (route.back().head<2>() - route[0].head<2>()).norm() >= robot_.size.x();
   };
+  // The published path through `states` (the root first), resampled for the
+  // controller and spliced to the retained prefix; nothing when clipping it
+  // to kMaxPathM would cut into the prefix. A leap's samples (`leaps[i]`:
+  // the segment into states[i]) stand at driving height over the ground
+  // under them, as its check projected it: a straight line between a floor
+  // pose and a deck pose cuts under a ramp's crest.
+  const auto build = [&](const std::vector<StateVec>& states,
+                         const std::vector<bool>& leaps) -> std::optional<LocalPathPlan> {
+    auto path = identity;
+    path.poses = {root};
+    path.reverse = {false};
+    for (size_t i = 1; i < states.size(); ++i) {
+      const size_t from = path.poses.size();
+      appendDrivingSegment(path, states[i]);
+      if (!leaps[i]) continue;
+      for (size_t k = from; k + 1 < path.poses.size(); ++k) {
+        Eigen::Vector3d probe = path.poses[k].head<3>();
+        VoxelStatus status = VoxelStatus::kUnknown;
+        const double below = ground.projectSample(probe, status);
+        if (status == VoxelStatus::kOccupied)
+          path.poses[k].z() -= below - planning_.max_ground_height;
+      }
+    }
+    if (!prefix.poses.empty()) path = splicePath(prefix, path);
+    if (pathLength(path) > kMaxPathM) {
+      // Clip only the newly generated tail, never the exact retained prefix.
+      double along = 0;
+      size_t keep = 1;
+      for (; keep < path.poses.size(); ++keep) {
+        along += (path.poses[keep] - path.poses[keep - 1]).head<3>().norm();
+        if (along > kMaxPathM) break;
+      }
+      if (keep < path.prefix_length) return std::nullopt;
+      path.poses.resize(keep);
+      path.reverse.resize(keep);
+    }
+    path.reaches_goal =
+        target && (path.poses.back().head<3>() - *target).norm() <=
+                      in.goal_tolerance_m + 1e-9;
+    return path;
+  };
+  // The lattice route straightened: from each vertex, the farthest later one
+  // a straight leap reaches, the leap passing the lattice's own edge check
+  // (as checked_edge: the retained prefix, pending map, driven ground, the
+  // body swept along it over the ground, steps, refused terrain and zones)
+  // and keeping the clearance of the edges it replaces, the route as sent
+  // passing the turn check. Eight neighbours on 0.4 m cells step in 45
+  // degree headings, and the clearance cost weaves them: the published
+  // paths turned 0.53-0.84 rad/m where their routes bend 0.10-0.33 (SubT
+  // replays, 2026-11-20). A hanging root's departure stays the lattice's
+  // edge. Straightening stops 30 ms after the first candidate, and 50 ms
+  // before the cycle's deadline: a search whose candidates are refused one
+  // after another (70 of them on a ramp) still gets to them all, and
+  // certification gets its time. Returns the indices of the route's
+  // vertices kept.
+  const Clock::time_point leap_deadline =
+      std::min(deadline - std::chrono::milliseconds(50),
+               Clock::now() + std::chrono::milliseconds(30));
+  const auto straighten = [&](const std::vector<Eigen::Vector3d>& points) {
+    std::vector<std::size_t> kept;
+    const std::size_t head = hanging_root ? 1 : 0;
+    if (points.size() < head + 3) {
+      for (std::size_t i = 0; i < points.size(); ++i) kept.push_back(i);
+      return kept;
+    }
+    // As appendDrivingSegment samples it.
+    const auto sent = [&](const PathType& corners) {
+      std::vector<Eigen::Vector3d> out(points.begin(), points.begin() + head);
+      for (const auto& c : corners) {
+        if (!out.empty()) {
+          const Eigen::Vector3d a = out.back();
+          const int steps = std::max(1, static_cast<int>(std::ceil((c - a).norm() / 0.25)));
+          for (int k = 1; k < steps; ++k) out.push_back(a + (c - a) * (double(k) / steps));
+        }
+        out.push_back(c);
+      }
+      return out;
+    };
+    const SegmentFreeFn leap_free = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+      if (Clock::now() >= leap_deadline) return false;
+      ++profile.certification_leaps;
+      StateVec from, to;
+      from << a, root[3];
+      to << b, root[3];
+      if (extensionCrossesPrefix(prefix, from, to)) return false;
+      if (layer_.pending(dependency(from, to))) return false;
+      if (drivenEdgeClear(from, to) && zones_open({a, b})) return true;
+      return localGridEdgeTraversable(ctx, from, to, a == root.head<3>());
+    };
+    const PathOkFn path_ok = [&](const PathType& trial) {
+      return turns.admissible(sent(trial), root[3]);
+    };
+    SegmentClearanceFn clearance;
+    if (planning_.path_clearance_margin > 0)
+      clearance = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+        return ground.segmentClearance(a, b, ctx.robot_box_size);
+      };
+    const auto corners = shortcutPathKeepingClearance(
+        PathType(points.begin() + head, points.end()), leap_free, path_ok, clearance);
+    if (head) kept.push_back(0);
+    std::size_t j = head;
+    for (const auto& c : corners) {
+      while (j < points.size() && points[j] != c) ++j;
+      kept.push_back(j);
+    }
+    return kept;
+  };
   for (const auto& candidate : candidates) {
     planningCheckpoint();
     const auto route = lattice.route(candidate.id);
@@ -1026,33 +1134,35 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       turn_round_refused |= sets_off_behind(route);
       continue;
     }
-    auto path = identity;
-    path.poses = {root};
-    path.reverse = {false};
-    // Preserve Dijkstra's checked edges. Only resample for the controller.
-    for (size_t i = 1; i < route.size(); ++i)
-      appendDrivingSegment(path, route[i]);
-    if (!prefix.poses.empty()) path = splicePath(prefix, path);
-    if (pathLength(path) > kMaxPathM) {
-      // Clip only the newly generated tail, never the exact retained prefix.
-      double along = 0;
-      size_t keep = 1;
-      for (; keep < path.poses.size(); ++keep) {
-        along += (path.poses[keep] - path.poses[keep - 1]).head<3>().norm();
-        if (along > kMaxPathM) break;
-      }
-      if (keep < path.prefix_length) continue;
-      path.poses.resize(keep);
-      path.reverse.resize(keep);
-    }
-    path.reaches_goal =
-        target && (path.poses.back().head<3>() - *target).norm() <=
-                      in.goal_tolerance_m + 1e-9;
-    if (!path.reaches_goal && pathLength(path) + 1e-9 < commit) {
+    auto lattice_path = build(route, std::vector<bool>(route.size(), false));
+    if (!lattice_path) continue;
+    if (!lattice_path->reaches_goal && pathLength(*lattice_path) + 1e-9 < commit) {
       ++refusals.too_short;
       continue;
     }
-    if (publish(path)) {
+    // A route is straightened once its lattice path is certified: refused
+    // candidates cost no leaps.
+    const bool lattice_admitted = admissible(*lattice_path);
+    std::optional<LocalPathPlan> straight;
+    if (lattice_admitted && Clock::now() < leap_deadline) {
+      PhaseTimer timer{profile.certification_ms};
+      const auto kept = straighten(route_points);
+      if (kept.size() < route.size()) {
+        std::vector<StateVec> states;
+        std::vector<bool> leaps;
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+          states.push_back(route[kept[i]]);
+          leaps.push_back(i > 0 && kept[i] > kept[i - 1] + 1);
+        }
+        straight = build(states, leaps);
+        if (straight && !straight->reaches_goal && pathLength(*straight) + 1e-9 < commit)
+          straight.reset();
+      }
+    }
+    // The straightened path, else the lattice's as it came.
+    const bool straight_admitted = straight && admissible(*straight);
+    if (straight_admitted || lattice_admitted) {
+      emit(straight_admitted ? std::move(*straight) : std::move(*lattice_path));
       result.refusals = refusals;
       if (roam) {
         const auto& node = lattice.nodes[candidate.id];

@@ -1707,7 +1707,7 @@ TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
   const auto away = planner.plan(in, {});
   EXPECT_FALSE(away.path);
   EXPECT_EQ(away.reverse_attempt, "");
-  EXPECT_TRUE(away.stands_on_refused_terrain);
+  EXPECT_TRUE(away.stands_on_refused_terrain) << away.reason << " / " << away.blocked_cause;
   ASSERT_TRUE(away.refusals);
   EXPECT_GT(away.refusals->terrain_here, 0u);
   ASSERT_FALSE(away.refusals->terrain.empty());
@@ -1990,4 +1990,36 @@ TEST(LocalPlanner, TowardAGoalAheadTheRouteTurnsLessThanHalfARound) {
           EXPECT_LT(turned, M_PI) << "goal " << off_deg << " deg off, heading " << heading_deg
                                   << " deg from (" << x << ", " << y << ")";
         }
+}
+
+namespace {
+/// Total heading change along a path's driven segments, radians.
+double turning(const std::vector<StateVec>& poses) {
+  double total = 0, last = 0;
+  bool first = true;
+  for (std::size_t i = 1; i < poses.size(); ++i) {
+    const Eigen::Vector2d d = (poses[i] - poses[i - 1]).head<2>();
+    if (d.norm() < 1e-9) continue;
+    const double heading = std::atan2(d.y(), d.x());
+    if (!first) total += std::abs(std::remainder(heading - last, 2 * M_PI));
+    first = false;
+    last = heading;
+  }
+  return total;
+}
+}  // namespace
+
+// Across open floor to a target 22.6 degrees off the lattice's headings, the
+// published path is the straight line, not the eight-neighbour staircase
+// (0 and 45 degree steps) the lattice routes it along.
+TEST(LocalPlanner, PublishesTheStraightenedLatticeRoute) {
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(6, 2.5, .5);
+  in.pose[3] = std::atan2(2.5, 6);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_LT(turning(result.path->poses), 0.2);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
 }

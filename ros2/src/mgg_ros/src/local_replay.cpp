@@ -672,10 +672,20 @@ struct Replay {
           {"callback_types_inclusive", types},
           {"scan_decode_transform_calls", measured_decode.calls}};
     }
-    if (result.refusals)
+    if (result.refusals) {
       row["candidate_refusals"] = {{"unrouted", result.refusals->unrouted},
                                    {"too_short", result.refusals->too_short},
                                    {"uncertified", result.refusals->uncertified}};
+      if (!result.refusals->uncertified_by.empty())
+        row["candidate_refusals"]["uncertified_by"] = result.refusals->uncertified_by;
+    }
+    // Attribution of a blocked cycle, and where the robot and the path it
+    // executes stood: a replay is open-loop, its robot drives the recorded
+    // paths whatever this build publishes.
+    if (!result.blocked_cause.empty()) row["blocked_cause"] = result.blocked_cause;
+    if (!result.reverse_attempt.empty()) row["reverse_attempt"] = result.reverse_attempt;
+    row["executing_sequence_id"] = core->executingSequenceId();
+    if (base) row["pose"] = {(*base)[0], (*base)[1], (*base)[2], (*base)[3]};
     return row;
   }
   /// The ground layer's columns (those judged or holding a verdict) and the
