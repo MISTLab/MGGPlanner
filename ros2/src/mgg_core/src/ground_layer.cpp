@@ -142,14 +142,14 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
     if (column.dependency.isEmpty()) column.dependency = dependency(i, ground_z);
     if (column.parent >= 0) {
       column.parent = remap[column.parent];
-      if (column.parent < 0) markPending(i);
+      if (column.parent < 0) markChanged(i);
     }
   }
   if (seed_ < 0) {
     seed_ = index(robot.head<2>());
     seed_ground_hint_ = robot.z() - planning_.max_ground_height;
     // Losing the flood anchor invalidates the entire retained tree.
-    for (int i = 0; i < static_cast<int>(columns_.size()); ++i) markPending(i);
+    for (int i = 0; i < static_cast<int>(columns_.size()); ++i) markChanged(i);
     if (seed_ >= 0) columns_[seed_].parent = -1;
   }
   if (!clear && old_width > 0 && old_height > 0) {
@@ -191,7 +191,7 @@ void GroundLayer::refreshUnsupportedSeed() {
   seed_ = seed;
   seed_ground_hint_ = hint;
   columns_[seed_].parent = -1;
-  markPending(seed_);
+  markChanged(seed_);
   withdrawDescendants();
 }
 
@@ -205,6 +205,10 @@ void GroundLayer::markPending(int i) {
   column.dirty = true;
   if (column.verdict == GroundVerdict::kAdmitted)
     column.verdict = GroundVerdict::kPending;
+}
+void GroundLayer::markChanged(int i) {
+  columns_[i].measured = false;
+  markPending(i);
 }
 void GroundLayer::withdrawDescendants() {
   std::vector<std::vector<int>> children(columns_.size());
@@ -243,12 +247,12 @@ void GroundLayer::setStandingStart(const std::optional<StandingStart>& standing)
   const std::optional<StandingStart> old = standing_;
   standing_ = standing;
   for (int i = 0; i < static_cast<int>(columns_.size()); ++i)
-    if (reads(old, center(i)) != reads(standing_, center(i))) markPending(i);
+    if (reads(old, center(i)) != reads(standing_, center(i))) markChanged(i);
   withdrawDescendants();
 }
 void GroundLayer::withdraw(const MapChange& change) {
   for (int i = 0; i < static_cast<int>(columns_.size()); ++i)
-    if (changeReaches(change, columns_[i].dependency)) markPending(i);
+    if (changeReaches(change, columns_[i].dependency)) markChanged(i);
   withdrawDescendants();
 }
 
@@ -291,6 +295,28 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         visit(ny * width_ + nx);
     }
   };
+  // The flood goes on from observed ground `checked`, just rechecked at i.
+  const auto floodFrom = [&](int i, const Column& checked) {
+    neighbours(i, [&](int child) {
+      // A completed flood can stop before these columns. Newly observed
+      // support now makes them reachable without re-trying already
+      // evaluated unknown cells on every budget cycle.
+      if (!columns_[child].evaluated) markPending(child);
+      enqueue(child, i);
+      // A drop judged before this floor beside it was observed answers
+      // to it now (the columns of one flood are judged nearest first).
+      auto& drop = columns_[child];
+      if (checked.standing || drop.dirty || drop.parent < 0 ||
+          drop.verdict != GroundVerdict::kRefusedDrop)
+        return;
+      const double from = columns_[drop.parent].ground_z;
+      if (checked.ground_z <= from && !stepDown(from - checked.ground_z) &&
+          !seenUnder(child, checked.ground_z - resolution_)) {
+        drop.verdict = GroundVerdict::kUnknown;
+        drop.measured = false;
+      }
+    });
+  };
   try {
     enqueue(seed_, -1);
     for (int i = 0; i < static_cast<int>(columns_.size()); ++i) {
@@ -304,11 +330,41 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       queue.pop();
       Column checked = columns_[i];
       checked.evaluated = true;
-      checked.standing = false;
       checked.parent = parents[i];
       const double reference = checked.parent < 0
           ? seed_ground_hint_
           : columns_[checked.parent].ground_z;
+      const bool parent_standing =
+          checked.parent >= 0 && columns_[checked.parent].standing;
+      // The lowest floor observed beside it, under the one it is measured
+      // from: read where no ground is found under it (below).
+      double beside = std::numeric_limits<double>::infinity();
+      neighbours(i, [&](int other) {
+        const auto& column = columns_[other];
+        if (!column.dirty && column.observed && !column.standing &&
+            column.ground_z <= reference)
+          beside = std::min(beside, column.ground_z);
+      });
+      // Withdrawn only with an ancestor, from the same floor as before:
+      // measuring it again would read what its last measurement read.
+      if (checked.measured && checked.parent == columns_[i].parent &&
+          checked.reference == reference &&
+          checked.parent_standing == parent_standing &&
+          checked.seed_hint == seed_ground_hint_ &&
+          (checked.observed || checked.beside == beside)) {
+        if (checked.verdict == GroundVerdict::kPending)
+          checked.verdict = GroundVerdict::kAdmitted;
+        checked.dirty = false;
+        replaceColumn(i, checked);
+        if (checked.observed) floodFrom(i, checked);
+        continue;
+      }
+      checked.measured = true;
+      checked.reference = reference;
+      checked.parent_standing = parent_standing;
+      checked.seed_hint = seed_ground_hint_;
+      checked.beside = beside;
+      checked.standing = false;
       checked.dependency = dependency(i, reference);
       if (checked.parent >= 0)
         checked.dependency.extend(dependency(checked.parent, reference));
@@ -354,13 +410,6 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         // inside the lidar's blind cone with floor observed all round it at
         // its own level: one, with its 0.6 m margin, refused every path of a
         // robot standing 1.4 m from it for 180 s (SubT rubble, 2026-11-09).
-        double beside = std::numeric_limits<double>::infinity();
-        neighbours(i, [&](int other) {
-          const auto& column = columns_[other];
-          if (!column.dirty && column.observed && !column.standing &&
-              column.ground_z <= reference)
-            beside = std::min(beside, column.ground_z);
-        });
         // A point in the voxel under the one that floor lies in.
         const double under = beside - resolution_;
         const bool lip = checked.parent >= 0 &&
@@ -522,23 +571,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         checked.verdict = verdict;
       checked.dirty = false;
       replaceColumn(i, checked);
-      neighbours(i, [&](int child) {
-        // A completed flood can stop before these columns. Newly observed
-        // support now makes them reachable without re-trying already
-        // evaluated unknown cells on every budget cycle.
-        if (!columns_[child].evaluated) markPending(child);
-        enqueue(child, i);
-        // A drop judged before this floor beside it was observed answers
-        // to it now (the columns of one flood are judged nearest first).
-        auto& drop = columns_[child];
-        if (checked.standing || drop.dirty || drop.parent < 0 ||
-            drop.verdict != GroundVerdict::kRefusedDrop)
-          return;
-        const double from = columns_[drop.parent].ground_z;
-        if (checked.ground_z <= from && !stepDown(from - checked.ground_z) &&
-            !seenUnder(child, checked.ground_z - resolution_))
-          drop.verdict = GroundVerdict::kUnknown;
-      });
+      floodFrom(i, checked);
     }
     // No interrupted work remains: columns unreachable from observed
     // support are unknown, not a permanent backlog. Keep lethal refusals.
@@ -550,6 +583,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       column.observed = false;
       column.standing = false;
       column.evaluated = false;
+      column.measured = false;
       if (!refused(column.verdict)) column.verdict = GroundVerdict::kUnknown;
     }
   } catch (const PlanningInterrupted&) {

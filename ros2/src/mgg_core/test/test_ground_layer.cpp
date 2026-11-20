@@ -43,6 +43,19 @@ struct GroundLayerPendingTestPeer {
     return std::count_if(layer.columns_.begin(), layer.columns_.end(),
                          [](const auto& c) { return c.parent >= 0; });
   }
+  static size_t reached(const GroundLayer& layer, const MapChange& change) {
+    return std::count_if(layer.columns_.begin(), layer.columns_.end(),
+        [&](const auto& c) { return changeReaches(change, c.dependency); });
+  }
+  // The cascade: every withdrawn column is measured again when rechecked.
+  static void forgetMeasurements(GroundLayer& layer) {
+    for (auto& c : layer.columns_) c.measured = false;
+  }
+  // What a later withdrawal or flood reads of a column besides ColumnState.
+  static std::pair<bool, Eigen::AlignedBox3d> withdrawal(const GroundLayer& layer,
+                                                        int index) {
+    return {layer.columns_[index].evaluated, layer.columns_[index].dependency};
+  }
 };
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -529,8 +542,11 @@ TEST(GroundLayer, CompletedUnknownIsNotPendingAndWaitsForChanges) {
   EXPECT_EQ(cost(layer, {1.7, 1.7}), 0);  // resumes into previously unreached cells
   EXPECT_EQ(layer.pendingCount(), 0);
 
+  // Every column's body turns unknown: a change of the whole map.
   map.unknown_body = true;
-  layer.withdraw(changeAt({0.1, 0.1, 0.3}));
+  MapChange everywhere;
+  everywhere.everything = true;
+  layer.withdraw(everywhere);
   finish(layer);
   EXPECT_EQ(layer.verdict({0.1, 0.1}), GroundVerdict::kUnknown);
   EXPECT_EQ(layer.verdict({1.7, 1.7}), GroundVerdict::kUnknown);
@@ -970,6 +986,147 @@ TEST(GroundLayer, ParentGroundRayWithdrawsDescendants) {
   EXPECT_EQ(cost(layer, {1.7, 1.7}), -1);
   finish(layer);
   EXPECT_EQ(cost(layer, {1.7, 1.7}), 0);
+}
+
+// A change at the flood's root withdraws the whole window with it, but a
+// column is measured again only where the map under it changed or the floor
+// it is measured from moved. Measuring every descendant again cost a fleet's
+// Bunkers 31 % of their time stopped for "pending_map" when the CPU share
+// ran short (fleet6-integ4-r1; replays at 1, 1/2, 1/3 of a core).
+TEST(GroundLayer, MeasuresAgainOnlyWhereTheMapOrTheFloorUnderneathChanged) {
+  LayerMap map([](double) { return 0.0; });
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({0.1, 0.1, 0.6}, 0);
+  finish(layer);
+  const MapChange change = changeAt({0.1, 0.1, -3.0});
+  const size_t reached = GroundLayerPendingTestPeer::reached(layer, change);
+  ASSERT_GT(reached, 0u);
+  ASSERT_LT(reached, 400u);
+  layer.withdraw(change);
+  ASSERT_EQ(layer.pendingCount(), 400);  // every column rests on the seed's
+  map.checked_bodies.clear();
+  finish(layer);
+  EXPECT_EQ(map.checked_bodies.size(), reached);
+  EXPECT_EQ(layer.pendingCount(), 0);
+  EXPECT_EQ(cost(layer, {1.7, 1.7}), 0);
+  EXPECT_EQ(cost(layer, {-1.7, -1.7}), 0);
+}
+
+// Its oracle is the cascade it replaces: through changes to the terrain, the
+// window and the standing disk, a layer that keeps unchanged measurements
+// holds the same columns as one that measures every withdrawn column again.
+TEST(GroundLayer, KeptMeasurementsMatchMeasuringAgain) {
+  std::mt19937 random(1120);
+  std::uniform_real_distribution<double> at(-2.2, 2.2), extent(0.2, 1.2);
+  std::uniform_int_distribution<int> kind(0, 8), pick(0, 1000), step(-2, 2);
+  const std::array<double, 4> heights{0.1, 0.2, 0.3, 0.5};
+  VoxelSceneMap map;
+  map.unseen_strip = false;
+  GroundLayer kept(map, planning(), robot()), measured(map, planning(), robot());
+  Eigen::Vector2d centre(0, 0);
+  for (auto* layer : {&kept, &measured}) {
+    layer->reset({0.1, 0.1, 0.5}, 0);
+    finish(*layer);
+  }
+  const double inf = std::numeric_limits<double>::infinity();
+  size_t saved = 0;
+  for (int round = 0; round < 300; ++round) {
+    SCOPED_TRACE(round);
+    MapChange change;
+    const Eigen::Vector3d low(at(random), at(random), -0.2);
+    const Eigen::Vector3d size(extent(random), extent(random), 0);
+    const auto changed = [&](const Eigen::AlignedBox3d& box) {
+      change.boxes.emplace_back(box.min() - Eigen::Vector3d::Constant(0.01),
+                                box.max() + Eigen::Vector3d::Constant(0.01));
+    };
+    std::optional<Eigen::Vector3d> robot;
+    const int what = kind(random);
+    SCOPED_TRACE(what);
+    switch (what) {
+      case 0:  // a step or a platform
+        map.solids.emplace_back(low, low + size +
+            Eigen::Vector3d(0, 0, 0.2 + heights[pick(random) % heights.size()]));
+        changed(map.solids.back());
+        break;
+      case 1:  // something over the floor: an overhang
+        map.solids.emplace_back(low + Eigen::Vector3d(0, 0, 0.5),
+                                low + size + Eigen::Vector3d(0, 0, 1.1));
+        changed(map.solids.back());
+        break;
+      case 2:  // gone again
+        if (map.solids.empty()) continue;
+        {
+          const auto gone = map.solids.begin() + pick(random) % map.solids.size();
+          changed(*gone);
+          map.solids.erase(gone);
+        }
+        break;
+      case 3: {  // a ledge down to a lower floor, or none
+        const std::optional<double> before = map.drop_from_x;
+        map.drop_from_x = before ? std::nullopt : std::optional<double>(low.x());
+        map.drop_floor = -2 - pick(random) % 3;
+        change.boxes.emplace_back(
+            Eigen::Vector3d(std::min(before.value_or(inf), low.x()), -inf, -inf),
+            Eigen::Vector3d::Constant(inf));
+        break;
+      }
+      case 4:  // the window scrolls with the robot
+        centre += 0.2 * Eigen::Vector2d(step(random), step(random));
+        centre = centre.cwiseMax(-1).cwiseMin(1);
+        map.bounds = Eigen::AlignedBox3d(Eigen::Vector3d(centre.x() - 2, centre.y() - 2, -2),
+                                         Eigen::Vector3d(centre.x() + 2, centre.y() + 2, 3));
+        robot = Eigen::Vector3d(centre.x() + 0.1, centre.y() + 0.1, 0.5);
+        break;
+      case 5: {  // the standing disk moves, or lapses
+        const auto disk = pick(random) % 3 == 0
+            ? std::nullopt
+            : std::optional<StandingStart>(StandingStart{low.head<2>() / 4, 0.6});
+        for (auto* layer : {&kept, &measured}) layer->setStandingStart(disk);
+        break;
+      }
+      case 6:  // a strip of floor seen, or not yet
+        map.unseen_strip = !map.unseen_strip;
+        change.boxes.emplace_back(Eigen::Vector3d(0.8, -inf, -inf),
+                                  Eigen::Vector3d(1.2, inf, inf));
+        break;
+      case 7:  // the floor under a ledge seen, or not yet
+        map.drop_floor_seen = !map.drop_floor_seen;
+        if (map.drop_from_x)
+          change.boxes.emplace_back(Eigen::Vector3d(*map.drop_from_x, -inf, -inf),
+                                    Eigen::Vector3d::Constant(inf));
+        break;
+      default:  // a change that leaves the ground as it was, under the root
+        change = changeAt({centre.x() + 0.1, centre.y() + 0.1, -3.0});
+        break;
+    }
+    for (auto* layer : {&kept, &measured}) {
+      if (robot) layer->recenter(*robot, 0);
+      layer->withdraw(change);
+    }
+    GroundLayerPendingTestPeer::forgetMeasurements(measured);
+    map.checked_bodies.clear();
+    finish(measured);
+    const size_t all = map.checked_bodies.size();
+    map.checked_bodies.clear();
+    finish(kept);
+    ASSERT_LE(map.checked_bodies.size(), all);
+    saved += all - map.checked_bodies.size();
+    ASSERT_EQ(kept.columnCount(), measured.columnCount());
+    for (int i = 0; i < kept.columnCount(); ++i) {
+      const auto a = kept.columnState(i), b = measured.columnState(i);
+      ASSERT_EQ(a.verdict, b.verdict) << i << " at " << a.centre.transpose();
+      ASSERT_EQ(a.observed, b.observed) << i;
+      ASSERT_EQ(a.standing, b.standing) << i;
+      ASSERT_EQ(a.dirty, b.dirty) << i;
+      ASSERT_EQ(a.ground_z, b.ground_z) << i;
+      ASSERT_EQ(a.parent, b.parent) << i;
+      const auto x = GroundLayerPendingTestPeer::withdrawal(kept, i);
+      const auto y = GroundLayerPendingTestPeer::withdrawal(measured, i);
+      ASSERT_EQ(x.first, y.first) << i;
+      ASSERT_TRUE(x.second.isApprox(y.second, 1e-12)) << i;
+    }
+  }
+  EXPECT_GT(saved, 0u);
 }
 
 TEST(GroundLayer, InterruptedColumnNeverPublishesAdmission) {

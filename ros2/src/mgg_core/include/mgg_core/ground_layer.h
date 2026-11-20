@@ -59,7 +59,9 @@ class GroundLayer {
   void setStandingStart(const std::optional<StandingStart>& standing);
   /// Rechecks dirty columns, nearest the robot first, except that columns
   /// whose dependency reaches one of `first` (an executing commitment's
-  /// dependencies) come before all others.
+  /// dependencies) come before all others. A column is measured again only
+  /// when the map under it changed or the floor it is measured from moved;
+  /// otherwise its last measurement stands.
   void recheck(std::chrono::steady_clock::time_point deadline,
                const std::vector<Eigen::AlignedBox3d>& first = {});
   /// Pending means work since the last change, not completed unknown space.
@@ -133,6 +135,15 @@ class GroundLayer {
     double ground_z = 0;
     int parent = -1;
     Eigen::AlignedBox3d dependency;
+    // What its last measurement read besides the map under it (dependency):
+    // the floor it was measured from, the seed floor hint, and the lowest
+    // floor beside it (read only where no ground was found). `measured` is
+    // cleared when the map under it, the standing disk at it or its parent
+    // changes otherwise than in a flood, and when its verdict is changed
+    // otherwise than by measuring it (a drop answered by the floor beside it).
+    bool measured = false;
+    bool parent_standing = false;
+    double reference = 0, seed_hint = 0, beside = 0;
   };
   int index(const Eigen::Vector2d& position) const;
   Eigen::Vector2d center(int index) const;
@@ -141,6 +152,8 @@ class GroundLayer {
   void place(const Eigen::Vector3d& robot, double ground_z, bool clear);
   void refreshUnsupportedSeed();
   void markPending(int index);
+  /// Pending, and measured again when rechecked.
+  void markChanged(int index);
   void replaceColumn(int index, const Column& checked);
   void withdrawDescendants();
   /// Whether the voxel of column `index` holding height z is known free.
