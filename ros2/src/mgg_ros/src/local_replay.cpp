@@ -549,7 +549,7 @@ struct Replay {
       }
     }
     require(m.state == Feedback::EXECUTING || m.state == Feedback::IDLE ||
-                m.state == Feedback::REFUSED,
+                m.state == Feedback::REFUSED || m.state == Feedback::BLOCKED,
             "unknown local_path_feedback state");
     if (feedback.executing || m.sequence_id != 0) {
       const Identity identity{m.session_id, m.epoch, m.sequence_id};

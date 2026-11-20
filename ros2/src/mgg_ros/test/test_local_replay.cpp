@@ -41,7 +41,7 @@ std::string hashFile(const fs::path& file) {
 enum class Extra {
   None, DepthCamera, KnownIdle, UnknownIdle, GuidanceAndZones, MissingTf,
   DroppedInputs, IdleGap, RestartFeedback, LateScans, SameTickFeedback,
-  SameTickUnmatchedFeedback, UnreproducedFeedback
+  SameTickUnmatchedFeedback, UnreproducedFeedback, BlockedFeedback
 };
 
 struct Bundle {
@@ -167,6 +167,12 @@ struct Bundle {
       fb.latency_s = 0.2;
       fb.speed_cap_mps = 0.6;
       write(fb, "mgg/local_planner/local_path_feedback", same_tick ? 2.0 : 2.5);
+      if (extra == Extra::BlockedFeedback) {
+        // The executor's report that the robot did not move as commanded.
+        fb.state = "blocked";
+        fb.speed_mps = 0.0;
+        write(fb, "mgg/local_planner/local_path_feedback", 2.55);
+      }
     }
     if (extra == Extra::KnownIdle || extra == Extra::UnknownIdle) {
       mgg_msgs::msg::LocalPathFeedback idle;
@@ -475,6 +481,16 @@ TEST(LocalReplay, FeedbackOnAnUnreproducedPathIsCounted) {
     EXPECT_EQ(ms.get<double>(), 0);
   EXPECT_EQ(rows.back()["unreproduced_feedback"], 1);
   EXPECT_EQ(rows.back()["failures"], 0);
+}
+// fleet-tip3: every recording since the executor reports BLOCKED (a robot
+// that did not move as commanded) failed "unknown local_path_feedback
+// state"; the replay passes it on as the live node does.
+TEST(LocalReplay, BlockedFeedbackIsReplayed) {
+  Bundle b(true, true, Extra::BlockedFeedback);
+  const auto rows = b.run();
+  ASSERT_EQ(rows.size(), 5u);
+  EXPECT_EQ(rows.back()["failures"], 0);
+  EXPECT_EQ(rows.back()["input_counts"]["/robot_0/mgg/local_planner/local_path_feedback"], 2);
 }
 TEST(LocalReplay, IdleEpochMappingAndUnmatchedIdleCount) {
   Bundle known(true, false, Extra::KnownIdle), unknown(true, false, Extra::UnknownIdle);
