@@ -25,6 +25,7 @@
 #include "mgg_core/coverage_skeleton.h"
 #include "mgg_core/flown_graph.h"
 #include "mgg_core/passed_views.h"
+#include "mgg_core/trail_route.h"
 #include <deque>
 #include "mgg_core/coverage_evidence.h"
 
@@ -160,6 +161,9 @@ class PlannerNode : public rclcpp::Node {
   // The held target is a frontier another robot shared, not one of this
   // robot's map: it does not end when this map holds no frontier there.
   bool coverage_target_shared_ = false;
+  // The held target's margin when it was taken: this robot's route to it
+  // less the nearest other ground robot's (negative: its own).
+  double coverage_target_margin_ = 0;
   /// A frontier of this robot's map that may be a target: not in a cell
   /// looked at, not beside a spent spot, not off its floor. `band`: between
   /// kTrailSeenM and kFrontierReachM of a ground robot's trail, a way on.
@@ -172,15 +176,14 @@ class PlannerNode : public rclcpp::Node {
   struct TargetRefusals;
   std::vector<OpenFrontier> openFrontiers(const Eigen::Vector3d& current_deployment,
                                           TargetRefusals* refused = nullptr) const;
-  /// Shared frontiers. Each ground robot sends the ways on it has left
-  /// behind (those another ground robot is nearer to, at most
-  /// kFrontiersSent); a robot with nothing fresh in its window takes the
-  /// nearest of its own and the others' that is not another robot's.
+  /// Shared frontiers. Each ground robot sends the open frontiers of its map
+  /// that are another ground robot's (at most kFrontiersSent); a robot with
+  /// nothing fresh in its window chooses among its own and the others'.
   static constexpr std::size_t kFrontiersSent = 16;
   std::vector<Eigen::Vector3d> peerFrontiers() const;
   /// What this robot sends: the open frontiers of its map between
-  /// kTrailSeenM and kFrontierReachM of a ground trail that another ground
-  /// robot is nearer to than it is, the kFrontiersSent nearest to those
+  /// kTrailSeenM and kFrontierReachM of a ground trail that are another
+  /// ground robot's (Ownership), the kFrontiersSent nearest to those
   /// robots, nearest first (deployment frame).
   std::vector<Eigen::Vector3d> sharedFrontiers() const;
   // The local planner's last report was a path that only follows another
@@ -188,10 +191,10 @@ class PlannerNode : public rclcpp::Node {
   // is a target, never a frontier outside the band.
   bool coverage_following_ = false;
   // Attribution only. Why the last search for a ground target offered no
-  // frontier: how many were another robot's or held back, where a robot
-  // tipped or was blocked, in a cell already looked at, beside a spent
-  // spot, off this floor. And what the last selection cost.
-  struct TargetRefusals { int claimed = 0, closed = 0, looked = 0, spent = 0, level = 0; };
+  // frontier: how many were held back, where a robot tipped or was blocked,
+  // in a cell already looked at, beside a spent spot, off this floor. And
+  // what the last selection cost.
+  struct TargetRefusals { int held_back = 0, closed = 0, looked = 0, spent = 0, level = 0; };
   std::optional<TargetRefusals> coverage_refused_;
   double coverage_select_ms_ = 0;
   static constexpr double kTargetArrivedM = 2.0;
@@ -229,11 +232,28 @@ class PlannerNode : public rclcpp::Node {
     Eigen::Vector2d at, heading;
   };
   std::vector<PeerIntent> peerIntents() const;
-  /// Claims. A frontier within kTrailSeenM of another robot's heading point
-  /// is that robot's: not offered. Two robots holding targets that close
-  /// settle it here: true when this one, nearer to its own target, keeps it
-  /// (as near within a cell: the lower id).
-  bool keepsTargetFrom(const PeerIntent& peer) const;
+  /// Ownership. An open frontier is the ground robot's that is nearest to it
+  /// by route over the fleet's ground trails (mgg::TrailGraph, to the trail
+  /// point nearest the frontier within kFrontierReachM; a robot off the
+  /// trails, or a frontier beyond their reach, measures straight). A robot
+  /// takes the nearest of its own; with none, the one it is least farther
+  /// from than the robot nearest to it. It drops a held target once another
+  /// ground robot is a cell nearer to it than it is, or than when it took it.
+  /// It sends the frontiers of its map that are another's.
+  struct FleetRoutes {
+    mgg::TrailGraph graph;
+    Eigen::Vector3d here;
+    std::vector<double> own;
+    std::vector<std::pair<Eigen::Vector2d, std::vector<double>>> others;
+  };
+  /// From `here` (deployment frame) and from where each other ground robot is.
+  FleetRoutes fleetRoutes(const Eigen::Vector3d& here) const;
+  /// This robot's route to `at` and the nearest other ground robot's
+  /// (infinity: no other ground robot).
+  std::pair<double, double> routesTo(const FleetRoutes& fleet, const Eigen::Vector3d& at) const;
+  /// Every ground robot's trail in the deployment frame, this robot's first;
+  /// a point without a known height has z NaN.
+  std::vector<mgg::Trail> groundTrails() const;
   // A target released for lack of progress (10 s, on the way or with a
   // ground robot within kPeerNearM) and where this robot stood then: not
   // spent, and not offered to it again until it has moved kTrailSeenM from
