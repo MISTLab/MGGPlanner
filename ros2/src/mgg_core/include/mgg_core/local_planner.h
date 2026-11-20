@@ -21,6 +21,9 @@ namespace mgg {
 inline constexpr double kLocalPlanningPeriodS = 0.5;
 inline constexpr double kLocalPlanningBudgetS = 0.3;
 inline constexpr double kMaxPathM = 10;
+/// The ground controller's turn rate cap: SwarmDeck's RPP turns on the spot
+/// at it and never faster while driving (faster turns tipped Bunkers).
+inline constexpr double kTurnRateRadps = 0.6;
 /// Unknown ground this near a robot's trail is not new: its lidar covered it.
 /// The local planner's gain ignores it, and global ground targets begin past it.
 inline constexpr double kTrailSeenM = 6.0;

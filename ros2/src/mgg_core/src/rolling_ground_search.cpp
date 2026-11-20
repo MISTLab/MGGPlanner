@@ -55,6 +55,7 @@ GroundGridSearchResult GroundGridSearch::search(
   result.nodes.resize(1 + cells);
   result.nodes[0].state = root;
   result.nodes[0].distance = 0;
+  result.nodes[0].heading = root[3];
   if (goal && window.contains(goal->head<3>())) {
     result.exact_goal_id = static_cast<int>(result.nodes.size());
     result.nodes.emplace_back();
@@ -139,10 +140,19 @@ GroundGridSearchResult GroundGridSearch::search(
       }
     }
     if (!cost) return;
-    const double distance = result.nodes[from].distance + *cost;
+    // A step of no length (to the cell under the root) keeps its direction.
+    const auto& parent = result.nodes[from];
+    const Eigen::Vector2d step = (node.state - parent.state).head<2>();
+    double heading = parent.heading, turn = 0;
+    if (step.squaredNorm() > 1e-12) {
+      heading = std::atan2(step.y(), step.x());
+      turn = std::abs(std::remainder(heading - parent.heading, 2 * M_PI));
+    }
+    const double distance = parent.distance + *cost + options.turn_cost_m_per_rad * turn;
     if (distance < node.distance) {
       node.distance = distance;
       node.parent = from;
+      node.heading = heading;
       queue.emplace(distance, to);
     }
   };

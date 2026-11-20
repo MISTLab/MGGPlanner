@@ -1949,3 +1949,45 @@ TEST(LocalPlanner, WithNowhereToGoItStandsInsteadOfBackingOut) {
   ASSERT_TRUE(behind.path) << behind.blocked_cause << " / " << behind.reverse_attempt;
   EXPECT_TRUE(behind.path->reverse.front());
 }
+
+// A route costs every turn it asks of the robot as travel (0.6 rad/s at
+// cruise speed), its first from the robot's heading. Routes of length only
+// zigzagged over the lattice: toward a goal 7 m ahead, a robot at rest was
+// sent turning 200 to 300 degrees on average (up to 531), where the
+// controller turns on the spot to a path more than 15 degrees off; in a
+// SubT fleet run 16 % of robot time went to turning on the spot
+// (fleet6-integ7-r2).
+TEST(LocalPlanner, TowardAGoalAheadTheRouteTurnsLessThanHalfARound) {
+  mgg_test::LocalScene s;
+  s.planning.v_max = 1.5;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  for (const double off_deg : {0.0, 30.0})
+    for (double heading_deg = -40; heading_deg <= 40.01; heading_deg += 10)
+      for (double x = 0; x < 0.39; x += 0.2)
+        for (double y = 0; y < 0.39; y += 0.2) {
+          const double heading = heading_deg * M_PI / 180;
+          const double aim = heading + off_deg * M_PI / 180;
+          planner.reset();
+          for (double back = 3; back >= -1e-9; back -= 0.05)
+            planner.recordPose({x - back * std::cos(heading), y - back * std::sin(heading), .5,
+                                heading});
+          auto in = s.inputs();
+          in.pose = {x, y, .5, heading};
+          in.speed_mps = 0;
+          in.target = Eigen::Vector3d(x + 7 * std::cos(aim), y + 7 * std::sin(aim), .5);
+          const auto result = planner.plan(in, {});
+          ASSERT_TRUE(result.path) << result.reason;
+          // Every turn of the path, the first from where the robot faces.
+          double facing = heading, turned = 0;
+          for (size_t i = 1; i < result.path->poses.size(); ++i) {
+            const Eigen::Vector2d step =
+                (result.path->poses[i] - result.path->poses[i - 1]).head<2>();
+            if (step.norm() < 1e-6) continue;
+            const double along = std::atan2(step.y(), step.x());
+            turned += std::abs(std::remainder(along - facing, 2 * M_PI));
+            facing = along;
+          }
+          EXPECT_LT(turned, M_PI) << "goal " << off_deg << " deg off, heading " << heading_deg
+                                  << " deg from (" << x << ", " << y << ")";
+        }
+}

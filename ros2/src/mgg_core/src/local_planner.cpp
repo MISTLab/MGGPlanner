@@ -763,6 +763,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // Near the robot, where it drives next: it replans as it goes, and
   // nudging the whole window cost most of the cycle (2026-10-26).
   options.nudge_radius_m = 4.0;
+  // A route costs every turn it asks of the robot as travel, its first from
+  // the robot's heading: the angle at the controller's turn cap, driven at
+  // cruise speed. Routes of equal length to the lattice cells round the
+  // root left up to 56 degrees off the heading toward a goal straight ahead,
+  // and a SubT fleet spent 16 % of its time turning on the spot, half of it
+  // to a new path's start (fleet6-integ7-r2, 2026-11-20). Costing the first
+  // turn alone sent routes to a goal behind forward round a loop instead.
+  options.turn_cost_m_per_rad = planning_.v_max / kTurnRateRadps;
   bool prefix_rejected_edge = false;
   const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                 bool root_edge) -> std::optional<double> {
