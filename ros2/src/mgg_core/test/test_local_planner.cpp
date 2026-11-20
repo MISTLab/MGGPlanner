@@ -1123,6 +1123,36 @@ TEST(LocalPlanner, ARobotParkedOnItsTrackSinceIsCheckedForTheWholeBody) {
   EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.65), 0));
 }
 
+TEST(LocalPlanner, ItsWayBackIsCheckedAtTheHeadingItDroveThere) {
+  // Tilted in SubT's crosswise passage, a Bunker slid 6 cm sideways at the end
+  // of its track: turned along those 6 cm its body lay across the passage and
+  // met the walls, and its way back was refused for 995 s (fleet6-integ9-r1,
+  // 2026-11-20). Here walls 0.21 m beside the 0.4 m body, a dead end 0.2 m
+  // before its nose.
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  s.map.solids.emplace_back(Eigen::Vector3d(-4, 0.41, 0), Eigen::Vector3d(1, 1, 1));
+  s.map.solids.emplace_back(Eigen::Vector3d(-4, -1, 0), Eigen::Vector3d(1, -0.41, 1));
+  s.map.solids.emplace_back(Eigen::Vector3d(0.7, -1, 0), Eigen::Vector3d(1, 1, 1));
+  const auto size = s.robot.getPlanningSize().head<2>();
+  const auto drive = [&](const StateVec& pose) {
+    planner.recordPose(pose);
+    s.layer.markDriven(pose.head<3>(), pose[3], size);
+  };
+  for (int k = 0; k <= 60; ++k) drive({-3 + 0.05 * k, 0, .5, 0});
+  drive({0, 0.06, .5, 0});
+  s.cache.flushAll();
+  auto in = s.inputs();
+  in.pose = {0, 0.06, .5, 0};
+  in.speed_mps = 0;
+  planner.noteBlocked(in.pose, false);
+  const auto back = planner.plan(in, {});
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.blocked_cause << " / "
+                         << back.reverse_attempt;
+  EXPECT_TRUE(back.path->reverse.front());
+  EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
+}
+
 TEST(LocalPlanner, APathOnFromItsOwnTrackCertifiesTheTrackAsDriven) {
   // Facing back out of a corridor it drove into, with rubble at the outline
   // of its track: the track fails the strict body checks, the open ground

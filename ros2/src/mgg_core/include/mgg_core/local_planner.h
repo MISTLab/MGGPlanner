@@ -229,7 +229,10 @@ class LocalPlanner {
   /// stands in the bare body's sweep along it, and nothing occupied stands
   /// in the whole physical body's sweep but in cells where the body, when it
   /// drove there, met what the map then held (GroundLayer::occupiedUnderBody).
-  bool drivenEdgeClear(const StateVec& from, const StateVec& to) const;
+  /// On its own track (`own_track`: the poses are the track's, headings as it
+  /// drove) the whole body is swept at the heading it drove there, not turned
+  /// along the segment.
+  bool drivenEdgeClear(const StateVec& from, const StateVec& to, bool own_track = false) const;
   /// The body less a map cell each side: a cell straddling the outline of a
   /// body that stands or drove there is not something in its way.
   Eigen::Vector3d bareBody() const;

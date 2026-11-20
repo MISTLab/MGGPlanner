@@ -173,7 +173,7 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   // and backing along it needs no turning room either: it is the way it came.
   bool all_driven = path.poses.size() > 1;
   for (size_t i = 1; all_driven && i < path.poses.size(); ++i)
-    all_driven = drivenEdgeClear(path.poses[i - 1], path.poses[i]);
+    all_driven = drivenEdgeClear(path.poses[i - 1], path.poses[i], reversing);
   // A path marked reverse may be driven either way round (the controller
   // reverses toward whichever end it faces), so its first turn is measured
   // from whichever end of the body already points along it. A forward path
@@ -254,7 +254,8 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   return ground.groundStepsAdmissible(pts, hanging_end > 0 ? &pts.front() : nullptr) ||
          refuse("ground_steps");
 }
-bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to) const {
+bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to,
+                                   bool own_track) const {
   if (!layer_.drivenSegment(from.head<2>(), to.head<2>())) return false;
   const Eigen::Vector3d step = to.head<3>() - from.head<3>();
   // Only what now stands where the body was: a map cell straddling the
@@ -277,13 +278,19 @@ bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to) con
   // robot parked on the track since, or one it gives way to, is checked for
   // the whole body. The body two cells short certified a nose 0.175 m into a
   // robot it gave way to (2026-11-20).
+  // On its own track, at the heading it drove there: turned along the 6 cm
+  // first segment of its way back, where it had slid sideways, a Bunker's
+  // body lay across SubT's crosswise passage, met its walls, and the way
+  // back was refused for 995 s (fleet6-integ9-r1, 2026-11-20).
   body.size = robot_.physicalSize();
+  if (own_track) body.heading = from[3];
+  const Eigen::Vector3d driven = robot_.physicalOffsetForHeading(body.heading);
   const OccupiedCellExcuse under_the_body = [this](const Eigen::Vector2d& cell) {
     return layer_.occupiedUnderBody(cell);
   };
-  return orientedBoxPathStatus(map_, a, b, body, false, nullptr, false, std::nullopt,
-                               nullptr, false, nullptr, &under_the_body) !=
-         VoxelStatus::kOccupied;
+  return orientedBoxPathStatus(map_, from.head<3>() + driven, to.head<3>() + driven, body,
+                               false, nullptr, false, std::nullopt, nullptr, false, nullptr,
+                               &under_the_body) != VoxelStatus::kOccupied;
 }
 Eigen::Vector3d LocalPlanner::bareBody() const {
   Eigen::Vector3d body = robot_.physicalSize();
