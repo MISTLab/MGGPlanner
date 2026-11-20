@@ -240,8 +240,8 @@ class PlannerNode : public rclcpp::Node {
   /// point nearest the frontier within kFrontierReachM; a robot off the
   /// trails, or a frontier beyond their reach, measures straight). A robot
   /// takes the nearest of its own; with none, the one it is least farther
-  /// from than the robot nearest to it. It drops a held target once another
-  /// ground robot is a cell nearer to it than it is, or than when it took it.
+  /// from than the robot nearest to it. It drops a held target it took as
+  /// its own once another ground robot is a cell nearer to it than it is.
   /// It sends the frontiers of its map that are another's.
   struct FleetRoutes {
     mgg::TrailGraph graph;

@@ -295,12 +295,19 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         if (gone && !arrived) coverage_spent_.push_back(*coverage_target_position_);
       }
       // Another ground robot has come a cell nearer to it than this robot
-      // is, or than when this one took it: it is that robot's now. Followers
-      // drove 40-160 m to targets that robots nearer to them had or took
-      // (56 of 96 targets, fleet6-integ6-r1, 2026-11-19).
-      const auto [mine, nearest_other] = routes(*coverage_target_position_);
-      const bool theirs = mine - nearest_other >
-          std::max(coverage_target_margin_, 0.0) + mgg::CoverageGrid::kCellSizeM;
+      // is: it is that robot's now. Followers drove 40-160 m to targets that
+      // robots nearer to them had or took (56 of 96 targets,
+      // fleet6-integ6-r1, 2026-11-19). Only a target taken as this robot's
+      // own: one taken with another robot already nearer, none of its own
+      // left, is the least farther whoever comes on, and dropped it was
+      // taken again at once: the last robot out of the hangar took and
+      // dropped two such targets 16 times in 135 s (fleet6-integ9-r1,
+      // 2026-11-20).
+      bool theirs = false;
+      if (coverage_target_margin_ <= 0) {
+        const auto [mine, nearest_other] = routes(*coverage_target_position_);
+        theirs = mine - nearest_other > mgg::CoverageGrid::kCellSizeM;
+      }
       // Nor is a target held where a robot tipped or was blocked.
       const bool closed = inTroubleSpot(*coverage_target_position_);
       // Released for lack of progress, on the way or beside a robot: held

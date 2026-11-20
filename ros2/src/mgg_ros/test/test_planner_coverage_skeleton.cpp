@@ -1575,6 +1575,34 @@ TEST_F(PlannerCoverageSkeleton, AHeldTargetIsDroppedOnceAnotherGroundRobotIsACel
   EXPECT_NEAR((next->position - kDown).head<2>().norm(), 0, .5);
 }
 
+// fleet6-integ9-r1 (2026-11-20): the last robot out of the hangar, none of
+// its own left, took another robot's frontier, dropped it 3-7 s later as that
+// robot came on and took it again in the same cycle, 16 times in 135 s; each
+// take restarted its no-progress clock.
+TEST_F(PlannerCoverageSkeleton, ATargetTakenWithAnotherRobotNearerIsKeptAsThatRobotComesOn) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  std::vector<geometry_msgs::msg::Point> route;
+  const auto holdsDown = [&] {
+    const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+    return target && (target->position - kDown).head<2>().norm() < .5;
+  };
+  // As WithNoFrontierOfItsOwnARobotTakesTheOneItIsLeastFartherFrom: down,
+  // 3.1 m behind robot 3 (routes compared to the trail point nearest it).
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, upTheBranch(6), {{10, 6.5}});
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{10, 0}, {10, -2}, {10, -3.1}}, {{10, -3.1}});
+  ASSERT_TRUE(holdsDown());
+  // Robot 3 comes on to the end of its trail 1 m short of it at 106 s, 8 m
+  // ahead: kept, its clock running from 100 s, while this robot comes no
+  // nearer.
+  CoverageSkeletonTestPeer::at(*rig.node, 106);
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0,
+      {{10, 0}, {10, -2}, {10, -4}, {10, -6}, {10, -8}}, {{10, -8}});
+  ASSERT_TRUE(holdsDown());
+  CoverageSkeletonTestPeer::at(*rig.node, 110.5);
+  EXPECT_FALSE(holdsDown());
+}
+
 TEST_F(PlannerCoverageSkeleton, ATargetStalledBesideARobotIsReleasedAndHeldBackWhileItStays) {
   SkeletonRig rig;
   CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
