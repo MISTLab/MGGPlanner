@@ -269,8 +269,21 @@ bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to) con
   body.heading = std::atan2(step.y(), step.x());
   body.size = bareBody();
   const Eigen::Vector3d offset = robot_.physicalOffsetForHeading(body.heading);
-  return orientedBoxPathStatus(map_, from.head<3>() + offset, to.head<3>() + offset,
-                               body, false, nullptr) != VoxelStatus::kOccupied;
+  const Eigen::Vector3d a = from.head<3>() + offset, b = to.head<3>() + offset;
+  if (orientedBoxPathStatus(map_, a, b, body, false, nullptr) == VoxelStatus::kOccupied)
+    return false;
+  // And the whole body against everything occupied, bar where its body met
+  // what the map then held there: the map's error, the body stood there. A
+  // robot parked on the track since, or one it gives way to, is checked for
+  // the whole body. The body two cells short certified a nose 0.175 m into a
+  // robot it gave way to (2026-11-20).
+  body.size = robot_.physicalSize();
+  const OccupiedCellExcuse under_the_body = [this](const Eigen::Vector2d& cell) {
+    return layer_.occupiedUnderBody(cell);
+  };
+  return orientedBoxPathStatus(map_, a, b, body, false, nullptr, false, std::nullopt,
+                               nullptr, false, nullptr, &under_the_body) !=
+         VoxelStatus::kOccupied;
 }
 Eigen::Vector3d LocalPlanner::bareBody() const {
   Eigen::Vector3d body = robot_.physicalSize();

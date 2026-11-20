@@ -71,12 +71,18 @@ class GroundLayer {
   /// Ground the robot has driven over is traversable from then on, whatever
   /// the map later says of its terrain: the cells round its centre `at`
   /// (driving height). Under the rest of a footprint of `size`, facing
-  /// `heading`, refused terrain no longer refuses it (swept()).
+  /// `heading`, refused terrain no longer refuses it (swept()). Where its
+  /// physical body meets returns the map holds, the map is wrong
+  /// (occupiedUnderBody()).
   void markDriven(const Eigen::Vector3d& at, double heading, const Eigen::Vector2d& size);
   bool driven(const Eigen::Vector2d& position) const;
   /// Under a footprint the robot has driven: its nose over a lip included,
   /// so no floor, and a drop stays refused under it.
   bool swept(const Eigen::Vector2d& position) const;
+  /// Whether the robot's physical body, at some pose it drove, met returns
+  /// the map then held occupied in the cell holding `position` (the column
+  /// over the body's height, the body's part of the cell): the map's error.
+  bool occupiedUnderBody(const Eigen::Vector2d& position) const;
   /// Every sample of the segment, a cell apart, lies on driven ground.
   bool drivenSegment(const Eigen::Vector2d& from, const Eigen::Vector2d& to) const;
   /// Current-floor support for direct grid search. Pending, refused, unknown
@@ -180,6 +186,9 @@ class GroundLayer {
   // World cell -> the floor height the robot stood on there.
   std::map<std::pair<long, long>, double> driven_;
   std::set<std::pair<long, long>> swept_;
+  std::set<std::pair<long, long>> occupied_under_body_;
+  // The pose (x, y, z, heading) occupied_under_body_ was last read at.
+  Eigen::Vector4d body_recorded_at_ = Eigen::Vector4d::Constant(std::nan(""));
   std::pair<long, long> drivenKey(const Eigen::Vector2d& p) const {
     return {std::lround(std::floor(p.x() / resolution_)),
             std::lround(std::floor(p.y() / resolution_))};

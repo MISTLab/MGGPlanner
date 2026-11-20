@@ -81,6 +81,8 @@ bool entersBeyondStanding(const Eigen::Vector2d& cell_center,
   return false;
 }
 
+}  // namespace
+
 /// The XY bounds of `box`'s part of a map cell's square: the box's
 /// rectangle clipped to the square; a sliver where they only touch, and
 /// the whole square should they not meet at all.
@@ -127,7 +129,6 @@ Eigen::AlignedBox2d cellFootprint(const Eigen::Vector2d& cell_center,
   return footprint;
 }
 
-}  // namespace
 
 void KnownFreeBodyVolumes::add(const MapInterface& map, const OrientedBox& body) {
   if (!body.center.allFinite() || !body.size.allFinite() ||
@@ -239,7 +240,8 @@ VoxelStatus orientedBoxPathStatus(const MapInterface& map,
                                   std::optional<double> unknown_above_center,
                                   const KnownFreeBodyVolumes* known_free,
                                   bool standing_unknown_only,
-                                  const StandingStart* unknown_body_disk) {
+                                  const StandingStart* unknown_body_disk,
+                                  const OccupiedCellExcuse* occupied_excuse) {
   const double resolution = map.getResolution();
   if (!start.allFinite() || !end.allFinite() || !box.size.allFinite() ||
       (box.size.array() < 0.0).any() || !std::isfinite(box.heading) ||
@@ -320,7 +322,10 @@ VoxelStatus orientedBoxPathStatus(const MapInterface& map,
           column, swept.size.z(),
           unknown_above_center ? false : stop_at_unknown_voxel, false,
           footprint);
-      if (status == VoxelStatus::kOccupied) return status;
+      if (status == VoxelStatus::kOccupied) {
+        if (occupied_excuse && (*occupied_excuse)(cell.center)) continue;
+        return status;
+      }
       if (status == VoxelStatus::kUnknown && !masked) unknown = true;
       if (unknown_above_center || (masked && status == VoxelStatus::kUnknown)) {
         // Require every voxel up to the higher endpoint's sensor plane.

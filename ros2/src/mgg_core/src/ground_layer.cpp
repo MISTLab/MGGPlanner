@@ -1,5 +1,7 @@
 #include "mgg_core/ground_layer.h"
 
+#include "mgg_core/departure.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -68,6 +70,8 @@ Eigen::AlignedBox3d GroundLayer::dependency(int i, double z) const {
 void GroundLayer::reset(const Eigen::Vector3d& robot, double ground_z) {
   driven_.clear();  // A reset is a jump of the frame the memory is kept in.
   swept_.clear();
+  occupied_under_body_.clear();
+  body_recorded_at_ = Eigen::Vector4d::Constant(std::nan(""));
   place(robot, ground_z, true);
 }
 void GroundLayer::recenter(const Eigen::Vector3d& robot, double ground_z) {
@@ -742,12 +746,41 @@ void GroundLayer::markDriven(const Eigen::Vector3d& at, double heading,
   // would touch, the ones it only clips included.
   mark(size / 2 + Eigen::Vector2d::Constant(resolution_),
        [&](const auto& key) { swept_.insert(key); });
+  // The cells where the physical body meets returns the map holds occupied
+  // (the column over the body's height, the body's part of the cell, as the
+  // body sweeps test cells): the map's error, the body stands there. Read
+  // once per pose: unchanged odometry does no map work (and what turns
+  // occupied under a body standing still is refused, not excused).
+  const Eigen::Vector4d pose(at.x(), at.y(), at.z(), heading);
+  if (pose == body_recorded_at_) return;
+  body_recorded_at_ = pose;
+  OrientedBox body;
+  body.center = at + robot_params_.physicalOffsetForHeading(heading);
+  body.heading = heading;
+  body.size = robot_params_.physicalSize();
+  const Eigen::Vector2d reach =
+      Eigen::Vector2d::Constant(body.size.head<2>().norm() / 2 + resolution_);
+  const auto first = drivenKey(body.center.head<2>() - reach);
+  const auto last = drivenKey(body.center.head<2>() + reach);
+  for (long x = first.first; x <= last.first; ++x)
+    for (long y = first.second; y <= last.second; ++y) {
+      const Eigen::Vector2d cell = resolution_ * Eigen::Vector2d(x + 0.5, y + 0.5);
+      if (occupied_under_body_.count({x, y}) || !cellMeetsBox(cell, resolution_, body, -1e-9))
+        continue;
+      if (map_.getStaticCellStatus({cell.x(), cell.y(), body.center.z()}, body.size.z(), false,
+                                   false, cellFootprint(cell, resolution_, body)) ==
+          VoxelStatus::kOccupied)
+        occupied_under_body_.insert({x, y});
+    }
 }
 bool GroundLayer::driven(const Eigen::Vector2d& p) const {
   return p.allFinite() && driven_.count(drivenKey(p)) != 0;
 }
 bool GroundLayer::swept(const Eigen::Vector2d& p) const {
   return p.allFinite() && swept_.count(drivenKey(p)) != 0;
+}
+bool GroundLayer::occupiedUnderBody(const Eigen::Vector2d& p) const {
+  return p.allFinite() && occupied_under_body_.count(drivenKey(p)) != 0;
 }
 bool GroundLayer::drivenSegment(const Eigen::Vector2d& from, const Eigen::Vector2d& to) const {
   const int samples = std::max(1, static_cast<int>(std::ceil((to - from).norm() / resolution_)));

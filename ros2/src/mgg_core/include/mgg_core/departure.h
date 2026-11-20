@@ -61,6 +61,12 @@ class KnownFreeBodyVolumes {
 bool cellMeetsBox(const Eigen::Vector2d& cell_center, double resolution,
                   const OrientedBox& box, double touch);
 
+/// The XY bounds of `box`'s part of a map cell's square: the box's
+/// rectangle clipped to the square; a sliver where they only touch, and
+/// the whole square should they not meet at all.
+Eigen::AlignedBox2d cellFootprint(const Eigen::Vector2d& cell_center,
+                                  double resolution, const OrientedBox& box);
+
 /// Whether `point` lies inside `box`'s XY rectangle, edges included.
 bool pointInBox(const Eigen::Vector2d& point, const OrientedBox& box);
 
@@ -94,6 +100,9 @@ bool pointInBox(const Eigen::Vector2d& point, const OrientedBox& box);
 /// it (StandingStart::coversCell) may hold unknown volume at any height;
 /// occupied still blocks there. Every other cell, including the part of the
 /// body reaching past the disk, is checked as the other arguments say.
+/// With `occupied_excuse`, an occupied cell (outside a standing start's
+/// disk) is passed over where it returns true for the cell's centre.
+using OccupiedCellExcuse = std::function<bool(const Eigen::Vector2d& cell_center)>;
 VoxelStatus orientedBoxPathStatus(const MapInterface& map,
                                   const Eigen::Vector3d& start,
                                   const Eigen::Vector3d& end,
@@ -104,7 +113,8 @@ VoxelStatus orientedBoxPathStatus(const MapInterface& map,
                                   std::optional<double> unknown_above_center = std::nullopt,
                                   const KnownFreeBodyVolumes* known_free = nullptr,
                                   bool standing_unknown_only = false,
-                                  const StandingStart* unknown_body_disk = nullptr);
+                                  const StandingStart* unknown_body_disk = nullptr,
+                                  const OccupiedCellExcuse* occupied_excuse = nullptr);
 
 /// Aerial sweep from the physical root. The ordinary sweep permits unknown
 /// volume only inside the original root body. On occupied-sweep failure a
