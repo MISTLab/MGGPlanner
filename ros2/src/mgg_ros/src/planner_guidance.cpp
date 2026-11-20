@@ -78,6 +78,7 @@ void PlannerNode::onLocalPlannerStatus(
     if (!coverage_target_cell_) coverage_local_exhausted_ = false;
   }
   coverage_following_ = msg->reason.rfind("following another robot's trail", 0) == 0;
+  coverage_local_blocked_ = msg->status == msg->BLOCKED;
   // A path while a target is held: the robot is commanded toward it.
   if (msg->status == msg->MOVING && coverage_target_cell_ && coverage_progress_)
     coverage_progress_->commanded = true;

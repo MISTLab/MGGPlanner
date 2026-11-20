@@ -251,10 +251,20 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
           current_state_.head<3>()).head<2>().norm();
       const bool arrived = gap <= kTargetArrivedM;
       // The no-progress clock starts when the robot is first commanded a
-      // path toward the target: one held in the departure queue, or whose
-      // local planner has no path yet, is not stalled on the way (a robot
+      // path toward the target: one held in the departure queue, or waiting
+      // behind a robot with no path yet, is not stalled on the way (a robot
       // waiting its turn in the hangar had both its frontiers spent in 28 s
-      // and stood there for the run, 2026-11-15).
+      // and stood there for the run, 2026-11-15). Blocked with no ground
+      // robot near, nothing but the way to it holds the robot: held for good
+      // and taken again at every Explore renewal, a target robot_4 at its
+      // emptied start slot and robot_1 in a SubT tube had no path toward kept
+      // them standing 1200 s and 370 s (fleet6-integ8-r1, 2026-11-20).
+      if (coverage_progress_ && coverage_local_blocked_ &&
+          std::none_of(peers.begin(), peers.end(), [&](const PeerIntent& peer) {
+            return peer.ground &&
+                (peer.at - current_deployment.head<2>()).norm() <= kPeerNearM;
+          }))
+        coverage_progress_->commanded = true;
       if (coverage_progress_ && !coverage_progress_->commanded) coverage_progress_->since_s = now_s;
       const bool stalled = coverage_progress_ &&
           now_s - coverage_progress_->since_s >= kTargetStalledS;

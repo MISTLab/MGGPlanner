@@ -190,6 +190,8 @@ class PlannerNode : public rclcpp::Node {
   // robot's trail: nothing fresh, but not nothing to do. Then only a way on
   // is a target, never a frontier outside the band.
   bool coverage_following_ = false;
+  // The local planner's last report was blocked.
+  bool coverage_local_blocked_ = false;
   // Attribution only. Why the last search for a ground target offered no
   // frontier: how many were held back, where a robot tipped or was blocked,
   // in a cell already looked at, beside a spent spot, off this floor. And
@@ -202,13 +204,14 @@ class PlannerNode : public rclcpp::Node {
   // along its route, by kTargetProgressM for kTargetStalledS: blocked, or
   // driving back and forth short of it (a dead end's last 3 m, 2026-11-06).
   // On the last leg to it, it is never offered again. The clock starts when
-  // the local planner first reports a path while the target is held.
+  // the local planner first reports a path while the target is held, or
+  // reports itself blocked with no ground robot within kPeerNearM.
   static constexpr double kTargetStalledS = 10.0, kTargetProgressM = 0.5;
   struct TargetProgress {
     double route_m = 0;  // Its route's length from the robot, at its shortest.
     double since_s = 0;  // When that was last shortened by kTargetProgressM.
     bool peer_near = false;  // A ground robot was within kPeerNearM since then.
-    bool commanded = false;  // The local planner has reported a path toward it.
+    bool commanded = false;  // The local planner has reported a path toward it, or blocked alone.
   };
   std::optional<TargetProgress> coverage_progress_;
   // This robot's trail in the deployment frame, a point every kVisitedStepM,

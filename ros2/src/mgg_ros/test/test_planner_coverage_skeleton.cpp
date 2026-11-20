@@ -2025,6 +2025,45 @@ TEST_F(PlannerCoverageSkeleton, TheNoProgressClockStartsWhenTheRobotIsCommandedA
   EXPECT_FALSE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route));
 }
 
+// fleet6-integ8-r1, 2026-11-20: robot_4 at its start slot (peers gone) and
+// robot_1 in a SubT tube held a target their local planners never certified a
+// path toward (start_uncertified) for 120 s at a time, and took it again at
+// every Explore renewal: 1200 s and 370 s standing.
+TEST_F(PlannerCoverageSkeleton, BlockedWithNoRobotNearStartsTheNoProgressClock) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {Eigen::Vector3d(14, 0, 0)},
+      Eigen::Vector3d(6, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {7.5, 0}});
+  std::vector<geometry_msgs::msg::Point> route;
+  const std::string blocked =
+      "no certified local progress toward global target: start_uncertified";
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  ASSERT_TRUE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route));
+  // A ground robot within 3 m: waiting behind it is not stalling (t2h3-r2).
+  // Robot 2 (this one is robot 1), 2.2 m behind it at (4, 1): near, but
+  // farther from the target (14, 0) than this robot, so ownership keeps the
+  // target here.
+  for (const double t : {101, 111, 120}) {
+    CoverageSkeletonTestPeer::at(*rig.node, t);
+    CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {{4, 0}}, {{4, 1}});
+    CoverageSkeletonTestPeer::localStatus(*rig.node, blocked);
+    ASSERT_TRUE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route)) << t;
+  }
+  // It has left: blocked with nobody near, 10 s without progress end it.
+  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {{4, 0}}, {{40, 0}});
+  for (const double t : {121, 129}) {
+    CoverageSkeletonTestPeer::at(*rig.node, t);
+    CoverageSkeletonTestPeer::localStatus(*rig.node, blocked);
+    EXPECT_TRUE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route)) << t;
+  }
+  CoverageSkeletonTestPeer::at(*rig.node, 131);
+  CoverageSkeletonTestPeer::localStatus(*rig.node, blocked);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::targetUncommanded(*rig.node, route));
+}
+
 TEST_F(PlannerCoverageSkeleton, AHeldBackSharedFrontierLeavesTheOthersOnOffer) {
   SkeletonRig rig;
   CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
