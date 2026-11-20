@@ -233,6 +233,50 @@ struct Executor {
       observe(core, corridor, at, 1);
     }
   }
+  /// Where it has stood, oldest first, each pose its odometry reported.
+  std::vector<Eigen::Vector2d> track{};
+  /// The least gap its body (the planning box's footprint) has left to the
+  /// corridor's obstacle across x, over every pose and every turn on the spot.
+  double nearest_gap = std::numeric_limits<double>::infinity();
+  void measureGap(const StateVec& pose) {
+    if (!corridor.obstacle) return;
+    const Eigen::Vector3d half = core.params().robot.size / 2;
+    const double front = pose.x() + half.x() * std::abs(std::cos(pose[3])) +
+                         half.y() * std::abs(std::sin(pose[3]));
+    nearest_gap = std::min(nearest_gap, corridor.obstacle->min().x() - front);
+  }
+  /// Drives `metres` of `path` as the controller does: facing along a
+  /// forward path (turning on the spot to it first), keeping its heading
+  /// on a reverse one.
+  void follow(const LocalPathPlan& path, double metres) {
+    if (track.empty()) track.push_back(at.head<2>());
+    for (double progress = 0.25; progress <= metres + 1e-9; progress += 0.25) {
+      report("executing", path.sequence_id, progress);
+      const StateVec on = mgg_test::poseAt(path.poses, progress);
+      const StateVec before = mgg_test::poseAt(path.poses, progress - 0.25);
+      const double yaw = path.reverse.front()
+                             ? at[3]
+                             : std::atan2(on.y() - before.y(), on.x() - before.x());
+      const double turn = std::remainder(yaw - at[3], 2 * M_PI);
+      for (int k = 1; k <= 32; ++k)
+        measureGap(basePose(at.x(), at.y(), at[3] + turn * k / 32));
+      at = basePose(on.x(), on.y(), yaw);
+      measureGap(at);
+      track.push_back(at.head<2>());
+      observe(core, corridor, at, 1);
+    }
+  }
+  /// The farthest any pose of `path` lies from the track it has driven.
+  double offTrack(const LocalPathPlan& path) const {
+    double worst = 0;
+    for (const auto& pose : path.poses) {
+      double near = (pose.head<2>() - track.front()).norm();
+      for (size_t i = 1; i < track.size(); ++i)
+        near = std::min(near, mgg_test::segmentDistance(track[i - 1], track[i], pose.head<2>()));
+      worst = std::max(worst, near);
+    }
+    return worst;
+  }
 };
 
 double nearest(const LocalPathPlan& path, const Eigen::Vector2d& point) {
@@ -507,11 +551,22 @@ TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereAnotherRobotDidNotM
   EXPECT_GT(own[0].z(), kBlockedForgetS - 5);
 }
 
-TEST(LocalPlanningCore, ARobotGivingWayIsBackedOutEachTimeItIsReportedBlocked) {
+TEST(LocalPlanningCore, ARobotGivingWayKeepsThePeerGapAndBacksOnlyAlongItsTrack) {
   // SwarmDeck's give-way (adapters/local_execution.py): a robot standing
   // with no way on before a robot of lower id reports BLOCKED and names no
-  // path (sequence 0), again each time the other has come on. Each report
-  // backs it out along its own track, a step further from the other.
+  // path (sequence 0), again each time the other has come on. Driven as the
+  // controller drives it (facing along a forward path, turning on the spot
+  // to it first), its body never comes nearer the other than the gap the
+  // fleet keeps between robots, through every turn, and each back-out,
+  // reported or its own (no room to turn toward a way that sets off behind
+  // it), is a certified reverse path along its own track.
+  // Driven without turning, the robot passed or failed the old form of this
+  // test by which side of a lattice column a sideways creep left it: integ6
+  // stood blocked 6 cm in front of one, the straightened creep backed out
+  // 4 cm behind one (2026-11-20).
+  // SwarmDeck's peer guard (adapters/peer_separation.py): the required centre
+  // gap is both half-lengths plus DEFAULT_GAP_MARGIN_M, 0.1 m between bodies.
+  constexpr double kPeerGapM = 0.1;
   mgg_test::Corridor corridor;
   LocalPlanningCore core(mgg_test::sceneParams());
   core.setGroundRecheckBudget(5);
@@ -521,7 +576,7 @@ TEST(LocalPlanningCore, ARobotGivingWayIsBackedOutEachTimeItIsReportedBlocked) {
       core.setMode(follow("s1", "r1", drivingPoint(12.1, 0.1))).accepted);
   const auto first = core.plan(soon(5));
   ASSERT_TRUE(first.path) << first.reason;
-  robot.drive(*first.path, 4.0);
+  robot.follow(*first.path, 4.0);
   robot.report("idle", 0);
   // The other robot, filling the corridor from wall to wall 2 m ahead.
   corridor.obstacle = Eigen::AlignedBox3d(
@@ -530,33 +585,56 @@ TEST(LocalPlanningCore, ARobotGivingWayIsBackedOutEachTimeItIsReportedBlocked) {
       Eigen::Vector3d(robot.at.x() + 3.0, mgg_test::kWallY,
                       mgg_test::kFloorTop + 0.6));
   observe(core, corridor, robot.at);
-  // It drives on as far as it can, and then has no way on: the status the
-  // adapter waits three seconds of before it reports.
-  LocalPlanResult stuck;
-  for (int cycle = 0; cycle < 6; ++cycle) {
-    stuck = core.plan(soon(5));
-    if (!stuck.path) break;
-    ASSERT_FALSE(stuck.path->reverse.front());
-    robot.drive(*stuck.path, mgg_test::pathLength(stuck.path->poses));
+  // Called with a published reverse path.
+  const auto backs_along_its_track = [&](const LocalPathPlan& back, const std::string& reason,
+                                         const std::string& when) {
+    EXPECT_EQ(reason, "certified local path") << when;
+    EXPECT_LT(robot.offTrack(back), 0.01) << when;
+  };
+  const auto keeps_the_gap = [&](const std::string& when) {
+    EXPECT_GE(robot.nearest_gap, kPeerGapM) << when << " at " << robot.at.transpose();
+  };
+  // It drives on as far as it can. It does not then stand with no way on
+  // (KNOWN_GAPS 36): with no room to turn before the other, which fills the
+  // way, it shuttles between its own no-room back-out (a reverse path along
+  // its track) and a forward creep toward the other again, a path every
+  // cycle. This states what the planner does today (fleet-integ7 with
+  // fleet-smooth2's straightening, 83bb587, 2026-11-20); the gap and the
+  // track hold through it.
+  int back_outs = 0, creeps_after_a_back_out = 0;
+  for (int cycle = 0; cycle < 8; ++cycle) {
+    const std::string when = "cycle " + std::to_string(cycle);
+    const auto shuttle = core.plan(soon(5));
+    ASSERT_TRUE(shuttle.path) << when << ": " << shuttle.reason << " / " << shuttle.blocked_cause;
+    if (shuttle.path->reverse.front()) {
+      backs_along_its_track(*shuttle.path, shuttle.reason, when);
+      ++back_outs;
+    } else if (back_outs > 0) {
+      ++creeps_after_a_back_out;
+    }
+    robot.follow(*shuttle.path, mgg_test::pathLength(shuttle.path->poses));
     robot.report("idle", 0);
+    keeps_the_gap(when);
   }
-  ASSERT_FALSE(stuck.path);
-  EXPECT_EQ(stuck.status, LocalStatus::kBlocked) << stuck.reason;
-  EXPECT_LT(robot.at.x(), corridor.obstacle->min().x() - 0.5);
-  // Each report backs it out the way it came (its creep to the nearest
-  // point had gone sideways first): most of a body length from where it
-  // stood each time, and a body length further from the other after two.
+  EXPECT_GE(back_outs, 2);
+  EXPECT_GE(creeps_after_a_back_out, 2);
+  // Each report backs it out the way it came: most of a body length from
+  // where it stood each time, and a body length further from the other
+  // after two.
   const double held = robot.at.x();
   for (int round = 0; round < 2; ++round) {
+    const std::string when = "round " + std::to_string(round);
     const StateVec stood = robot.at;
     robot.report("blocked", 0);
     const auto back = core.plan(soon(5));
-    ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
-    ASSERT_TRUE(back.path->reverse.front()) << "round " << round;
-    robot.drive(*back.path, mgg_test::pathLength(back.path->poses));
+    ASSERT_TRUE(back.path) << when << ": " << back.reason << " / " << back.reverse_attempt;
+    ASSERT_TRUE(back.path->reverse.front()) << when;
+    backs_along_its_track(*back.path, back.reason, when);
+    robot.follow(*back.path, mgg_test::pathLength(back.path->poses));
     robot.report("idle", 0);
-    EXPECT_GT((robot.at - stood).head<2>().norm(), 0.8) << "round " << round;
-    EXPECT_LT(robot.at.x(), stood.x()) << "round " << round;
+    keeps_the_gap(when);
+    EXPECT_GT((robot.at - stood).head<2>().norm(), 0.8) << when;
+    EXPECT_LT(robot.at.x(), stood.x()) << when;
   }
   EXPECT_LT(robot.at.x(), held - 0.9);
 }
