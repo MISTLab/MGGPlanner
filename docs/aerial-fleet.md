@@ -24,6 +24,13 @@ the frontier tour's target, at most 20 m of it.
 A Navigate goal and Return Home are reached by the shortest way over the
 same flown graph, then the goal.
 
+None of a drone's guidance waits for a skeleton placement: the viewpoint is
+from its live window, the way back, a goal and home are over its own flown
+graph. Only a ground robot's routes are drawn over the skeleton. (A drone
+whose map product had stopped at the mapping worker's voxel budget lost its
+way home when the keyframe solution next moved on, and stood against a wall
+for 540 s: `fleet6-integ4-r1`, 2026-11-17; `ros2/KNOWN_GAPS.md` item 30.)
+
 The aerial local planner (`mgg_core/aerial_local_planner.h`) certifies the
 flight through known-free space. Round a path's first pose it excuses
 unknown voxels within 0.8 m, and the occupied voxels the body there already
@@ -35,6 +42,11 @@ used to fly as low as its body certified, 0.28 m over a parked Bunker on
 the way home and below 1.0 m above the floor for 26 s of that flight
 (`d4-after-r2`, 2026-11-15). A gap less than 0.9 m high over an obstacle
 (the body, 0.3 m, and the 0.6 m) is no longer a way through.
+It aims along its guidance route in order: at the last waypoint of the
+route's first run through its window, where the route first leaves it. The
+last waypoint in the window at all can be a later pass of the route behind
+a wall; aimed at that, the drone flew to the free cell nearest it and
+hovered 0.23 m from the wall, off its way home (`d4-ab-r1`, 2026-11-15).
 
 Each guidance tick logs a `drone_goal` event: `viewpoint`, `passed_view`,
 `roadmap` or `none`.
