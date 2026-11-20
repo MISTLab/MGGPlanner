@@ -68,7 +68,7 @@ class RollingVoxelMap : public MapInterface {
   std::optional<Eigen::AlignedBox3d> windowBounds() const override {
     return window();
   }
-  std::uint64_t revision() const override { return revision_; }
+  std::uint64_t revision() const { return revision_; }
   VoxelKey keyOf(const Eigen::Vector3d& p) const;
   Eigen::Vector3d centerOf(const VoxelKey& key) const;
 
@@ -106,12 +106,6 @@ class RollingVoxelMap : public MapInterface {
   VoxelStatus getStaticCellStatus(const Eigen::Vector3d& center, double height,
                                   bool stop_at_unknown_voxel, bool strict,
                                   const Eigen::AlignedBox2d& footprint) const override;
-  /// The revision of the scan that turned each counted voxel occupied. A
-  /// voxel scrolled out and back in, or reset, is stamped afresh when it
-  /// turns occupied again.
-  std::optional<std::uint64_t> occupiedSince(
-      const Eigen::Vector3d& center, double height,
-      const Eigen::AlignedBox2d& footprint) const override;
   VoxelStatus getPathStatus(const Eigen::Vector3d& start,
                             const Eigen::Vector3d& end,
                             const Eigen::Vector3d& box_size,
@@ -166,12 +160,9 @@ class RollingVoxelMap : public MapInterface {
   void clearAll();
   void clearCell(std::size_t slot);
   Eigen::AlignedBox3d windowAt(const VoxelKey& origin) const;
-  /// With `newest`, every occupied voxel that counts is visited, and the
-  /// newest of their occupied_since_ stamps is left there (0 if none).
   VoxelStatus box(const Eigen::Vector3d& center, const Eigen::Vector3d& size,
                   bool stop_at_unknown,
-                  const Eigen::AlignedBox2d* footprint = nullptr,
-                  std::uint64_t* newest = nullptr) const;
+                  const Eigen::AlignedBox2d* footprint = nullptr) const;
   template <class F>
   bool walk(const Eigen::Vector3d& a, const Eigen::Vector3d& b, F visit) const;
 
@@ -198,9 +189,6 @@ class RollingVoxelMap : public MapInterface {
   using ReturnBounds = std::array<std::uint8_t, 8>;
   std::vector<ReturnBounds> return_xy_;
   std::vector<ReturnBounds> scan_return_xy_;
-  /// The revision at which the voxel last turned occupied; meaningful only
-  /// while it is occupied.
-  std::vector<std::uint64_t> occupied_since_;
   /// Per-scan scratch: 0 untouched, 1 miss, 2 hit; reset after each scan.
   std::vector<std::uint8_t> scan_mark_;
   std::vector<std::pair<std::size_t, VoxelKey>> scan_touched_;

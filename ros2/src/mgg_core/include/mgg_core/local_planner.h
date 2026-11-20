@@ -226,9 +226,9 @@ class LocalPlanner {
                          LocalPlanProfile&);
   bool certify(LocalPathPlan&, const NoGoZones&);
   /// The segment lies on ground the robot has driven, nothing occupied
-  /// stands in the bare body's sweep along it, and nothing in the whole
-  /// physical body's sweep turned occupied (MapInterface::occupiedSince)
-  /// after the body last covered its cell (GroundLayer::bodySwept).
+  /// stands in the bare body's sweep along it, and nothing occupied stands
+  /// in the whole physical body's sweep but in cells where the body, when it
+  /// drove there, met what the map then held (GroundLayer::occupiedUnderBody).
   bool drivenEdgeClear(const StateVec& from, const StateVec& to) const;
   /// The body less a map cell each side: a cell straddling the outline of a
   /// body that stands or drove there is not something in its way.

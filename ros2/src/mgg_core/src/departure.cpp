@@ -81,6 +81,8 @@ bool entersBeyondStanding(const Eigen::Vector2d& cell_center,
   return false;
 }
 
+}  // namespace
+
 /// The XY bounds of `box`'s part of a map cell's square: the box's
 /// rectangle clipped to the square; a sliver where they only touch, and
 /// the whole square should they not meet at all.
@@ -127,7 +129,6 @@ Eigen::AlignedBox2d cellFootprint(const Eigen::Vector2d& cell_center,
   return footprint;
 }
 
-}  // namespace
 
 void KnownFreeBodyVolumes::add(const MapInterface& map, const OrientedBox& body) {
   if (!body.center.allFinite() || !body.size.allFinite() ||
@@ -322,8 +323,7 @@ VoxelStatus orientedBoxPathStatus(const MapInterface& map,
           unknown_above_center ? false : stop_at_unknown_voxel, false,
           footprint);
       if (status == VoxelStatus::kOccupied) {
-        if (occupied_excuse && (*occupied_excuse)(column, swept.size.z(), footprint))
-          continue;
+        if (occupied_excuse && (*occupied_excuse)(cell.center)) continue;
         return status;
       }
       if (status == VoxelStatus::kUnknown && !masked) unknown = true;

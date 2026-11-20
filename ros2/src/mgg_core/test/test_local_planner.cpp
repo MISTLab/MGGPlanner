@@ -1093,27 +1093,33 @@ TEST(LocalPlanner, ARobotParkedOnItsTrackSinceIsCheckedForTheWholeBody) {
   // centre at 1.65 puts the nose 0.15 m into the other robot, the body two
   // map cells short 5 cm clear of it: a Bunker going home drove into one
   // parked on its track (fleet6-integ7-r2, 2026-11-20).
+  const Eigen::AlignedBox3d other(Eigen::Vector3d(2.0, -1, 0), Eigen::Vector3d(2.8, 1, 1));
+  const auto drive = [](mgg_test::LocalScene& s, LocalPlanner& planner) {
+    for (int k = 0; k <= 78; ++k) {
+      const double x = -2 + 0.05 * k;
+      planner.recordPose({x, 0, .5, 0});
+      s.layer.markDriven({x, 0, .5}, 0, s.robot.getPlanningSize().head<2>());
+    }
+    s.cache.flushAll();
+  };
+  {
+    mgg_test::LocalScene s;
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+    drive(s, planner);
+    s.map.solids.push_back(other);
+    s.cache.flushAll();
+    ASSERT_TRUE(s.layer.drivenSegment({1.3, 0}, {1.65, 0}));
+    EXPECT_FALSE(planner.pathStillCertified(alongX(1.25, 1.65), 0));
+    // Its nose 5 cm short of it.
+    EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.45), 0));
+  }
+  // Had the map held it there while the body drove through it (the map's
+  // error, not something standing there), only the body two cells short is
+  // checked against it.
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
-  const auto size = s.robot.getPlanningSize().head<2>();
-  for (int k = 0; k <= 78; ++k) {
-    const double x = -2 + 0.05 * k;
-    planner.recordPose({x, 0, .5, 0});
-    s.layer.markDriven({x, 0, .5}, 0, size);
-  }
-  s.map.map_revision = 2;
-  s.map.solids.emplace_back(Eigen::Vector3d(2.0, -1, 0), Eigen::Vector3d(2.8, 1, 1));
-  s.map.solids_since = {2};
-  s.cache.flushAll();
-  ASSERT_TRUE(s.layer.drivenSegment({1.3, 0}, {1.65, 0}));
-  EXPECT_FALSE(planner.pathStillCertified(alongX(1.25, 1.65), 0));
-  // Its nose 5 cm short of it.
-  EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.45), 0));
-  // Had the map held it there before the body drove through (the map's
-  // error then, not something standing there), only the body two cells
-  // short is checked against it.
-  s.map.solids_since = {1};
-  s.cache.flushAll();
+  s.map.solids.push_back(other);
+  drive(s, planner);
   EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.65), 0));
 }
 
@@ -1167,11 +1173,14 @@ TEST(LocalPlanner, AForwardPathBehindTheRobotIsCertifiedForTheTurnNotForBackingO
 
 TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
   // A map cell straddling the outline of the body that drove through is not
-  // something now standing where the body was.
+  // something now standing where the body was: the rubble was in the map
+  // as the body drove through.
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-5, 0, .5);
+  s.map.solids.emplace_back(Eigen::Vector3d(2.0, 0.15, 0.1),
+                            Eigen::Vector3d(2.4, 0.35, 0.9));
   const auto size = s.robot.getPlanningSize().head<2>();
   for (double x = -5; x <= 4.0001; x += 0.05) {
     planner.recordPose({x, 0, .5, 0});
@@ -1179,8 +1188,6 @@ TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
   }
   in.pose = {4, 0, .5, 0};
   s.map.narrow = true;
-  s.map.solids.emplace_back(Eigen::Vector3d(2.0, 0.15, 0.1),
-                            Eigen::Vector3d(2.4, 0.35, 0.9));
   s.cache.flushAll();
   const auto result = planner.plan(in, {});
   ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause << " / "

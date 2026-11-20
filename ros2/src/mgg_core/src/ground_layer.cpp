@@ -70,7 +70,7 @@ Eigen::AlignedBox3d GroundLayer::dependency(int i, double z) const {
 void GroundLayer::reset(const Eigen::Vector3d& robot, double ground_z) {
   driven_.clear();  // A reset is a jump of the frame the memory is kept in.
   swept_.clear();
-  body_swept_.clear();
+  occupied_under_body_.clear();
   place(robot, ground_z, true);
 }
 void GroundLayer::recenter(const Eigen::Vector3d& robot, double ground_z) {
@@ -745,9 +745,9 @@ void GroundLayer::markDriven(const Eigen::Vector3d& at, double heading,
   // would touch, the ones it only clips included.
   mark(size / 2 + Eigen::Vector2d::Constant(resolution_),
        [&](const auto& key) { swept_.insert(key); });
-  // The cells the physical body meets, as the body sweeps test them
-  // (cellMeetsBox, closed), at the map's revision now: what the map held
-  // there before is not standing there.
+  // The cells where the physical body meets returns the map holds occupied
+  // (the column over the body's height, the body's part of the cell, as the
+  // body sweeps test cells): the map's error, the body stands there.
   OrientedBox body;
   body.center = at + robot_params_.physicalOffsetForHeading(heading);
   body.heading = heading;
@@ -756,12 +756,16 @@ void GroundLayer::markDriven(const Eigen::Vector3d& at, double heading,
       Eigen::Vector2d::Constant(body.size.head<2>().norm() / 2 + resolution_);
   const auto first = drivenKey(body.center.head<2>() - reach);
   const auto last = drivenKey(body.center.head<2>() + reach);
-  const std::uint64_t revision = map_.revision();
   for (long x = first.first; x <= last.first; ++x)
-    for (long y = first.second; y <= last.second; ++y)
-      if (cellMeetsBox(resolution_ * Eigen::Vector2d(x + 0.5, y + 0.5), resolution_, body,
-                       -1e-9))
-        body_swept_[{x, y}] = revision;
+    for (long y = first.second; y <= last.second; ++y) {
+      const Eigen::Vector2d cell = resolution_ * Eigen::Vector2d(x + 0.5, y + 0.5);
+      if (occupied_under_body_.count({x, y}) || !cellMeetsBox(cell, resolution_, body, -1e-9))
+        continue;
+      if (map_.getStaticCellStatus({cell.x(), cell.y(), body.center.z()}, body.size.z(), false,
+                                   false, cellFootprint(cell, resolution_, body)) ==
+          VoxelStatus::kOccupied)
+        occupied_under_body_.insert({x, y});
+    }
 }
 bool GroundLayer::driven(const Eigen::Vector2d& p) const {
   return p.allFinite() && driven_.count(drivenKey(p)) != 0;
@@ -769,10 +773,8 @@ bool GroundLayer::driven(const Eigen::Vector2d& p) const {
 bool GroundLayer::swept(const Eigen::Vector2d& p) const {
   return p.allFinite() && swept_.count(drivenKey(p)) != 0;
 }
-std::uint64_t GroundLayer::bodySwept(const Eigen::Vector2d& p) const {
-  if (!p.allFinite()) return 0;
-  const auto found = body_swept_.find(drivenKey(p));
-  return found == body_swept_.end() ? 0 : found->second;
+bool GroundLayer::occupiedUnderBody(const Eigen::Vector2d& p) const {
+  return p.allFinite() && occupied_under_body_.count(drivenKey(p)) != 0;
 }
 bool GroundLayer::drivenSegment(const Eigen::Vector2d& from, const Eigen::Vector2d& to) const {
   const int samples = std::max(1, static_cast<int>(std::ceil((to - from).norm() / resolution_)));

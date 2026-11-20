@@ -84,23 +84,6 @@ class LocalMap : public TerrainFixture {
       return mgg::VoxelStatus::kOccupied;
     return TerrainFixture::getBoxStatus(p, size, stop);
   }
-  /// The newest stamp of the solids in the column; whatever else is
-  /// occupied there, and a solid with no stamp, has been since revision 1.
-  std::optional<std::uint64_t> occupiedSince(const Eigen::Vector3d& center,
-                                             double height,
-                                             const Eigen::AlignedBox2d& footprint) const override {
-    if (getStaticCellStatus(center, height, false, false, footprint) !=
-        mgg::VoxelStatus::kOccupied)
-      return std::nullopt;
-    const Eigen::Vector3d half(0, 0, height / 2);
-    const Eigen::AlignedBox3d column(center - half, center + half);
-    std::uint64_t newest = 1;
-    for (std::size_t i = 0; i < solids.size(); ++i)
-      if (i < solids_since.size() && solids[i].intersects(column))
-        newest = std::max(newest, solids_since[i]);
-    return newest;
-  }
-  std::uint64_t revision() const override { return map_revision; }
   using TerrainFixture::getRayStatus;
   mgg::VoxelStatus getRayStatus(const Eigen::Vector3d& a,
                                 const Eigen::Vector3d& b, bool stop,
@@ -135,11 +118,6 @@ class LocalMap : public TerrainFixture {
   double band_unknown_beyond_y = 0;
   /// Occupied boxes.
   std::vector<Eigen::AlignedBox3d> solids;
-  /// The revision each solid turned occupied at, by index; 1 for those past
-  /// its end.
-  std::vector<std::uint64_t> solids_since;
-  /// What revision() reports, and so what GroundLayer::markDriven stamps.
-  std::uint64_t map_revision = 1;
   /// Unknown boxes of body volume; downward ground rays still see the floor.
   std::vector<Eigen::AlignedBox3d> unseen_volumes;
   /// An observed drop: the floor under it lies at kPitFloor, seen.
