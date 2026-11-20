@@ -5,6 +5,9 @@
 #ifndef MGG_CORE_TRAIL_ROUTE_H_
 #define MGG_CORE_TRAIL_ROUTE_H_
 
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -38,6 +41,32 @@ std::vector<Eigen::Vector3d> trailRoute(const std::vector<Trail>& trails,
                                         const Eigen::Vector3d& goal,
                                         const NoGoZones& zones, double step,
                                         double reach);
+
+/// The trails as one graph with trailRoute's links (no zones: its lengths
+/// compare robots, they are no route to drive), for route lengths from
+/// several places at once: which robot is nearest to a frontier.
+class TrailGraph {
+ public:
+  TrailGraph(const std::vector<Trail>& trails, double step);
+
+  /// The route length from `from` to every trail point, in `trails` order
+  /// (infinity: none): joined to the points on its level within 1.25 `step`,
+  /// else to the nearest one on its level within `reach`.
+  std::vector<double> lengthsFrom(const Eigen::Vector3d& from, double reach) const;
+
+  /// The route length to `goal` with `lengths` from lengthsFrom: to the
+  /// trail point on the goal's level nearest it within `reach`, as
+  /// trailRoute ends, then straight. Infinity when there is none.
+  double lengthTo(const std::vector<double>& lengths, const Eigen::Vector3d& goal,
+                  double reach) const;
+
+ private:
+  std::vector<std::size_t> within(const Eigen::Vector3d& at, double radius) const;
+  double cell_;
+  std::vector<Eigen::Vector3d> nodes_;
+  std::vector<std::vector<std::pair<std::size_t, double>>> links_;
+  std::unordered_map<std::int64_t, std::vector<std::size_t>> grid_;
+};
 
 }  // namespace mgg
 

@@ -153,4 +153,27 @@ TEST(TrailRoute, LeavesAZoneItStandsInOutwardOnly) {
   EXPECT_TRUE(zones.pathAdmissible(driven));
 }
 
+TEST(TrailGraph, MeasuresRoutesOverTheTrailsNotStraightLines) {
+  // One robot drove 20 m east and 20 m north; another, on a floor 4 m up,
+  // over the same ground in plan.
+  const Trail own = trail({{0, 0, 0}, {20, 0, 0}, {20, 20, 0}});
+  const Trail upper = trail({{0, 0, 4}, {20, 20, 4}});
+  const mgg::TrailGraph graph({own, upper}, kStep);
+  const auto from = graph.lengthsFrom(Point(0, 0, 0), kReach);
+  // To a frontier 8 m west of the trail's end: round the corner to the
+  // trail point nearest it, not across.
+  EXPECT_NEAR(graph.lengthTo(from, Point(12, 20, 0), 15), 48, 1e-6);
+  // Nothing on its level within reach of the goal: none.
+  EXPECT_TRUE(std::isinf(graph.lengthTo(from, Point(60, 60, 0), 15)));
+  // From a robot standing 3 m off the trail, joined at the nearest point.
+  const auto off = graph.lengthsFrom(Point(23, 10, 0), kReach);
+  EXPECT_NEAR(graph.lengthTo(off, Point(20, 0, 0), 15), 13, 1e-6);
+  // A point of unknown height is on every level.
+  const auto anywhere = graph.lengthsFrom(Point(20, 20, std::nan("")), kReach);
+  EXPECT_NEAR(graph.lengthTo(anywhere, Point(20, 20, 4), 15), 0, 1e-6);
+  // Beyond reach of every trail point: none.
+  const auto far = graph.lengthsFrom(Point(60, 60, 0), kReach);
+  EXPECT_TRUE(std::isinf(graph.lengthTo(far, Point(20, 0, 0), 15)));
+}
+
 }  // namespace

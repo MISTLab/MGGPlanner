@@ -1497,47 +1497,82 @@ TEST_F(PlannerCoverageSkeleton, ADroneSendsItsTrailWhichIsNotGroundToRouteOver) 
   EXPECT_NEAR(route[route.size() - 2].y, 1, 1e-6);
 }
 
+// Ownership: a frontier is the ground robot's that is nearest to it by route
+// over the fleet's trails. The other robot's trail: on along this one's to
+// the junction, then up the branch to (10, `to`).
+static std::vector<Eigen::Vector2d> upTheBranch(double to) {
+  std::vector<Eigen::Vector2d> trail{{0, 0}, {2, 0}, {4, 0}, {6, 0}, {8, 0}, {10, 0}};
+  for (double y = 2; y <= to + 1e-9; y += 2) trail.emplace_back(10, y);
+  return trail;
+}
+
 TEST_F(PlannerCoverageSkeleton, TwoRobotsAtAJunctionTakeDifferentBranches) {
   SkeletonRig rig;
   atJunction(rig, 2);
   std::vector<geometry_msgs::msg::Point> route;
-  // The other robot, beside this one, already heads up the nearer branch.
-  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{0, 0}, {4, 0}, {8, 0}}, {{9, 0}},
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, upTheBranch(4), {{10, 4}},
                                  {{kUp.x(), kUp.y()}});
   const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(target);
   EXPECT_NEAR((target->position - kDown).head<2>().norm(), 0, .5);
 }
 
-TEST_F(PlannerCoverageSkeleton, RobotsHoldingOneFrontierSettleItByDistanceThenId) {
+// fleet6-integ6-r1 (2026-11-19): 56 of the four followers' 96 targets were
+// frontiers another ground robot was nearer to by route; the followers drove
+// 40-160 m to them and saw 0-80 m2 first at most of them.
+TEST_F(PlannerCoverageSkeleton, AFrontierAnotherGroundRobotIsNearerToByRouteIsLeftToIt) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  std::vector<geometry_msgs::msg::Point> route;
+  // The other robot drove up from the start and along to (3, 8), 7 m short
+  // of the frontier up the nearer branch, and is heading away: it makes no
+  // claim, but that frontier is nearer to it by route (7 m against 8 m
+  // straight and 28 m over the trails from this robot).
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0,
+      {{0, 0}, {0, 2}, {0, 4}, {0, 6}, {0, 8}, {2, 8}, {3, 8}}, {{3, 8}}, {{-20, 8}});
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  EXPECT_NEAR((target->position - kDown).head<2>().norm(), 0, .5);
+}
+
+TEST_F(PlannerCoverageSkeleton, WithNoFrontierOfItsOwnARobotTakesTheOneItIsLeastFartherFrom) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  std::vector<geometry_msgs::msg::Point> route;
+  // One robot 1.5 m short of the frontier up the branch, another 5 m short
+  // of the one down the other: both are nearer to theirs than this robot.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, upTheBranch(6), {{10, 6.5}});
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{10, 0}, {10, -2}, {10, -4}}, {{10, -4}});
+  // It still takes one, never standing: down, where it is 4 m behind the
+  // other robot, not up, where it is 5.5 m behind.
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  EXPECT_NEAR((target->position - kDown).head<2>().norm(), 0, .5);
+}
+
+TEST_F(PlannerCoverageSkeleton, AHeldTargetIsDroppedOnceAnotherGroundRobotIsACellNearerToIt) {
   SkeletonRig rig;
   atJunction(rig, 3);
   std::vector<geometry_msgs::msg::Point> route;
-  const Eigen::Vector2d up(kUp.x(), kUp.y());
   const auto holdsUp = [&] {
     const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
     return target && (target->position - kUp).head<2>().norm() < .5;
   };
   ASSERT_TRUE(holdsUp());
-  // As near, within a cell: the lower id keeps it.
-  CoverageSkeletonTestPeer::peer(*rig.node, 5, 0, {}, {{9, 0}}, up);
+  // Another robot comes up the branch heading elsewhere: 1 m nearer to the
+  // frontier than this robot, within a cell, this one keeps it.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, upTheBranch(2), {{10, 3}}, {{10, 40}});
   EXPECT_TRUE(holdsUp());
-  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{9, 0}}, up);
+  // 6 m nearer: it is that robot's now, dropped unmarked.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, upTheBranch(6), {{10, 6}}, {{10, 40}});
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // Dropped unmarked: once the other robots are gone it is offered again.
+  // Unmarked, but up there it is now 2 m from that robot's trail, out of
+  // the band: the way on down the other branch comes first.
   CoverageSkeletonTestPeer::at(*rig.node, 106);
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
-  ASSERT_TRUE(holdsUp());
-  // A robot nearer by more than a cell keeps it, whatever its id.
-  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(2, 0, .3));
-  CoverageSkeletonTestPeer::peer(*rig.node, 5, 0, {}, {{10, 1.9}}, up);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  CoverageSkeletonTestPeer::at(*rig.node, 112);
-  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
-  ASSERT_TRUE(holdsUp());
-  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(10, 1.9, .3));
-  CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{2, 0}}, up);
-  EXPECT_TRUE(holdsUp());
+  const auto next = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(next);
+  EXPECT_NEAR((next->position - kDown).head<2>().norm(), 0, .5);
 }
 
 TEST_F(PlannerCoverageSkeleton, ATargetStalledBesideARobotIsReleasedAndHeldBackWhileItStays) {
@@ -1684,7 +1719,7 @@ TEST_F(PlannerCoverageSkeleton, WithEveryFrontierWithinSixMetresOfATrailATargetI
   CoverageSkeletonTestPeer::at(*rig.node, 100);
   // This robot drove 10 m along x. Another drove on up y to (10, 30) and is
   // heading for (10, 36). Three frontiers lie 3 to 5.4 m from one of the two
-  // trails, and one 3 m from where the other robot is heading.
+  // trails, and one 3 m from where the other robot is.
   const Eigen::Vector3d start(10, 0, .3);
   const Eigen::Vector3d own_side(12, -5, .4), behind(5, 4, .4), their_side(13, 10, .4),
       theirs(10, 33, .4);
@@ -1695,9 +1730,10 @@ TEST_F(PlannerCoverageSkeleton, WithEveryFrontierWithinSixMetresOfATrailATargetI
   for (double y = 2; y <= 28; y += 2) trail.emplace_back(10, y);
   CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, trail, {{10, 30}}, {{10, 36}});
   std::vector<geometry_msgs::msg::Point> route;
-  // The nearest first, then the next from where the robot then is; each is
-  // looked at on arrival and not offered again.
-  for (const auto& expected : {own_side, behind, their_side}) {
+  // Its own first, the nearest by route, then the next from where the
+  // robot then is; each is looked at on arrival and not offered again. The
+  // other robot's last: with none of its own a robot never stands.
+  for (const auto& expected : {own_side, behind, their_side, theirs}) {
     CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
     const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
     ASSERT_TRUE(target) << expected.transpose();
@@ -1705,13 +1741,12 @@ TEST_F(PlannerCoverageSkeleton, WithEveryFrontierWithinSixMetresOfATrailATargetI
     CoverageSkeletonTestPeer::moveCurrent(*rig.node, target->position);
     EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   }
-  // What is left is the other robot's: none is offered, and the count says why.
+  // None is left: each was looked at.
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   const auto refused = CoverageSkeletonTestPeer::refused(*rig.node);
   ASSERT_TRUE(refused);
-  EXPECT_EQ(refused->claimed, 1);
-  EXPECT_EQ(refused->looked, 3);
+  EXPECT_EQ(refused->looked, 4);
 }
 
 TEST_F(PlannerCoverageSkeleton, AFrontierInTheBandComesBeforeANearerOneOutsideIt) {
@@ -1883,27 +1918,25 @@ TEST_F(PlannerCoverageSkeleton, ARobotSendsTheWaysOnAnotherGroundRobotIsNearerTo
   // They go out with the snapshot.
   EXPECT_TRUE(CoverageSkeletonTestPeer::sent(rig.node).contains("frontiers"));
   // The follower has come up to 6 m behind the leader: the ways on behind
-  // the leader (x < 7) are sent too, the nearest to the follower first; never
-  // the hole beside the trail, which is no way on.
+  // the leader are sent too, those whose nearest trail point (x <= 6; the
+  // one at x = 7 is as near to x = 6 as to 8, and joins at 6) is nearer to
+  // the follower by route, the nearest to it first; never the hole beside
+  // the trail, which is no way on.
   CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{4, 0}});
   shared = CoverageSkeletonTestPeer::shared(*rig.node);
-  ASSERT_EQ(shared.size(), 12u);
+  ASSERT_EQ(shared.size(), 13u);
   EXPECT_NEAR((shared[0].head<2>() - Eigen::Vector2d(4, 8)).norm(), 0, 1e-6);
-  EXPECT_NEAR((shared[11] - passed).head<2>().norm(), 0, 1e-6);
+  EXPECT_NEAR((shared[12] - passed).head<2>().norm(), 0, 1e-6);
   for (const auto& point : shared) {
     EXPECT_NEAR(point.y(), 8, 1e-6);
-    EXPECT_LT(point.x(), 7);
+    EXPECT_LE(point.x(), 7);
   }
-  // A third robot beside the ways on ahead (x > 8.5) makes eighteen that
-  // are not the leader's: it sends the sixteen nearest to the others.
+  // A third robot beside the ways on ahead makes every one another's: it
+  // sends the sixteen nearest to the others, not the branch passed 40 m back.
   CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {}, {{14, 14}});
   shared = CoverageSkeletonTestPeer::shared(*rig.node);
   ASSERT_EQ(shared.size(), 16u);
-  for (const auto& point : shared) {
-    EXPECT_GT((point - passed).norm(), 1);
-    EXPECT_GT((point.head<2>() - Eigen::Vector2d(-4, 8)).norm(), .5);
-    EXPECT_TRUE(point.x() < 7 || point.x() > 8.5) << point.x();
-  }
+  for (const auto& point : shared) EXPECT_GT((point - passed).norm(), 1);
 }
 
 TEST_F(PlannerCoverageSkeleton, AFollowerTakesTheWayOnAnotherRobotLeftOpen) {

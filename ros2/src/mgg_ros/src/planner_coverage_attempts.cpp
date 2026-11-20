@@ -355,13 +355,57 @@ std::vector<PlannerNode::PeerIntent> PlannerNode::peerIntents() const {
   return intents;
 }
 
-bool PlannerNode::keepsTargetFrom(const PeerIntent& peer) const {
-  const auto at = coveragePosition();
-  if (!at || !coverage_target_position_) return false;
-  const double own = (coverage_target_position_->head<2>() - *at).norm();
-  const double theirs = (peer.heading - peer.at).norm();
-  return std::abs(own - theirs) <= mgg::CoverageGrid::kCellSizeM
-      ? static_cast<int>(planning_params_.robot_id) < peer.robot : own < theirs;
+std::vector<mgg::Trail> PlannerNode::groundTrails() const {
+  constexpr double kUnknown = std::numeric_limits<double>::quiet_NaN();
+  std::vector<mgg::Trail> trails(1);
+  const bool own_heights = coverage_visited_z_.size() == coverage_visited_.size();
+  for (std::size_t i = 0; i < coverage_visited_.size(); ++i)
+    trails.front().emplace_back(coverage_visited_[i].x(), coverage_visited_[i].y(),
+                                own_heights ? coverage_visited_z_[i] : kUnknown);
+  if (!coverage_attempts_ || !coverage_) return trails;
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+        coverage_->revision().deployment_frame) continue;
+    // A drone's trail (robot type 3) is not ground a robot can drive.
+    if (peer.snapshot.value("robot_type", 0u) == 3u) continue;
+    const auto trail = peer.snapshot.find("trail");
+    if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
+    const auto heights = peer.snapshot.find("trail_z");
+    const bool known = heights != peer.snapshot.end() && heights->is_array() &&
+        heights->size() == trail->size();
+    trails.emplace_back();
+    for (std::size_t i = 0; i < trail->size(); ++i) {
+      const auto point = pointFrom((*trail)[i]);
+      if (point)
+        trails.back().emplace_back(point->x(), point->y(),
+            known && (*heights)[i].is_number() ? (*heights)[i].get<double>() : kUnknown);
+    }
+  }
+  return trails;
+}
+
+PlannerNode::FleetRoutes PlannerNode::fleetRoutes(const Eigen::Vector3d& here) const {
+  FleetRoutes fleet{mgg::TrailGraph(groundTrails(), kVisitedStepM), here, {}, {}};
+  fleet.own = fleet.graph.lengthsFrom(here, kTrailReachM);
+  for (const auto& peer : peerIntents()) {
+    if (!peer.ground) continue;
+    // A peer's height is not sent: it is on every level.
+    const Eigen::Vector3d at(peer.at.x(), peer.at.y(), std::numeric_limits<double>::quiet_NaN());
+    fleet.others.emplace_back(peer.at, fleet.graph.lengthsFrom(at, kTrailReachM));
+  }
+  return fleet;
+}
+
+std::pair<double, double> PlannerNode::routesTo(const FleetRoutes& fleet,
+                                                const Eigen::Vector3d& at) const {
+  const auto route = [&](const std::vector<double>& lengths, const Eigen::Vector2d& from) {
+    const double over = fleet.graph.lengthTo(lengths, at, kFrontierReachM);
+    return std::isfinite(over) ? over : (at.head<2>() - from).norm();
+  };
+  double theirs = std::numeric_limits<double>::infinity();
+  for (const auto& [position, lengths] : fleet.others)
+    theirs = std::min(theirs, route(lengths, position));
+  return {route(fleet.own, fleet.here.head<2>()), theirs};
 }
 
 std::vector<Eigen::Vector2d> PlannerNode::peerPoints(bool driven) const {
@@ -508,25 +552,21 @@ std::vector<Eigen::Vector3d> PlannerNode::sharedFrontiers() const {
   if (!active) return shared;
   const Eigen::Vector3d here = active->deployment_from_component *
       active->component_from_navigation * current_state_.head<3>();
-  // Only the ways on that another ground robot is nearer to than this one:
-  // what it has left behind. The ways on round it are the ones it is about
-  // to take itself; sent, they drew the other robots to where it was, 75 m
-  // of route away, to find them taken or seen, and the branches it had
-  // passed were never sent (t3h3-r1 and -r2, 2026-11-15: 30 of the two
-  // followers' 55 targets, 2 reached).
+  // Only the ways on that are another ground robot's (Ownership): what this
+  // one has left behind. The ways on that are its own it is about to take
+  // itself; sent, they drew the other robots to where it was, 75 m of route
+  // away, to find them taken or seen, and the branches it had passed were
+  // never sent (t3h3-r1 and -r2, 2026-11-15: 30 of the two followers' 55
+  // targets, 2 reached).
   const auto peers = peerIntents();
+  if (std::none_of(peers.begin(), peers.end(), [](const auto& peer) { return peer.ground; }))
+    return shared;
+  const auto fleet = fleetRoutes(here);
   std::vector<std::pair<double, Eigen::Vector3d>> left;
   for (const auto& frontier : openFrontiers(here)) {
     if (!frontier.band) continue;
-    double nearest = (frontier.surface - here).head<2>().norm();
-    bool another = false;
-    for (const auto& peer : peers) {
-      const double gap = (peer.at - frontier.surface.head<2>()).norm();
-      if (!peer.ground || gap >= nearest) continue;
-      nearest = gap;
-      another = true;
-    }
-    if (another) left.emplace_back(nearest, frontier.surface);
+    const auto [mine, theirs] = routesTo(fleet, frontier.surface);
+    if (theirs < mine) left.emplace_back(theirs, frontier.surface);
   }
   // Those nearest to the robots that may take them first.
   std::stable_sort(left.begin(), left.end(),
@@ -604,39 +644,15 @@ bool PlannerNode::coverageTrailRoute(const Eigen::Vector3d& goal,
   const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
   const Eigen::Vector3d robot = current_state_.head<3>();
   const double robot_height = (deployment_from_navigation * robot).z();
-  constexpr double kUnknown = std::numeric_limits<double>::quiet_NaN();
   // Every robot's trail in the navigation frame, where the no-go zones are.
   // A point without a height is placed at the robot's and keeps none.
-  const auto placed = [&](const Eigen::Vector2d& point, double height) {
-    Eigen::Vector3d at = navigation_from_deployment * Eigen::Vector3d(
-        point.x(), point.y(), std::isfinite(height) ? height : robot_height);
-    if (!std::isfinite(height)) at.z() = kUnknown;
-    return at;
-  };
-  std::vector<mgg::Trail> trails(1);
-  const bool own_heights = coverage_visited_z_.size() == coverage_visited_.size();
-  for (std::size_t i = 0; i < coverage_visited_.size(); ++i)
-    trails.front().push_back(placed(coverage_visited_[i],
-                                    own_heights ? coverage_visited_z_[i] : kUnknown));
-  if (coverage_attempts_)
-    for (const auto& [source, peer] : coverage_attempts_->peers) {
-      if (peer.snapshot.value("deployment_frame", std::string{}) !=
-          coverage_->revision().deployment_frame) continue;
-      // A drone's trail (robot type 3) is not ground a robot can drive.
-      if (peer.snapshot.value("robot_type", 0u) == 3u) continue;
-      const auto trail = peer.snapshot.find("trail");
-      if (trail == peer.snapshot.end() || !trail->is_array() || trail->size() > kTrailPoints) continue;
-      const auto heights = peer.snapshot.find("trail_z");
-      const bool known = heights != peer.snapshot.end() && heights->is_array() &&
-          heights->size() == trail->size();
-      trails.emplace_back();
-      for (std::size_t i = 0; i < trail->size(); ++i) {
-        const auto& point = (*trail)[i];
-        if (point.is_array() && point.size() == 2 && point[0].is_number() && point[1].is_number() &&
-            std::isfinite(point[0].get<double>()) && std::isfinite(point[1].get<double>()))
-          trails.back().push_back(placed({point[0].get<double>(), point[1].get<double>()},
-              known && (*heights)[i].is_number() ? (*heights)[i].get<double>() : kUnknown));
-      }
+  auto trails = groundTrails();
+  for (auto& trail : trails)
+    for (auto& point : trail) {
+      const bool known = std::isfinite(point.z());
+      point = navigation_from_deployment *
+          Eigen::Vector3d(point.x(), point.y(), known ? point.z() : robot_height);
+      if (!known) point.z() = std::numeric_limits<double>::quiet_NaN();
     }
   // No goal means home: where this robot's own trail begins.
   if (!goal.allFinite() && trails.front().empty()) return false;
