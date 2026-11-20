@@ -263,7 +263,12 @@ TEST(LocalPlanningCore, ABlockedReportSendsTheRobotBackTheWayItCame) {
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   EXPECT_EQ(back.path->kind, LocalPathKind::kStart);
   EXPECT_TRUE(back.path->reverse.front());
-  EXPECT_LT(back.path->poses.back().x(), held.x() - 1.0);
+  // Back the way it came, to the planner's refuge: more than a body length
+  // (1.0 m) from where it stood. Measured as the rule measures it, not along
+  // x: a first path 0.8 degrees off the corridor's axis put the track sample
+  // the rule takes 1.00001 m away, 0.9999 m of it along x.
+  EXPECT_LT(back.path->poses.back().x(), held.x());
+  EXPECT_GT((back.path->poses.back().head<2>() - held).norm(), 1.0);
   // The way back did not move it either: the next path leads on, and an
   // operator's route is not held away from where the robot did not move.
   robot.report("executing", back.path->sequence_id);
