@@ -364,6 +364,9 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         if (heldBack(surface)) { ++refused.held_back; return; }
         if (inTroubleSpot(surface)) { ++refused.closed; return; }
         const auto [mine, nearest_other] = routes(surface);
+        // Following another robot's trail is not standing: then only a way
+        // on of its own. Given the robot ahead's, it was drawn to that robot.
+        if (coverage_following_ && (!band || mine > nearest_other)) return;
         const double cost = (band ? 0 : kOutOfBand) +
             (mine <= nearest_other ? mine : kOthers + mine - nearest_other);
         if (cost >= best) return;
@@ -375,11 +378,8 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         coverage_target_shared_ = shared;
         coverage_target_margin_ = mine - nearest_other;
       };
-      for (const auto& frontier : openFrontiers(current_deployment, &refused)) {
-        // Following another robot's trail is not standing: then only a way on.
-        if (!frontier.band && coverage_following_) continue;
+      for (const auto& frontier : openFrontiers(current_deployment, &refused))
         take(frontier.cell, frontier.surface, frontier.band, frontier.trail_gap, false);
-      }
       const double grade = std::tan(std::clamp(planning_params_.max_inclination, 0.0, M_PI / 4));
       const auto driven = peerPoints(true);
       for (const auto& surface : peerFrontiers()) {
