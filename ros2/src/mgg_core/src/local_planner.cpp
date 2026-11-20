@@ -269,8 +269,25 @@ bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to) con
   body.heading = std::atan2(step.y(), step.x());
   body.size = bareBody();
   const Eigen::Vector3d offset = robot_.physicalOffsetForHeading(body.heading);
-  return orientedBoxPathStatus(map_, from.head<3>() + offset, to.head<3>() + offset,
-                               body, false, nullptr) != VoxelStatus::kOccupied;
+  const Eigen::Vector3d a = from.head<3>() + offset, b = to.head<3>() + offset;
+  if (orientedBoxPathStatus(map_, a, b, body, false, nullptr) == VoxelStatus::kOccupied)
+    return false;
+  // And the whole body against everything that turned occupied after the
+  // body last covered its cell: a robot parked on the track since, or one
+  // the robot gives way to. The body two cells short certified a nose 0.175
+  // m into a robot it gave way to (2026-11-20). What the map held there
+  // before the body drove through is the map's error, the outline above.
+  body.size = robot_.physicalSize();
+  const OccupiedCellExcuse before_the_body =
+      [this](const Eigen::Vector3d& column, double height,
+             const Eigen::AlignedBox2d& footprint) {
+        const auto since = map_.occupiedSince(column, height, footprint);
+        const std::uint64_t swept = layer_.bodySwept(column.head<2>());
+        return since && swept != 0 && swept >= *since;
+      };
+  return orientedBoxPathStatus(map_, a, b, body, false, nullptr, false, std::nullopt,
+                               nullptr, false, nullptr, &before_the_body) !=
+         VoxelStatus::kOccupied;
 }
 Eigen::Vector3d LocalPlanner::bareBody() const {
   Eigen::Vector3d body = robot_.physicalSize();

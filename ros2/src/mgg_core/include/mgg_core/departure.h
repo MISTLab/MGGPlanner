@@ -94,6 +94,11 @@ bool pointInBox(const Eigen::Vector2d& point, const OrientedBox& box);
 /// it (StandingStart::coversCell) may hold unknown volume at any height;
 /// occupied still blocks there. Every other cell, including the part of the
 /// body reaching past the disk, is checked as the other arguments say.
+/// With `occupied_excuse`, an occupied column (outside a standing start's
+/// disk) is passed over where it returns true for that column (the centre,
+/// height and footprint getStaticCellStatus was asked about).
+using OccupiedCellExcuse = std::function<bool(
+    const Eigen::Vector3d& column, double height, const Eigen::AlignedBox2d& footprint)>;
 VoxelStatus orientedBoxPathStatus(const MapInterface& map,
                                   const Eigen::Vector3d& start,
                                   const Eigen::Vector3d& end,
@@ -104,7 +109,8 @@ VoxelStatus orientedBoxPathStatus(const MapInterface& map,
                                   std::optional<double> unknown_above_center = std::nullopt,
                                   const KnownFreeBodyVolumes* known_free = nullptr,
                                   bool standing_unknown_only = false,
-                                  const StandingStart* unknown_body_disk = nullptr);
+                                  const StandingStart* unknown_body_disk = nullptr,
+                                  const OccupiedCellExcuse* occupied_excuse = nullptr);
 
 /// Aerial sweep from the physical root. The ordinary sweep permits unknown
 /// volume only inside the original root body. On occupied-sweep failure a
