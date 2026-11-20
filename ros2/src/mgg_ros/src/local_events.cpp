@@ -88,7 +88,8 @@ nlohmann::json localPlanProfilePayload(const LocalPlanProfile& p) {
           {"counts", {{"lattice_vertices", p.lattice_vertices},
                       {"lattice_edges", p.lattice_edges},
                       {"certification_calls", p.certification_calls},
-                      {"certification_poses", p.certification_poses}}}};
+                      {"certification_poses", p.certification_poses},
+                      {"certification_leaps", p.certification_leaps}}}};
 }
 
 nlohmann::json localPlanPayload(const LocalPlanResult& result,
