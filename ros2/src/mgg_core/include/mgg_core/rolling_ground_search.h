@@ -21,6 +21,10 @@ struct GroundGridSearchOptions {
   /// Cells farther than this from the root are not nudged.
   double nudge_radius_m = std::numeric_limits<double>::infinity();
   std::size_t max_settled = 3000;
+  /// Metres a route is charged per radian it turns: from the root's heading
+  /// (root[3]) to its first step, and at every cell where it changes
+  /// direction. 0 costs length only.
+  double turn_cost_m_per_rad = 0;
   std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max();
 };
@@ -29,6 +33,8 @@ struct GroundGridNode {
   double distance = std::numeric_limits<double>::infinity();
   int parent = -1;
   bool settled = false;
+  /// The direction it was reached in; the root's is its heading.
+  double heading = 0;
 };
 struct GroundGridSearchResult {
   // Root is 0; grid IDs are row-major. Unavailable/unsettled cells are not routes.
@@ -46,6 +52,9 @@ struct GroundGridSearchResult {
 /// the first. GroundLayer
 /// owns persistent surface evidence; this class stores no second validity or
 /// projection cache. The map/layer must remain unchanged during search.
+/// A step's turn (turn_cost_m_per_rad) is measured from the direction its
+/// cell was reached in, fixed when that cell settles: the search is not
+/// exact over headings, a cell reached straight keeps that way.
 class GroundGridSearch {
  public:
   using Options = GroundGridSearchOptions;
