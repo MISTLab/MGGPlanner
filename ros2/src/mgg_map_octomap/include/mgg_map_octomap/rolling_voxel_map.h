@@ -25,6 +25,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -51,11 +54,29 @@ class RollingVoxelMap : public MapInterface {
   /// resolution, or a window too large to allocate densely.
   explicit RollingVoxelMap(const RollingWindowParams& params);
 
+  /// Another robot's body as reported: a vertical cylinder of `radius`
+  /// round `at`, from `bottom` up, in this map's frame.
+  struct PeerBody {
+    Eigen::Vector2d at = Eigen::Vector2d::Zero();
+    double radius = 0;
+    double bottom = -std::numeric_limits<double>::infinity();
+  };
   /// Recentres on `robot`, then integrates rays from `origin` to each point.
   /// A ray passing over the measured surface in an occupied voxel leaves it.
+  /// Returns that fell inside another robot's reported body (`peers`) are
+  /// kept while it stands there and forgotten once it has moved more than a
+  /// body length away: an occupied voxel such a return hit is held for the
+  /// body where it then stood, and turns unknown once no reported body is
+  /// within its diameter of there. A ray passing over a body's top never
+  /// clears it, and a robot that stood behind four others in a hangar kept
+  /// their faces as walls across its way for two minutes after they had
+  /// gone (fleet6-integ9-r1, 2026-11-20).
   MapChange insertScan(const std::vector<Eigen::Vector3d>& points,
                        const Eigen::Vector3d& origin,
-                       const Eigen::Vector3d& robot);
+                       const Eigen::Vector3d& robot,
+                       const std::vector<PeerBody>& peers = {});
+  /// Occupied voxels held for a reported body (insertScan).
+  std::size_t peerHeldCount() const { return peer_held_.size(); }
   /// Scrolls the window to centre on `robot` (in z only with
   /// follow_vertical). The first call places the window.
   MapChange recenter(const Eigen::Vector3d& robot);
@@ -191,7 +212,13 @@ class RollingVoxelMap : public MapInterface {
   std::vector<ReturnBounds> scan_return_xy_;
   /// Per-scan scratch: 0 untouched, 1 miss, 2 hit; reset after each scan.
   std::vector<std::uint8_t> scan_mark_;
+  /// Per-scan scratch: which returns hit the voxel, kByPeer (inside a
+  /// reported body) and/or kByOther; reset after each scan.
+  std::vector<std::uint8_t> scan_hit_by_;
   std::vector<std::pair<std::size_t, VoxelKey>> scan_touched_;
+  /// Occupied voxels only returns inside a reported body hold: the body as
+  /// it stood then, by voxel key.
+  std::map<std::tuple<std::int32_t, std::int32_t, std::int32_t>, PeerBody> peer_held_;
 };
 
 }  // namespace mgg

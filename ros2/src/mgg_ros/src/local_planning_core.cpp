@@ -201,9 +201,19 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
   points.reserve(scan.points.size());
   for (const auto& p : scan.points)
     if (p.allFinite()) points.push_back(p);
+  // The other robots where they are reported, in this map's frame; left out
+  // where their frame does not resolve.
+  std::vector<RollingVoxelMap::PeerBody> peers;
+  std::string unplaced;
+  const auto T = peer_bodies_.empty() ? std::nullopt : resolve(peer_bodies_frame_, unplaced);
+  if (T)
+    for (const auto& at : peer_bodies_) {
+      const Eigen::Vector3d placed = *T * at;
+      peers.push_back({placed.head<2>(), kPeerBodyRadiusM, placed.z() - kPeerBodyBelowM});
+    }
   {
     ProfileScope timed(profile_grid_ ? &callback_profile_.scan_insertion : nullptr);
-    merge(change, map_.insertScan(points, scan.origin, anchor.head<3>()));
+    merge(change, map_.insertScan(points, scan.origin, anchor.head<3>(), peers));
   }
   if (!aerial_) layer_.recenter(anchor.head<3>(), floorUnder(anchor));
   afterChange(change);
@@ -504,6 +514,12 @@ void LocalPlanningCore::setSharedBlocked(const std::vector<Eigen::Vector3d>& spo
   if (!moved) return;
   std::string failed;
   withdrawAgainstZones(zonesInOdom(failed), failed);
+}
+
+void LocalPlanningCore::setPeerBodies(const std::vector<Eigen::Vector3d>& positions,
+                                      const std::string& frame_id) {
+  peer_bodies_ = positions;
+  peer_bodies_frame_ = frame_id;
 }
 
 std::vector<Eigen::Vector3d> LocalPlanningCore::blockedSpots() const {

@@ -217,6 +217,7 @@ Bundle load(const fs::path& manifest_path, const fs::path& params_path) {
       {prefix + "tf_static", "tf2_msgs/msg/TFMessage"},
       {prefix + "mgg/global_guidance", "mgg_msgs/msg/GlobalGuidance"},
       {prefix + "mgg/no_go_zones", "geometry_msgs/msg/PoseArray"},
+      {prefix + "mgg/local_planner/peer_positions", "geometry_msgs/msg/PoseArray"},
       {prefix + "mgg/local_planner/local_path_feedback", "mgg_msgs/msg/LocalPathFeedback"}};
   bool scans = false, odometry = false;
   for (const auto& file : bags) {
@@ -507,7 +508,16 @@ struct Replay {
       ++ignored_guidance;
     }
   }
-  void applyMessage(const Zones& m, const std::string&) {
+  void applyMessage(const Zones& m, const std::string& topic) {
+    if (topic.size() >= 15 && topic.compare(topic.size() - 15, 15, "/peer_positions") == 0) {
+      std::vector<Eigen::Vector3d> positions;
+      for (const auto& p : m.poses)
+        if (std::isfinite(p.position.x) && std::isfinite(p.position.y) &&
+            std::isfinite(p.position.z))
+          positions.emplace_back(p.position.x, p.position.y, p.position.z);
+      core->setPeerBodies(positions, m.header.frame_id);
+      return;
+    }
     std::vector<Eigen::Vector2d> centres;
     for (const auto& p : m.poses) {
       if (!std::isfinite(p.position.x) || !std::isfinite(p.position.y)) {

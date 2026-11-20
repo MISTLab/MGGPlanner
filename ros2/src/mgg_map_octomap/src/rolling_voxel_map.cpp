@@ -87,6 +87,7 @@ RollingVoxelMap::RollingVoxelMap(const RollingWindowParams& params)
   return_xy_.assign(count, kNoReturns);
   scan_return_xy_.assign(count, kNoReturns);
   scan_mark_.assign(count, 0);
+  scan_hit_by_.assign(count, 0);
 }
 
 // ------------------------------------------------------------ geometry
@@ -188,6 +189,7 @@ void RollingVoxelMap::clearAll() {
   std::fill(surface_max_z_.begin(), surface_max_z_.end(),
             -std::numeric_limits<double>::infinity());
   std::fill(return_xy_.begin(), return_xy_.end(), kNoReturns);
+  peer_held_.clear();
 }
 
 // ------------------------------------------------------------ mutation
@@ -281,10 +283,18 @@ void RollingVoxelMap::resetMap() {
 
 MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points,
                                       const Eigen::Vector3d& origin,
-                                      const Eigen::Vector3d& robot) {
+                                      const Eigen::Vector3d& robot,
+                                      const std::vector<PeerBody>& peers) {
   MapChange change = recenter(robot);
   if (!placed_ || !origin.allFinite()) return change;
   enum : std::uint8_t { kUntouched = 0, kMissed = 1, kHit = 2 };
+  enum : std::uint8_t { kByPeer = 1, kByOther = 2 };
+  // The reported body a return lies in, if any.
+  const auto bodyAt = [&](const Eigen::Vector3d& p) -> const PeerBody* {
+    for (const auto& peer : peers)
+      if (p.z() >= peer.bottom && (p.head<2>() - peer.at).norm() <= peer.radius) return &peer;
+    return nullptr;
+  };
   const std::array<std::int64_t, 3> ring_origin{
       positiveMod(origin_.x, dims_[0]), positiveMod(origin_.y, dims_[1]),
       positiveMod(origin_.z, dims_[2])};
@@ -344,6 +354,7 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     VoxelKey k;
     if (hit && cellOf(end, k)) {
       mark(k.x, k.y, k.z, kHit, end.z());
+      scan_hit_by_[slot(k.x, k.y, k.z)] |= bodyAt(end) ? kByPeer : kByOther;
       // Rounded outward, so the bounds never cut into a return.
       const double step = resolution_ / kReturnSteps;
       const auto bound = [&](double offset, bool up) {
@@ -365,9 +376,20 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
   // Each touched voxel is updated once; a hit anywhere in the scan wins.
   using Block = std::array<std::int64_t, 3>;
   std::map<Block, Eigen::AlignedBox3d> changed;
+  const auto note = [&](const VoxelKey& key) {
+    const Eigen::Vector3d lo =
+        resolution_ * Eigen::Vector3d(double(key.x), double(key.y), double(key.z));
+    const Eigen::AlignedBox3d cell(lo, lo + Eigen::Vector3d::Constant(resolution_));
+    const Block block{floorDiv(key.x, kChangeBlock), floorDiv(key.y, kChangeBlock),
+                      floorDiv(key.z, kChangeBlock)};
+    auto [it, inserted] = changed.emplace(block, cell);
+    if (!inserted) it->second.extend(cell);
+  };
   for (const auto& [s, key] : scan_touched_) {
     const std::uint8_t what = scan_mark_[s];
     scan_mark_[s] = kUntouched;
+    const std::uint8_t by = scan_hit_by_[s];
+    scan_hit_by_[s] = 0;
     float value = status_[s] == VoxelStatus::kUnknown ? 0.0f : log_odds_[s];
     value = std::clamp(value + (what == kHit ? kLogHit : kLogMiss),
                        kLogClampMin, kLogClampMax);
@@ -377,6 +399,20 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     log_odds_[s] = value;
     const VoxelStatus now =
         value >= kLogOccupied ? VoxelStatus::kOccupied : VoxelStatus::kFree;
+    // Held for a body while a return inside a reported body is among those
+    // that made it what it is (its height above all): a floor cell a body's
+    // bumper raised too.
+    const std::tuple<std::int32_t, std::int32_t, std::int32_t> held{key.x, key.y, key.z};
+    if (now != VoxelStatus::kOccupied) {
+      peer_held_.erase(held);
+    } else if (by & kByPeer) {
+      const Eigen::Vector2d centre =
+          resolution_ * Eigen::Vector2d(double(key.x) + 0.5, double(key.y) + 0.5);
+      const PeerBody* body = nullptr;
+      for (const auto& peer : peers)
+        if (!body || (centre - peer.at).norm() < (centre - body->at).norm()) body = &peer;
+      if (body) peer_held_[held] = *body;
+    }
     double surface = surface_max_z_[s];
     if (now != VoxelStatus::kOccupied)
       surface = -std::numeric_limits<double>::infinity();
@@ -393,13 +429,28 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     return_xy_[s] = returns;
     if (now == status_[s] && !changed_surface) continue;
     status_[s] = now;
-    const Eigen::Vector3d lo =
-        resolution_ * Eigen::Vector3d(double(key.x), double(key.y), double(key.z));
-    const Eigen::AlignedBox3d cell(lo, lo + Eigen::Vector3d::Constant(resolution_));
-    const Block block{floorDiv(key.x, kChangeBlock), floorDiv(key.y, kChangeBlock),
-                      floorDiv(key.z, kChangeBlock)};
-    auto [it, inserted] = changed.emplace(block, cell);
-    if (!inserted) it->second.extend(cell);
+    note(key);
+  }
+  // A body no longer reported within its diameter of where it stood has
+  // moved on: what it held is unknown again, for the next scans to see.
+  for (auto it = peer_held_.begin(); it != peer_held_.end();) {
+    const auto& [x, y, z] = it->first;
+    const PeerBody& was = it->second;
+    if (inWindow(x, y, z) &&
+        std::any_of(peers.begin(), peers.end(), [&](const PeerBody& peer) {
+          return (peer.at - was.at).norm() <= 2 * was.radius;
+        })) {
+      ++it;
+      continue;
+    }
+    if (inWindow(x, y, z)) {
+      const std::size_t s = slot(x, y, z);
+      if (status_[s] == VoxelStatus::kOccupied) {
+        clearCell(s);
+        note(VoxelKey{x, y, z});
+      }
+    }
+    it = peer_held_.erase(it);
   }
   scan_touched_.clear();
   if (!changed.empty()) {

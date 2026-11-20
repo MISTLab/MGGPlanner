@@ -125,6 +125,7 @@ class LocalPlannerNode : public rclcpp::Node {
   // which sends them to the other robots; theirs come back.
   rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr blocked_pub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr shared_blocked_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr peer_positions_sub_;
   std::size_t blocked_published_ = 0;
   rclcpp::Service<SetMode>::SharedPtr set_mode_srv_;
   rclcpp::TimerBase::SharedPtr timer_;

@@ -175,6 +175,20 @@ class LocalPlanningCore {
   /// A call replaces the set.
   void setSharedBlocked(const std::vector<Eigen::Vector3d>& spots,
                         const std::string& frame_id = {});
+  /// Where the other robots are, as reported (base positions, x, y, z in
+  /// `frame_id`): the returns inside their bodies are kept while they stand
+  /// there and forgotten once they have moved more than a body length away
+  /// (RollingVoxelMap::insertScan). A call replaces the set; the reporter
+  /// sends only fresh positions.
+  void setPeerBodies(const std::vector<Eigen::Vector3d>& positions,
+                     const std::string& frame_id = {});
+  /// A reported body: within this of its reported position, the other
+  /// robots' footprints (a Bunker's half-diagonal, 0.64 m) and their
+  /// reported positions' error (0.47 m in a SubT contact, 2026-11-20).
+  static constexpr double kPeerBodyRadiusM = 1.1;
+  /// And from this below its reported (base) height up: its floor's returns
+  /// are not its body's.
+  static constexpr double kPeerBodyBelowM = 0.1;
   /// This robot's own blocked spots, odometry frame: x, y and the seconds
   /// each is still kept away from.
   std::vector<Eigen::Vector3d> blockedSpots() const;
@@ -347,6 +361,8 @@ class LocalPlanningCore {
   };
   std::vector<SharedBlocked> shared_blocked_;
   std::string shared_blocked_frame_;
+  std::vector<Eigen::Vector3d> peer_bodies_;
+  std::string peer_bodies_frame_;
 
   std::map<std::uint64_t, Retained> retained_;
   std::uint64_t next_sequence_ = 1;

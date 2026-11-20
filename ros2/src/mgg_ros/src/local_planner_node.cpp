@@ -88,6 +88,18 @@ LocalPlannerNode::LocalPlannerNode(const rclcpp::NodeOptions& options)
       [this](geometry_msgs::msg::PoseArray::ConstSharedPtr msg) {
         onSharedBlocked(*msg);
       });
+  // The other robots' reported positions (SwarmDeck's peer coordination, 5 Hz).
+  peer_positions_sub_ = create_subscription<geometry_msgs::msg::PoseArray>(
+      "peer_positions", rclcpp::QoS(5),
+      [this](geometry_msgs::msg::PoseArray::ConstSharedPtr msg) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<Eigen::Vector3d> positions;
+        for (const auto& pose : msg->poses)
+          if (std::isfinite(pose.position.x) && std::isfinite(pose.position.y) &&
+              std::isfinite(pose.position.z))
+            positions.emplace_back(pose.position.x, pose.position.y, pose.position.z);
+        core_.setPeerBodies(positions, msg->header.frame_id);
+      });
   set_mode_srv_ = create_service<SetMode>(
       "set_mode", [this](const std::shared_ptr<SetMode::Request> request,
                          std::shared_ptr<SetMode::Response> response) {

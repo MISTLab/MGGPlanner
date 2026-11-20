@@ -88,6 +88,46 @@ TEST(RollingVoxelMap, RepeatedHitsStillAccumulateConfidence) {
   EXPECT_EQ(map.getVoxelStatus(obstacle), VoxelStatus::kFree);
 }
 
+// fleet6-integ9-r1 (2026-11-20): standing at the back of the hangar, robot_4
+// kept the faces of the robots that had stood before it as walls 0.35 m high
+// across its way for two minutes after they had gone: rays passing over a
+// face's top return never clear it.
+TEST(RollingVoxelMap, AReportedBodyIsKeptWhileItStandsAndForgottenOnceItHasMovedOn) {
+  const Eigen::Vector3d sensor(0.1, 0.1, 0.7);
+  // Another robot's face 1.4 m ahead, its top return 0.21 m up, and floor
+  // seen beyond it, every ray to it passing over the face.
+  std::vector<Eigen::Vector3d> face, floor;
+  for (double y = -0.3; y <= 0.301; y += 0.05)
+    for (double z = 0.05; z <= 0.211; z += 0.04) face.emplace_back(1.5, y, z);
+  for (double x = 2.5; x <= 6.001; x += 0.1)
+    for (double y = -1; y <= 1.001; y += 0.1) floor.emplace_back(x, y, 0);
+  std::vector<Eigen::Vector3d> both = face;
+  both.insert(both.end(), floor.begin(), floor.end());
+  const Eigen::Vector3d face_voxel(1.5, 0.05, 0.21);
+  using Body = RollingVoxelMap::PeerBody;
+  const std::vector<Body> standing{{Eigen::Vector2d(2.0, 0), 1.1, 0.05}};
+  const std::vector<Body> gone{{Eigen::Vector2d(6.0, 0), 1.1, 0.05}};
+  for (const bool reported : {true, false}) {
+    SCOPED_TRACE(reported);
+    RollingVoxelMap map(RollingWindowParams{});
+    const auto bodies = [&](const std::vector<Body>& b) {
+      return reported ? b : std::vector<Body>{};
+    };
+    for (int i = 0; i < 5; ++i) map.insertScan(both, sensor, sensor, bodies(standing));
+    ASSERT_EQ(map.getVoxelStatus(face_voxel), VoxelStatus::kOccupied);
+    EXPECT_EQ(map.peerHeldCount() > 0, reported);
+    // Still there, unseen for a while: still an obstacle.
+    for (int i = 0; i < 10; ++i) map.insertScan(floor, sensor, sensor, bodies(standing));
+    EXPECT_EQ(map.getVoxelStatus(face_voxel), VoxelStatus::kOccupied);
+    // Gone 4 m on: reported, its face is forgotten and the next rays clear
+    // it; unreported, it stays a wall.
+    for (int i = 0; i < 3; ++i) map.insertScan(floor, sensor, sensor, bodies(gone));
+    EXPECT_EQ(map.getVoxelStatus(face_voxel),
+              reported ? VoxelStatus::kFree : VoxelStatus::kOccupied);
+    EXPECT_EQ(map.peerHeldCount(), 0u);
+  }
+}
+
 TEST(RollingVoxelMap, RollAndForget) {
   RollingVoxelMap map(RollingWindowParams{});
   const Eigen::Vector3d wall(-6.9, 0.1, 1.1);
