@@ -639,6 +639,48 @@ TEST(LocalPlanningCore, ARobotGivingWayKeepsThePeerGapAndBacksOnlyAlongItsTrack)
   EXPECT_LT(robot.at.x(), held - 0.9);
 }
 
+TEST(LocalPlanningCore, ARobotParkedOnItsTrackSinceIsNotDrivenInto) {
+  // Sent back over its own track, where another robot has parked across
+  // the corridor since it drove there, no pose it is sent to puts its body
+  // into the other's (fleet6-integ7-r2: a Bunker going home drove into one
+  // parked on its track, 2026-11-20).
+  // With the body two map cells short, fleet-integ8 sends it to a pose
+  // 0.17 m into the other (2026-11-20).
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  ASSERT_TRUE(
+      core.setMode(follow("s1", "r1", drivingPoint(6.1, 0.1))).accepted);
+  const auto out = core.plan(soon(5));
+  ASSERT_TRUE(out.path) << out.reason;
+  robot.follow(*out.path, 4.0);
+  robot.report("idle", 0);
+  // The other robot, from wall to wall, its face 1.15 m behind the tail.
+  const double tail = robot.at.x() - 0.5;
+  corridor.obstacle = Eigen::AlignedBox3d(
+      Eigen::Vector3d(tail - 2.15, -mgg_test::kWallY, mgg_test::kFloorTop),
+      Eigen::Vector3d(tail - 1.15, mgg_test::kWallY, mgg_test::kFloorTop + 0.6));
+  observe(core, corridor, robot.at);
+  ASSERT_TRUE(
+      core.setMode(follow("s2", "r2", drivingPoint(-3.9, 0.1))).accepted);
+  const Eigen::Vector3d body = core.params().robot.physicalSize();
+  const auto gap = [&](const StateVec& pose) {
+    const double reach = body.x() / 2 * std::abs(std::cos(pose[3])) +
+                         body.y() / 2 * std::abs(std::sin(pose[3]));
+    return pose.x() - reach - corridor.obstacle->max().x();
+  };
+  for (int cycle = 0; cycle < 6; ++cycle) {
+    const auto result = core.plan(soon(5));
+    if (!result.path) continue;
+    for (const auto& pose : result.path->poses)
+      EXPECT_GE(gap(pose), 0.0) << "cycle " << cycle << " pose " << pose.transpose();
+    robot.follow(*result.path, mgg_test::pathLength(result.path->poses));
+    robot.report("idle", 0);
+  }
+}
+
 TEST(LocalPlanningCore, NoGoZonesBlockPath) {
   mgg_test::Corridor corridor;
   const StateVec base = basePose(0.1, 0.1);
