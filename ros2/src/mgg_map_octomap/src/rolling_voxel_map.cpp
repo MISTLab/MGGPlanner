@@ -86,6 +86,7 @@ RollingVoxelMap::RollingVoxelMap(const RollingWindowParams& params)
   scan_surface_max_z_.assign(count, -std::numeric_limits<double>::infinity());
   return_xy_.assign(count, kNoReturns);
   scan_return_xy_.assign(count, kNoReturns);
+  occupied_since_.assign(count, 0);
   scan_mark_.assign(count, 0);
 }
 
@@ -392,6 +393,9 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     surface_max_z_[s] = surface;
     return_xy_[s] = returns;
     if (now == status_[s] && !changed_surface) continue;
+    // A turn to occupied changes the map: this scan's revision is the next.
+    if (now == VoxelStatus::kOccupied && status_[s] != VoxelStatus::kOccupied)
+      occupied_since_[s] = revision_ + 1;
     status_[s] = now;
     const Eigen::Vector3d lo =
         resolution_ * Eigen::Vector3d(double(key.x), double(key.y), double(key.z));
@@ -482,7 +486,9 @@ VoxelStatus RollingVoxelMap::getGroundRayStatus(
 VoxelStatus RollingVoxelMap::box(const Eigen::Vector3d& c,
                                  const Eigen::Vector3d& s,
                                  bool stop_at_unknown,
-                                 const Eigen::AlignedBox2d* footprint) const {
+                                 const Eigen::AlignedBox2d* footprint,
+                                 std::uint64_t* newest) const {
+  if (newest) *newest = 0;
   if (!c.allFinite() || !s.allFinite() || (s.array() < 0).any())
     return VoxelStatus::kUnknown;
   VoxelIndex first, last;
@@ -514,6 +520,7 @@ VoxelStatus RollingVoxelMap::box(const Eigen::Vector3d& c,
            y0 + step * (r[2] - 1) <= footprint->max().y() &&
            y0 + step * (r[3] + 1) >= footprint->min().y();
   };
+  bool occupied = false;
   for (auto x = first.x; x <= last.x; ++x)
     for (auto y = first.y; y <= last.y; ++y) {
       planningCheckpoint();
@@ -525,11 +532,14 @@ VoxelStatus RollingVoxelMap::box(const Eigen::Vector3d& c,
           const double surface = surface_max_z_[slot(x, y, z)];
           if (std::isfinite(surface) && surface < bottom) continue;
           if (footprint && !returns_meet(x, y, z)) continue;
-          return st;
+          if (!newest) return st;
+          occupied = true;
+          *newest = std::max(*newest, occupied_since_[slot(x, y, z)]);
         }
         if (st == VoxelStatus::kUnknown) saw_unknown = true;
       }
     }
+  if (occupied) return VoxelStatus::kOccupied;
   return stop_at_unknown && saw_unknown ? VoxelStatus::kUnknown
                                         : VoxelStatus::kFree;
 }
@@ -545,6 +555,16 @@ VoxelStatus RollingVoxelMap::getStaticCellStatus(
     const Eigen::AlignedBox2d& footprint) const {
   return box(c, Eigen::Vector3d(0.0, 0.0, height), stop_at_unknown || strict,
              &footprint);
+}
+
+std::optional<std::uint64_t> RollingVoxelMap::occupiedSince(
+    const Eigen::Vector3d& c, double height,
+    const Eigen::AlignedBox2d& footprint) const {
+  std::uint64_t newest = 0;
+  if (box(c, Eigen::Vector3d(0.0, 0.0, height), false, &footprint, &newest) !=
+      VoxelStatus::kOccupied)
+    return std::nullopt;
+  return newest;
 }
 
 VoxelStatus RollingVoxelMap::getPathStatus(const Eigen::Vector3d& a,

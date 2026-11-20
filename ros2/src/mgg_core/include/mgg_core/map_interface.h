@@ -208,6 +208,20 @@ class MapInterface {
     return strict ? getStaticStrictBoxStatus(center, size)
                   : getStaticBoxStatus(center, size, stop_at_unknown);
   }
+  /// The newest map revision at which a voxel getStaticCellStatus(center,
+  /// height, false, false, footprint) counts as occupied turned occupied;
+  /// none when none counts, or when the backend keeps no such record (then
+  /// nothing is known to predate anything).
+  virtual std::optional<std::uint64_t> occupiedSince(
+      const Eigen::Vector3d& center, double height,
+      const Eigen::AlignedBox2d& footprint) const {
+    (void)center, (void)height, (void)footprint;
+    return std::nullopt;
+  }
+  /// Changes with every change of the map's occupancy, and only grows; the
+  /// stamps occupiedSince reports are revisions. 0 for a backend that
+  /// keeps none.
+  virtual std::uint64_t revision() const { return 0; }
 
   /// Whether the map has received enough data to be queried meaningfully.
   virtual bool getStatus() const = 0;

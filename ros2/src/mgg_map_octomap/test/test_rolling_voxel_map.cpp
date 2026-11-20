@@ -109,6 +109,30 @@ TEST(RollingVoxelMap, RollAndForget) {
   EXPECT_EQ(map.getVoxelStatus(wall), VoxelStatus::kUnknown);
 }
 
+TEST(RollingVoxelMap, OccupiedSinceTheScanThatTurnedItOccupied) {
+  RollingVoxelMap map(RollingWindowParams{});
+  const Eigen::Vector3d wall(1.1, .1, 1.1), beyond(3.1, .1, 1.1);
+  const Eigen::AlignedBox2d cell(Eigen::Vector2d(1.0, 0.0), Eigen::Vector2d(1.2, 0.2));
+  const auto since = [&] { return map.occupiedSince(wall, 0.1, cell).value_or(0); };
+  map.insertScan({beyond}, kRobot, kRobot);
+  EXPECT_EQ(since(), 0u);
+  map.insertScan({wall}, kRobot, kRobot);
+  const auto turned = map.revision();
+  EXPECT_EQ(since(), turned);
+  // Hit again while the map changes elsewhere: occupied since then still.
+  map.insertScan({wall, Eigen::Vector3d(0.1, 2.1, 1.1)}, kRobot, kRobot);
+  EXPECT_GT(map.revision(), turned);
+  EXPECT_EQ(since(), turned);
+  // Scrolled out and back in, it is forgotten; seen again, it has been
+  // occupied since the scan that saw it again.
+  map.recenter({10.1, .1, 1.1});
+  map.recenter(kRobot);
+  EXPECT_EQ(since(), 0u);
+  map.insertScan({wall}, kRobot, kRobot);
+  EXPECT_EQ(since(), map.revision());
+  EXPECT_GT(since(), turned);
+}
+
 TEST(RollingVoxelMap, EnteringSlabAndInclusiveBounds) {
   RollingVoxelMap map(RollingWindowParams{});
   map.recenter(kRobot);
