@@ -1587,6 +1587,32 @@ TEST(LocalPlanningCoreAerial, HeadsForAGoalBeyondTheWindowAlongItsGuidance) {
   EXPECT_LT(result.path->commit_length_m, 2.5);
 }
 
+TEST(LocalPlanningCoreAerial, AimsWhereItsRouteFirstLeavesTheWindowNotAtALaterPassOfIt) {
+  // Two lanes either side of a partition that ends 12 m on, beyond the
+  // window. The route runs out along the drone's lane, round the end and
+  // back along the other lane: its last waypoint in the window is abreast
+  // of the drone, behind the partition. Aimed at that, the drone flew
+  // backward along its own lane to the cell nearest it.
+  DroneTunnel tunnel;
+  tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-30, -0.2, -0.1), Eigen::Vector3d(12, 0.2, 3.1)});
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 1.3, 1.5, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  auto request = follow("s", "r", Eigen::Vector3d(-20, -1.3, 1.5));
+  for (double x = 1; x <= 14; x += 1) request.route.emplace_back(x, 1.3, 1.5);
+  for (double x = 14; x >= -20; x -= 1) request.route.emplace_back(x, -1.3, 1.5);
+  ASSERT_TRUE(core.setMode(request).accepted);
+  const auto result = core.plan(soon());
+  ASSERT_TRUE(result.path) << result.reason;
+  // Forward along its own lane toward where the route leaves the window
+  // (aimed at the later pass it flew 4.4 m backward).
+  EXPECT_GT(result.path->poses.back().x(), 3.0);
+  for (const auto& p : result.path->poses) EXPECT_GT(p.y(), 0.5) << p.transpose();
+}
+
 TEST(LocalPlanningCoreAerial, ACommitmentEndingAtTheGoalIsTheFinalPath) {
   DroneTunnel tunnel;
   tunnel.scene.solids.pop_back();

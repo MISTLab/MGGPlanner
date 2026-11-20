@@ -4,6 +4,7 @@
 #include "mgg_ros/planner_node.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <tuple>
 
@@ -112,6 +113,7 @@ bool PlannerNode::explorationEndpointProgress(const Eigen::Vector3d& endpoint) c
 bool PlannerNode::answerDronePlanRequest(
     const std::shared_ptr<mgg_msgs::srv::PlannerSrv::Request>& request,
     std::shared_ptr<mgg_msgs::srv::PlannerSrv::Response>& response) {
+  const auto started = std::chrono::steady_clock::now();
   response->session_id = request->session_id;
   response->request_id = request->request_id;
   response->goal_id = 0;
@@ -265,7 +267,10 @@ bool PlannerNode::answerDronePlanRequest(
         {"views", {open_views, snapshot.viewpoints.size()}},
         {"passed_views", drone_passed_.size()}, {"flown_nodes", drone_flown_.nodes().size()},
         {"pose", {current_state_.x(), current_state_.y(), current_state_.z()}},
-        {"stamp", stamp.seconds()}};
+        {"stamp", stamp.seconds()},
+        // Wall time of this answer so far: the drone's planning cycle.
+        {"answer_ms", std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count()}};
     if (!best_path_.empty()) {
       const Eigen::Vector3d goal = !answer.goal && coverage_mode
           ? way_back.back() : Eigen::Vector3d(best_path_.back().head<3>());

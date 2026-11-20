@@ -256,12 +256,13 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     if (ahead + 1 < way.size() &&
         (root.head<3>() - way[ahead]).dot(way[ahead + 1] - way[ahead]) > 0)
       ++ahead;
-    for (auto p = way.rbegin(); p != way.rend() - ahead; ++p)
-      if (p->allFinite() && inside(room, *p) &&
-          (*p - root.head<3>()).norm() > in.goal_tolerance_m) {
-        aim = *p;
-        break;
-      }
+    // The last waypoint of the route's first run through the window: where
+    // it first leaves. (The last one in the window at all may be a later
+    // pass of the route, the far side of a wall: the drone flew to the
+    // free cell nearest it and hovered there, 0.23 m from the wall and off
+    // its way home: SubT, 2026-11-15.)
+    for (size_t i = ahead; i < way.size() && way[i].allFinite() && inside(room, way[i]); ++i)
+      if ((way[i] - root.head<3>()).norm() > in.goal_tolerance_m) aim = way[i];
     // A drone's guidance is a sparse skeleton, often the goal alone: where
     // none of it ahead is in the window, aim where the way to it leaves.
     std::vector<Eigen::Vector3d> legs{root.head<3>()};

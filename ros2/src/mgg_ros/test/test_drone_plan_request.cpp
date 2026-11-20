@@ -48,6 +48,26 @@ struct DroneCoverageTestPeer {
     ASSERT_TRUE(node.guidance_.setMode(mode));
     node.guidanceTick();
   }
+  static void objectiveGuidance(PlannerNode& node, const std::string& session,
+                                const Eigen::Vector3d& goal) {
+    mgg_msgs::srv::SetLocalPlannerMode::Request mode;
+    mode.session_id = session;
+    mode.request_id = "home";
+    mode.mode = mode.FOLLOW_ROUTE;
+    mode.frame_id = node.world_frame_;
+    mode.goal.x = goal.x(); mode.goal.y = goal.y(); mode.goal.z = goal.z();
+    ASSERT_TRUE(node.guidance_.setMode(mode));
+    node.guidanceTick();
+  }
+  /// The keyframe solution moves on while the map product stays as it was
+  /// (the mapping service stopped building it): no skeleton placement.
+  static bool solutionMovesPastTheMapProduct(PlannerNode& node) {
+    auto& source = static_cast<AerialHomeTrajectorySource&>(*node.keyframe_source_);
+    ++(*source.value.solution_identity)[0];
+    node.coverage_skeleton_read_at_.reset();
+    node.refreshCoverageSkeleton();
+    return !node.coverageSkeletonReady();
+  }
   static bool admitted(PlannerNode& node, const mgg::StateVec& endpoint) {
     return node.selector_driver_->explorationEndpointAdmissible(endpoint, node.now());
   }
@@ -914,6 +934,56 @@ TEST_F(DronePlanRequest, AerialNavigateHomeRetracesTheFlownTrail) {
   EXPECT_NEAR(over.x,-8,.1);
   EXPECT_NEAR(over.y,-1,.1);
   EXPECT_NEAR(response->path.back().position.z,1.2,1e-9);
+}
+
+TEST_F(DronePlanRequest, TheWayHomeOverTheFlownTrailIsGuidanceWithoutASkeletonPlacement) {
+  // The drone's map product stopped at its voxel budget 20 s before Return
+  // Home; 58 s into the flight the keyframe solution moved on, the skeleton
+  // had no placement any more, and the guidance route was withheld: the
+  // local planner aimed straight at the pad, 235 m off through rock, and
+  // the drone stood against a wall for 540 s (SubT fleet, 2026-11-17).
+  using namespace std::chrono_literals;
+  auto node=droneNode(true);
+  MolaFloorProduct product(-10,2,-2,2,{}, {},1,0,false,
+      [](int,int){return std::vector<int>{6};});
+  auto provider=product.serve();
+  auto authority=product.request();
+  authority.coverage_revision=mgg::CoverageRevision{"deployment:test",authority.epoch,7,0,3,1};
+  provider->requestSnapshot(authority);
+  for(int i=0;i<400&&!provider->coverageEvidence();++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(provider->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node,std::move(provider));
+  PlannerNodeTestPeer::serveMap(*node,authority.component_id,authority.epoch);
+  observeRoom(*node);
+  std::vector<Eigen::Vector3d> flown{{-8,-1,0},{-8,-1,1.2}};
+  for(double y=-.5;y<=1.5;y+=.5) flown.emplace_back(-8,y,kPose.z());
+  for(double x=-7.5;x<kPose.x();x+=.5) flown.emplace_back(x,1.5,kPose.z());
+  flown.emplace_back(kPose.x(),1.5,kPose.z());
+  flown.push_back(kPose.head<3>());
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node,authority,flown,true));
+  pose(*node);
+  ASSERT_TRUE(DroneCoverageTestPeer::solutionMovesPastTheMapProduct(*node));
+  auto listener = std::make_shared<rclcpp::Node>("drone_home_guidance_listener");
+  std::optional<mgg_msgs::msg::GlobalGuidance> got;
+  auto sub = listener->create_subscription<mgg_msgs::msg::GlobalGuidance>(
+      "global_guidance", rclcpp::QoS(1).reliable().transient_local(),
+      [&](mgg_msgs::msg::GlobalGuidance::ConstSharedPtr msg) { got = *msg; });
+  DroneCoverageTestPeer::objectiveGuidance(*node, "home", {-8, -1, 1.2});
+  const auto until = std::chrono::steady_clock::now() + 500ms;
+  while (std::chrono::steady_clock::now() < until && !got) {
+    rclcpp::spin_some(listener);
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_TRUE(got);
+  ASSERT_EQ(got->kind, got->TARGET) << got->reason;
+  // Round the corner it flew, to the hover over the pad.
+  bool corner=false;
+  for (const auto& point : got->route) corner |= std::hypot(point.x+8,point.y-1.5)<1.0;
+  EXPECT_TRUE(corner);
+  EXPECT_NEAR(got->route.back().x,-8,1e-6);
+  EXPECT_NEAR(got->route.back().y,-1,1e-6);
+  EXPECT_NEAR(got->route.back().z,1.2,1e-6);
 }
 
 TEST_F(DronePlanRequest, AerialNavigateHomeCutsTheLoopsOfItsTrail) {

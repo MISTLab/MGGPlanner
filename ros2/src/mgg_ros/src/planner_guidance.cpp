@@ -250,10 +250,18 @@ void PlannerNode::guidanceTick() {
       }
       // Apply the objective route's authority fence to discovery-only targets
       // and completion too: a pinned snapshot may have expired while scoring.
+      // Only a ground robot's routes are drawn over the skeleton. A drone's
+      // are its selector's viewpoint, from its live window, or a way over
+      // its own flown trail (back to a viewpoint, to a goal, home): placed by
+      // no skeleton, and onObjectiveRequest does not hold them up either.
+      // Held up here, a drone whose map product had stopped lost its way
+      // home the moment the keyframe solution moved on, aimed straight at
+      // the pad and stood against a wall for 540 s (SubT fleet, 2026-11-17).
       mgg::planningCheckpoint();
       if ((mola_map_ && (!mola_map_->authorityValid() ||
                         mola_map_->activeGeneration() != map_generation)) ||
-          (coverage_ && ((!route.empty() && !coverageSkeletonReady()) ||
+          (coverage_ && ((!route.empty() && objectiveRouteIsGuidance() &&
+                          !coverageSkeletonReady()) ||
                          (complete && !coverageComplete())))) {
         route.clear();
         complete = false;
