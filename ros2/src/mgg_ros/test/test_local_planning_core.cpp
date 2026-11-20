@@ -681,6 +681,41 @@ TEST(LocalPlanningCore, ARobotParkedOnItsTrackSinceIsNotDrivenInto) {
   }
 }
 
+TEST(LocalPlanningCore, ItsWayBackThroughAPassageItDroveOutOfSightOfStaysOpen) {
+  // A passage 2 cm narrower than the body, which its map has it driving
+  // through with its outline 1 cm into each wall (the map's error: drift,
+  // rounding). The robot drives on 10 m, out of its map's window, and is
+  // sent back: the walls, seen again, are the same walls its body met.
+  mgg_test::Corridor corridor;
+  corridor.solids.emplace_back(Eigen::Vector3d(2, 0.41, mgg_test::kFloorTop),
+                               Eigen::Vector3d(4, mgg_test::kWallY, 2.1));
+  corridor.solids.emplace_back(Eigen::Vector3d(2, -mgg_test::kWallY, mgg_test::kFloorTop),
+                               Eigen::Vector3d(4, -0.17, 2.1));
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.12)};
+  observe(core, corridor, robot.at);
+  for (double x = 0.1; x <= 14.1 + 1e-9; x += 0.1) {
+    robot.at = basePose(x, 0.12);
+    robot.track.push_back(robot.at.head<2>());
+    observe(core, corridor, robot.at, 1);
+  }
+  observe(core, corridor, robot.at);
+  ASSERT_TRUE(
+      core.setMode(follow("s1", "r1", drivingPoint(-3.9, 0.12))).accepted);
+  std::string why;
+  for (int cycle = 0; cycle < 16 && robot.at.x() > 1.5; ++cycle) {
+    const auto result = core.plan(soon(5));
+    if (!result.path) {
+      why = result.reason + " / " + result.blocked_cause;
+      continue;
+    }
+    robot.follow(*result.path, mgg_test::pathLength(result.path->poses));
+    robot.report("idle", 0);
+  }
+  EXPECT_LT(robot.at.x(), 1.5) << why;
+}
+
 TEST(LocalPlanningCore, NoGoZonesBlockPath) {
   mgg_test::Corridor corridor;
   const StateVec base = basePose(0.1, 0.1);
