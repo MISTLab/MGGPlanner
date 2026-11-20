@@ -71,6 +71,7 @@ void GroundLayer::reset(const Eigen::Vector3d& robot, double ground_z) {
   driven_.clear();  // A reset is a jump of the frame the memory is kept in.
   swept_.clear();
   occupied_under_body_.clear();
+  body_recorded_at_ = Eigen::Vector4d::Constant(std::nan(""));
   place(robot, ground_z, true);
 }
 void GroundLayer::recenter(const Eigen::Vector3d& robot, double ground_z) {
@@ -747,7 +748,12 @@ void GroundLayer::markDriven(const Eigen::Vector3d& at, double heading,
        [&](const auto& key) { swept_.insert(key); });
   // The cells where the physical body meets returns the map holds occupied
   // (the column over the body's height, the body's part of the cell, as the
-  // body sweeps test cells): the map's error, the body stands there.
+  // body sweeps test cells): the map's error, the body stands there. Read
+  // once per pose: unchanged odometry does no map work (and what turns
+  // occupied under a body standing still is refused, not excused).
+  const Eigen::Vector4d pose(at.x(), at.y(), at.z(), heading);
+  if (pose == body_recorded_at_) return;
+  body_recorded_at_ = pose;
   OrientedBox body;
   body.center = at + robot_params_.physicalOffsetForHeading(heading);
   body.heading = heading;

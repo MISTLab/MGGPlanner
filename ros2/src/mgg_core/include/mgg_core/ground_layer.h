@@ -187,6 +187,8 @@ class GroundLayer {
   std::map<std::pair<long, long>, double> driven_;
   std::set<std::pair<long, long>> swept_;
   std::set<std::pair<long, long>> occupied_under_body_;
+  // The pose (x, y, z, heading) occupied_under_body_ was last read at.
+  Eigen::Vector4d body_recorded_at_ = Eigen::Vector4d::Constant(std::nan(""));
   std::pair<long, long> drivenKey(const Eigen::Vector2d& p) const {
     return {std::lround(std::floor(p.x() / resolution_)),
             std::lround(std::floor(p.y() / resolution_))};
