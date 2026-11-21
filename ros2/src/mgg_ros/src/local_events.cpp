@@ -95,10 +95,12 @@ nlohmann::json localPlanProfilePayload(const LocalPlanProfile& p) {
 nlohmann::json localPlanPayload(const LocalPlanResult& result,
                                 const std::string& session_id,
                                 const std::string& request_id,
-                                std::uint64_t map_revision) {
+                                std::uint64_t map_revision,
+                                double input_callbacks_ms) {
   nlohmann::json j = {{"session_id", session_id},
                       {"request_id", request_id},
                       {"duration_ms", std::max(0.0, result.cycle_ms)},
+                      {"input_callbacks_ms", std::max(0.0, input_callbacks_ms)},
                       {"map_revision", map_revision},
                       {"checks_complete", result.checks_complete},
                       {"reason", result.reason}};

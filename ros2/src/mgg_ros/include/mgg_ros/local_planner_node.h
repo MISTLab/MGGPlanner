@@ -17,11 +17,14 @@
 // Native events (C4a, mgg_ros/local_events.h), logged through RCLCPP_INFO
 // for the namespace's robot: local_request per accepted set_mode,
 // local_plan per planning cycle of a session in EXPLORE or FOLLOW_ROUTE,
-// local_status when status, reason, session or request changes.
+// local_status when status, reason, session or request changes. local_plan
+// carries input_callbacks_ms: the wall time the node's thread spent in input
+// callbacks since the previous cycle, the plans they ran excluded.
 
 #ifndef MGG_ROS_LOCAL_PLANNER_NODE_H_
 #define MGG_ROS_LOCAL_PLANNER_NODE_H_
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -81,7 +84,16 @@ class LocalPlannerNode : public rclcpp::Node {
   void integrateCloud(const sensor_msgs::msg::PointCloud2& msg,
                       const sensor_msgs::msg::Image* depth = nullptr);
   LocalPlanningParams loadParameters();
+  /// A planning cycle; it stops the input timer of a callback it runs in.
   void runPlan();
+  void planAndPublish(double input_callbacks_ms);
+  /// Times one input callback (input_time_), from construction under the
+  /// lock to destruction.
+  struct InputTimer {
+    explicit InputTimer(LocalPlannerNode& node);
+    ~InputTimer();
+    LocalPlannerNode& node;
+  };
   void publishInvalidations(bool plan_after);
   void publishGrid();
   std::optional<Eigen::Isometry3d> lookup(const std::string& frame) const;
@@ -106,6 +118,10 @@ class LocalPlannerNode : public rclcpp::Node {
   std::optional<sensor_msgs::msg::CameraInfo> camera_info_;
   bool depth_body_frame_ = false;
   std::int64_t last_depth_ns_ = 0;
+  /// Input callback time since the last planning cycle, and when the open
+  /// callback (or its part after a plan it ran) began.
+  std::chrono::steady_clock::duration input_time_{};
+  std::optional<std::chrono::steady_clock::time_point> input_since_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr depth_used_pub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;

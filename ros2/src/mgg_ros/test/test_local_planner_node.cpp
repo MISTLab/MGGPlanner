@@ -561,6 +561,15 @@ TEST_F(LocalPlannerNodeTest, SetModeEmitsLocalRequest) {
   const auto statuses = capture.of("local_status");
   ASSERT_EQ(statuses.size(), 1u);
   EXPECT_EQ(statuses.back()["payload"]["status"], "moving");
+  // Each cycle reports the input callbacks since the previous one: a scan
+  // and odometry take time, and none in between takes none.
+  h.step(base);
+  h.node->planCycle();
+  h.node->planCycle();
+  const auto timed = capture.of("local_plan");
+  ASSERT_GE(timed.size(), 3u);
+  EXPECT_GT(timed[timed.size() - 2]["payload"]["input_callbacks_ms"].get<double>(), 0.0);
+  EXPECT_EQ(timed.back()["payload"]["input_callbacks_ms"].get<double>(), 0.0);
 
   // Same session: a continuation. A refused request is not an event.
   req.request_id = "r2";

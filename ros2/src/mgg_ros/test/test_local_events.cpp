@@ -34,8 +34,8 @@ LocalPlanResult withStatus(LocalStatus status) {
 }  // namespace
 
 TEST(LocalEvents, RequiredFields) {
-  const auto j =
-      localPlanPayload(withStatus(LocalStatus::kWaitingForMap), "s", "r", 7);
+  const auto j = localPlanPayload(withStatus(LocalStatus::kWaitingForMap), "s",
+                                  "r", 7, 41.25);
   expectFields(j, {"request_id", "duration_ms", "outcome", "path_length_m",
                    "map_revision"});
   EXPECT_TRUE(j.contains("path_length_m") && j["path_length_m"].is_null());
@@ -44,26 +44,28 @@ TEST(LocalEvents, RequiredFields) {
   EXPECT_EQ(j["request_id"], "r");
   EXPECT_EQ(j["map_revision"], 7u);
   EXPECT_DOUBLE_EQ(j["duration_ms"].get<double>(), 3.5);
+  // The node's input callbacks since the previous cycle, beside the cycle.
+  EXPECT_DOUBLE_EQ(j["input_callbacks_ms"].get<double>(), 41.25);
   EXPECT_FALSE(j.contains("frontier_count"));
   EXPECT_FALSE(j.contains("blocked_cause"));
   auto attributed = withStatus(LocalStatus::kBlocked);
   attributed.blocked_cause = "start_uncertified";
   attributed.profile.root_edges.tried = 4;
   attributed.profile.root_edges.status[2] = 3;
-  const auto blocked = localPlanPayload(attributed, "s", "r", 7);
+  const auto blocked = localPlanPayload(attributed, "s", "r", 7, 0);
   EXPECT_EQ(blocked["blocked_cause"], "start_uncertified");
   EXPECT_EQ(blocked["root_edges"]["tried"], 4);
   EXPECT_EQ(blocked["root_edges"]["occupied"], 3);
   EXPECT_FALSE(j.contains("root_edges"));
-  EXPECT_EQ(
-      localPlanPayload(withStatus(LocalStatus::kBlocked), "s", "r", 7)["outcome"],
-      "blocked");
+  EXPECT_EQ(localPlanPayload(withStatus(LocalStatus::kBlocked), "s", "r", 7,
+                             0)["outcome"],
+            "blocked");
   EXPECT_EQ(localPlanPayload(withStatus(LocalStatus::kNoLocalTarget), "s", "r",
-                             7)["outcome"],
+                             7, 0)["outcome"],
             "no_path");
-  EXPECT_EQ(
-      localPlanPayload(withStatus(LocalStatus::kMoving), "s", "r", 7)["outcome"],
-      "no_path");
+  EXPECT_EQ(localPlanPayload(withStatus(LocalStatus::kMoving), "s", "r", 7,
+                             0)["outcome"],
+            "no_path");
 
   // A splice keeping two poses, then a 4 m reverse leg.
   auto moving = withStatus(LocalStatus::kMoving);
@@ -78,7 +80,7 @@ TEST(LocalEvents, RequiredFields) {
   moving.path = path;
   moving.checks_complete = true;
   moving.candidate_count = 12;
-  const auto p = localPlanPayload(moving, "s", "r", 8);
+  const auto p = localPlanPayload(moving, "s", "r", 8, 0);
   EXPECT_EQ(p["outcome"], "path");
   EXPECT_DOUBLE_EQ(p["path_length_m"].get<double>(), 7.0);
   EXPECT_DOUBLE_EQ(p["extension_m"].get<double>(), 4.0);
