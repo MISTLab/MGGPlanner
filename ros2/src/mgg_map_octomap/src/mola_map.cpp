@@ -35,7 +35,7 @@ constexpr std::size_t kComponentLimit = 256u;
 constexpr std::size_t kSnapshotLimit = 64u * 1024u * 1024u;
 constexpr std::size_t kIndexLimit = 4u * 1024u * 1024u;
 constexpr std::size_t kGridLimit = 256u * 1024u * 1024u;
-constexpr std::size_t kVoxelLimit = 2000000u;
+constexpr std::size_t kVoxelLimit = 4000000u;
 
 struct Voxel {
   std::int64_t x = 0;
@@ -71,6 +71,12 @@ struct SupersededLoad {};
 // Thrown when the load budget runs out; load() reports it as the race that
 // consumed the budget when one was seen.
 struct DeadlineExceeded : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+// The grid's changed tiles did not all fit in the load budget. The tiles
+// built are kept (tile_store_) and the next heartbeat's load resumes with
+// them; meanwhile a compatible predecessor stays in service.
+struct TilesPending : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 constexpr std::chrono::milliseconds kCoherenceRetryInterval{100};
@@ -679,6 +685,8 @@ void MolaMap::workerLoop() {
       last_error_.clear();
     } catch (const SupersededLoad&) {
       continue;
+    } catch (const TilesPending& tiles) {
+      retainPredecessorOrFail(*pending, tiles.what());
     } catch (const CoherenceRace& race) {
       retainPredecessorOrFail(*pending, race.what());
     } catch (const std::exception& error) {
@@ -1059,7 +1067,11 @@ std::shared_ptr<const MolaMap::Snapshot> MolaMap::loadOnce(
     checkDeadline(deadline);
     map = std::make_shared<NativeMolaGrid>(resolution,
         std::move(native_occupied), std::move(native_free),
-        std::move(native_surfaces));
+        std::move(native_surfaces), &tile_store_, [&] {
+          if (Clock::now() > deadline)
+            throw TilesPending("MOLA planner tiles still building");
+        });
+    tile_store_ = map->tiles();
   }
   checkDeadline(deadline);
   std::shared_ptr<const CoverageEvidence> coverage;

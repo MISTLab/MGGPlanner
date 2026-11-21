@@ -3465,3 +3465,59 @@ TEST(MolaMap, SupersededCoherenceRetryDoesNotDelayLatestCoverage) {
   std::lock_guard<std::mutex> lock(installs_mutex);
   EXPECT_EQ(std::count(installs.begin(), installs.end(), absent.graph_revision), 0);
 }
+
+// A 4,000,000-voxel map (320 m x 20 m of floor and 4.8 m of free air, 40
+// tiles) whose next generation changed one tile installs, coverage summary
+// included, within the deployed 2000 ms guard in one attempt: the other 39
+// tiles and their summaries are shared. A cold install of the first
+// generation may need several heartbeats; each resumes with the tiles built.
+TEST(MolaMap, AFourMillionVoxelGenerationThatChangedOneTileInstallsWithinTheGuard) {
+  Publication publication;
+  std::vector<Voxel> occupied, free;
+  occupied.reserve(160000);
+  free.reserve(3840000);
+  for (std::int64_t x = 0; x < 1600; ++x)
+    for (std::int64_t y = 0; y < 100; ++y) {
+      occupied.push_back({x, y, -1});
+      for (std::int64_t z = 0; z < 24; ++z) free.push_back({x, y, z});
+    }
+  ASSERT_EQ(occupied.size() + free.size(), 4000000u);
+  auto options = config(publication);
+  options.max_load_time = std::chrono::milliseconds(2000);
+  options.snapshot_ttl_sec = 60.0;
+  std::mutex mutex;
+  std::vector<mgg::MolaInstallation> installs;
+  options.on_install = [&](const mgg::MolaInstallation& installed) {
+    std::lock_guard<std::mutex> lock(mutex);
+    installs.push_back(installed);
+  };
+  const auto installed = [&](std::size_t count) {
+    std::lock_guard<std::mutex> lock(mutex);
+    return installs.size() >= count;
+  };
+  MolaMap provider(options);
+  const auto first = withCoverage(publication.publish(0, occupied, free));
+  for (int beat = 0; beat < 120 && !(installed(1) && provider.coverageEvidence()); ++beat) {
+    provider.requestSnapshot(first);  // The authority heartbeat.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+  ASSERT_TRUE(installed(1) && provider.coverageEvidence()) << provider.lastError();
+  const auto retained = provider.retainedPredecessorCount();
+
+  free.erase(std::find_if(free.begin(), free.end(), [](const Voxel& v) {
+    return v.x == 5 && v.y == 5 && v.z == 3;
+  }));
+  occupied.push_back({5, 5, 3});
+  const auto next = withCoverage(publication.publish(1, occupied, free));
+  for (int beat = 0; beat < 30 && !installed(2); ++beat) {
+    provider.requestSnapshot(next);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+  }
+  ASSERT_TRUE(installed(2)) << provider.lastError();
+  std::lock_guard<std::mutex> lock(mutex);
+  EXPECT_EQ(installs.back().graph_revision, 1u);
+  EXPECT_LT(installs.back().authority_to_install_s, 2.0);
+  EXPECT_EQ(provider.retainedPredecessorCount(), retained);  // One attempt.
+  ASSERT_TRUE(provider.coverageEvidence());
+  EXPECT_EQ(provider.getVoxelStatus({5.5 * 0.2, 5.5 * 0.2, 3.5 * 0.2}), VoxelStatus::kOccupied);
+}

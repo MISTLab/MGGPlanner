@@ -51,7 +51,7 @@ struct MolaMapConfig {
   std::size_t max_snapshot_bytes = 64u * 1024u * 1024u;
   std::size_t max_index_bytes = 4u * 1024u * 1024u;
   std::size_t max_grid_bytes = 256u * 1024u * 1024u;
-  std::size_t max_voxels = 2000000u;
+  std::size_t max_voxels = 4000000u;
   std::chrono::milliseconds max_load_time{2000};
   /// Called once per new grid installed, on the worker thread, outside
   /// every lock; not for a same-grid reload or a retained predecessor.
@@ -388,6 +388,9 @@ class MolaMap : public MapInterface {
                                   const Eigen::Vector3d& center,
                                   const Eigen::Vector3d& size) const;
   std::atomic<std::uint64_t> retained_predecessor_count_{0};
+  /// The install thread's tiles: the last grid built, plus the tiles a build
+  /// that ran out of time made, so the next attempt resumes with them.
+  mutable NativeMolaGrid::Tiles tile_store_;
   std::atomic<std::uint64_t> stat_revalidation_count_{0};
   static thread_local std::vector<ThreadPin> thread_pins_;
 };

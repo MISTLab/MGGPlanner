@@ -287,8 +287,8 @@ PlannerNode::PlannerNode(const rclcpp::NodeOptions& options)
         declareOrGet<std::int64_t>(this, "map.mola.max_grid_bytes", 268435456),
         std::int64_t{1024}, std::int64_t{256 * 1024 * 1024}));
     map_cfg.max_voxels = static_cast<std::size_t>(std::clamp(
-        declareOrGet<std::int64_t>(this, "map.mola.max_voxels", 2000000),
-        std::int64_t{1}, std::int64_t{2000000}));
+        declareOrGet<std::int64_t>(this, "map.mola.max_voxels", 4000000),
+        std::int64_t{1}, std::int64_t{4000000}));
     map_cfg.max_load_time = std::chrono::milliseconds(std::clamp(
         declareOrGet<std::int64_t>(this, "map.mola.max_load_ms", 2000),
         std::int64_t{1}, std::int64_t{10000}));

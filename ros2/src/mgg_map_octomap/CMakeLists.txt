@@ -48,6 +48,9 @@ if(BUILD_TESTING)
   # The navigation benchmark on a real planning product (nav_bench.cpp).
   add_executable(mgg_nav_bench test/nav_bench.cpp)
   target_link_libraries(mgg_nav_bench ${PROJECT_NAME})
+  # Per-generation install cost of a planner grid, stage by stage.
+  add_executable(mgg_bench_mola_install test/bench_mola_install.cpp)
+  target_link_libraries(mgg_bench_mola_install ${PROJECT_NAME} OpenSSL::Crypto)
   ament_add_gtest(test_nav_bench test/test_nav_bench.cpp TIMEOUT 300)
   target_link_libraries(test_nav_bench ${PROJECT_NAME})
   # The legacy exploration replay runner (C5 baseline, exploration_replay.cpp).
@@ -68,6 +71,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_native_coverage ${PROJECT_NAME})
   ament_add_gtest(test_native_mola_index test/test_native_mola_index.cpp)
   target_link_libraries(test_native_mola_index ${PROJECT_NAME})
+  ament_add_gtest(test_native_mola_tiles test/test_native_mola_tiles.cpp)
+  target_link_libraries(test_native_mola_tiles ${PROJECT_NAME})
   ament_add_gtest(test_aerial_exploration test/test_aerial_exploration.cpp)
   target_link_libraries(test_aerial_exploration ${PROJECT_NAME})
   ament_add_gtest(test_native_gain test/test_native_gain.cpp)

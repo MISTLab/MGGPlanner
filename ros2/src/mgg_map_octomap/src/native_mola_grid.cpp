@@ -2,6 +2,7 @@
 #include "mgg_map_octomap/native_mola_grid.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -124,21 +125,150 @@ double segmentCellDistance2(const Eigen::Vector2d& a, const Eigen::Vector2d& b,
 }
 }  // namespace
 
-NativeMolaGrid::NativeMolaGrid(double r, std::vector<Cell> o,
-                               std::vector<Cell> f, std::vector<Surface> s)
-    : resolution_(r), occupied_(std::move(o)), free_(std::move(f)) {
-  std::sort(occupied_.begin(), occupied_.end());
-  std::sort(free_.begin(), free_.end());
-  cell_index_.build(occupied_, free_);
-  column_index_.build(occupied_, free_);
-  for (const auto& v : s)
-    if (std::isfinite(v.max_z)) {
-      auto it = surface_max_z_.find(v.cell);
-      if (it == surface_max_z_.end())
-        surface_max_z_.emplace(v.cell, v.max_z);
-      else
-        it->second = std::max(it->second, v.max_z);
+namespace {
+std::atomic<std::uint64_t> next_tile_serial{1};
+
+/// Whether each free cell of a tile lies in a free run standing on one of
+/// its occupied cells, as the coverage summary reads its supports.
+std::vector<bool> knownSupportOf(const NativeMolaGrid::Tile& tile) {
+  using Cell = NativeMolaGrid::Cell;
+  std::vector<bool> known(tile.free.size(), false);
+  Cell previous{};
+  bool have_previous = false, previous_free = false, run_has_support = false;
+  for (std::size_t i = 0; i < tile.free.size(); ++i) {
+    const Cell& cell = tile.free[i];
+    if (have_previous && !(previous < cell)) continue;  // Duplicate native record.
+    const bool consecutive = have_previous && previous_free &&
+        previous.x == cell.x && previous.y == cell.y &&
+        previous.z != std::numeric_limits<std::int64_t>::max() &&
+        previous.z + 1 == cell.z;
+    previous = cell;
+    have_previous = true;
+    previous_free = tile.cell_index.status(cell, tile.occupied, tile.free) == 1;
+    if (!previous_free) continue;
+    if (!consecutive) {
+      run_has_support = false;
+      const auto* span = tile.column_index.find(cell.x, cell.y);
+      if (span && span->occupied_begin != span->occupied_end &&
+          cell.z != std::numeric_limits<std::int64_t>::min()) {
+        const auto begin = tile.occupied.begin() + span->occupied_begin;
+        auto below = std::lower_bound(begin, tile.occupied.begin() + span->occupied_end, cell);
+        run_has_support = below != begin && (--below)->z == cell.z - 1;
+      }
     }
+    // A supported free voxel's centre is always above its floor's surface.
+    known[i] = run_has_support;
+  }
+  return known;
+}
+}  // namespace
+
+NativeMolaGrid::TileKey NativeMolaGrid::tileOf(std::int64_t x, std::int64_t y) {
+  const auto down = [](std::int64_t v) {
+    std::int64_t q = v / kTileColumns;
+    if (v % kTileColumns < 0) --q;
+    return q;
+  };
+  return {down(x), down(y)};
+}
+
+NativeMolaGrid::NativeMolaGrid(double r, std::vector<Cell> o,
+                               std::vector<Cell> f, std::vector<Surface> s,
+                               Tiles* reuse,
+                               const std::function<void()>& checkpoint)
+    : resolution_(r) {
+  struct Bucket {
+    std::vector<Cell> occupied, free;
+    std::vector<std::pair<Cell, double>> surfaces;
+  };
+  std::unordered_map<TileKey, Bucket, TileKeyHash> buckets;
+  const auto spread = [&](std::vector<Cell>& cells, std::vector<Cell> Bucket::*member) {
+    Bucket* bucket = nullptr;
+    TileKey last;
+    for (const auto& cell : cells) {
+      const auto key = tileOf(cell.x, cell.y);
+      if (!bucket || !(key == last)) {
+        bucket = &buckets[key];
+        last = key;
+      }
+      (bucket->*member).push_back(cell);
+    }
+    std::vector<Cell>().swap(cells);
+  };
+  spread(o, &Bucket::occupied);
+  spread(f, &Bucket::free);
+  for (const auto& v : s)
+    if (std::isfinite(v.max_z))
+      buckets[tileOf(v.cell.x, v.cell.y)].surfaces.emplace_back(v.cell, v.max_z);
+  std::vector<Surface>().swap(s);
+  tiles_.reserve(buckets.size());
+  std::size_t built = 0;
+  for (auto& [key, bucket] : buckets) {
+    if (!std::is_sorted(bucket.occupied.begin(), bucket.occupied.end()))
+      std::sort(bucket.occupied.begin(), bucket.occupied.end());
+    if (!std::is_sorted(bucket.free.begin(), bucket.free.end()))
+      std::sort(bucket.free.begin(), bucket.free.end());
+    // Keep each cell's highest surface.
+    auto& surfaces = bucket.surfaces;
+    std::sort(surfaces.begin(), surfaces.end(), [](const auto& a, const auto& b) {
+      return a.first < b.first || (a.first == b.first && a.second > b.second);
+    });
+    surfaces.erase(std::unique(surfaces.begin(), surfaces.end(),
+                               [](const auto& a, const auto& b) { return a.first == b.first; }),
+                   surfaces.end());
+    if (reuse) {
+      const auto found = reuse->find(key);
+      if (found != reuse->end() && found->second->occupied == bucket.occupied &&
+          found->second->free == bucket.free && found->second->surface_max_z == surfaces) {
+        tiles_.emplace(key, found->second);
+        ++shared_tiles_;
+        continue;
+      }
+    }
+    // Every build makes at least one tile, so an interrupted install resumes.
+    if (built++ > 0 && checkpoint) checkpoint();
+    auto tile = std::make_shared<Tile>();
+    tile->serial = next_tile_serial.fetch_add(1, std::memory_order_relaxed);
+    tile->occupied = std::move(bucket.occupied);
+    tile->free = std::move(bucket.free);
+    tile->surface_max_z = std::move(surfaces);
+    tile->cell_index.build(tile->occupied, tile->free);
+    tile->column_index.build(tile->occupied, tile->free);
+    tile->known_support = knownSupportOf(*tile);
+    tiles_.emplace(key, tile);
+    if (reuse) (*reuse)[key] = tile;
+  }
+}
+const NativeMolaGrid::Tile* NativeMolaGrid::tile(std::int64_t x, std::int64_t y) const {
+  const auto found = tiles_.find(tileOf(x, y));
+  return found == tiles_.end() ? nullptr : found->second.get();
+}
+bool NativeMolaGrid::column(std::int64_t x, std::int64_t y, ColumnView& view) const {
+  const Tile* t = tile(x, y);
+  if (t == nullptr) return false;
+  const auto* span = t->column_index.find(x, y);
+  if (span == nullptr) return false;
+  view = {t->occupied.data() + span->occupied_begin, t->occupied.data() + span->occupied_end,
+          t->free.data() + span->free_begin, t->free.data() + span->free_end};
+  return true;
+}
+const double* NativeMolaGrid::surfaceMaxZ(const Cell& k) const {
+  const Tile* t = tile(k.x, k.y);
+  if (t == nullptr) return nullptr;
+  const auto found = std::lower_bound(
+      t->surface_max_z.begin(), t->surface_max_z.end(), k,
+      [](const std::pair<Cell, double>& item, const Cell& key) { return item.first < key; });
+  return found != t->surface_max_z.end() && found->first == k ? &found->second : nullptr;
+}
+bool NativeMolaGrid::knownSupport(const Cell& k) const {
+  const Tile* t = tile(k.x, k.y);
+  if (t == nullptr) return false;
+  const auto* span = t->column_index.find(k.x, k.y);
+  if (span == nullptr) return false;
+  const auto end = t->free.begin() + span->free_end;
+  const auto found = std::lower_bound(t->free.begin() + span->free_begin, end, k.z,
+      [](const Cell& item, std::int64_t z) { return item.z < z; });
+  return found != end && found->z == k.z && t->known_support[found - t->free.begin()];
 }
 bool NativeMolaGrid::key(const Eigen::Vector3d& p, Cell& k) const {
   VoxelIndex v;
@@ -151,7 +281,9 @@ Eigen::Vector3d NativeMolaGrid::center(const Cell& k) const {
                         Eigen::Vector3d::Constant(.5));
 }
 VoxelStatus NativeMolaGrid::status(const Cell& k) const {
-  switch (cell_index_.status(k, occupied_, free_)) {
+  const Tile* t = tile(k.x, k.y);
+  if (t == nullptr) return VoxelStatus::kUnknown;
+  switch (t->cell_index.status(k, t->occupied, t->free)) {
     case 2: return VoxelStatus::kOccupied;
     case 1: return VoxelStatus::kFree;
     default: return VoxelStatus::kUnknown;
@@ -191,18 +323,15 @@ VoxelStatus NativeMolaGrid::columnStatus(const Cell& k,
     cursor.valid = true;
     cursor.x = k.x;
     cursor.y = k.y;
-    cursor.span = column_index_.find(k.x, k.y);
+    cursor.found = column(k.x, k.y, cursor.view);
   }
-  if (cursor.span == nullptr) return VoxelStatus::kUnknown;
+  if (!cursor.found) return VoxelStatus::kUnknown;
   const auto below = [](const Cell& cell, std::int64_t z) { return cell.z < z; };
-  const auto o_end = occupied_.begin() + cursor.span->occupied_end;
-  const auto o = std::lower_bound(occupied_.begin() + cursor.span->occupied_begin,
-                                  o_end, k.z, below);
-  if (o != o_end && o->z == k.z) return VoxelStatus::kOccupied;
-  const auto f_end = free_.begin() + cursor.span->free_end;
-  const auto f =
-      std::lower_bound(free_.begin() + cursor.span->free_begin, f_end, k.z, below);
-  if (f != f_end && f->z == k.z) return VoxelStatus::kFree;
+  const auto& view = cursor.view;
+  const Cell* o = std::lower_bound(view.o_begin, view.o_end, k.z, below);
+  if (o != view.o_end && o->z == k.z) return VoxelStatus::kOccupied;
+  const Cell* f = std::lower_bound(view.f_begin, view.f_end, k.z, below);
+  if (f != view.f_end && f->z == k.z) return VoxelStatus::kFree;
   return VoxelStatus::kUnknown;
 }
 
@@ -234,10 +363,8 @@ VoxelStatus NativeMolaGrid::getGroundRayStatus(const Eigen::Vector3d& a,
   auto s = getRayStatus(a, b, u, e);
   if (s == VoxelStatus::kOccupied) {
     Cell k;
-    if (key(e, k)) {
-      auto it = surface_max_z_.find(k);
-      if (it != surface_max_z_.end()) e.z() = it->second;
-    }
+    if (key(e, k))
+      if (const double* surface = surfaceMaxZ(k)) e.z() = *surface;
   }
   return s;
 }
@@ -367,17 +494,15 @@ VoxelStatus NativeMolaGrid::box(const Eigen::Vector3d& c,
   for (auto x = first.x; x <= last.x; ++x)
     for (auto y = first.y; y <= last.y; ++y) {
       planningCheckpoint();
-      const auto* column = column_index_.find(x, y);
-      if (column == nullptr) {
+      ColumnView column;
+      if (!this->column(x, y, column)) {
         saw_unknown = true;
         continue;
       }
-      auto o = std::lower_bound(occupied_.begin() + column->occupied_begin,
-                                occupied_.begin() + column->occupied_end,
-                                first.z, below);
-      const auto o_end = occupied_.begin() + column->occupied_end;
-      auto f = free_.begin() + column->free_begin;
-      const auto f_end = free_.begin() + column->free_end;
+      const Cell* o = std::lower_bound(column.o_begin, column.o_end, first.z, below);
+      const Cell* const o_end = column.o_end;
+      const Cell* f = column.f_begin;
+      const Cell* const f_end = column.f_end;
       if (unknown && !saw_unknown) f = std::lower_bound(f, f_end, first.z, below);
       else f = f_end;
       std::int64_t known = 0;
@@ -389,8 +514,8 @@ VoxelStatus NativeMolaGrid::box(const Eigen::Vector3d& c,
         std::int64_t z;
         if (have_o && (!have_f || o->z <= f->z)) {
           if (measured) {
-            auto it = surface_max_z_.find(*o);
-            if (it == surface_max_z_.end() || !(it->second < lo.z() - 1e-12))
+            const double* surface = surfaceMaxZ(*o);
+            if (surface == nullptr || !(*surface < lo.z() - 1e-12))
               return VoxelStatus::kOccupied;
           } else {
             return VoxelStatus::kOccupied;
@@ -522,8 +647,8 @@ VoxelStatus NativeMolaGrid::getSweptBoxStatus(const Eigen::Vector3d& a,
           if (!segmentMeetsBox(p, q, c - grow, c + grow)) continue;
           if (st == VoxelStatus::kOccupied) {
             if (measured) {
-              auto it = surface_max_z_.find(k);
-              if (it != surface_max_z_.end() && it->second < lo.z() - 1e-12)
+              const double* surface = surfaceMaxZ(k);
+              if (surface != nullptr && *surface < lo.z() - 1e-12)
                 continue;
             }
             return st;
@@ -575,8 +700,7 @@ VoxelStatus NativeMolaGrid::getOccupiedOnlyCylinderPathStatus(
                                    half) > (radius + 1e-12) * (radius + 1e-12))
             continue;
           double top = cc.z() + half;
-          auto it = surface_max_z_.find(k);
-          if (it != surface_max_z_.end()) top = std::min(top, it->second);
+          if (const double* surface = surfaceMaxZ(k)) top = std::min(top, *surface);
           if (top < lo.z() - 1e-12 || cc.z() - half > hi.z() + 1e-12) continue;
           return VoxelStatus::kOccupied;
         }
@@ -705,14 +829,12 @@ void NativeMolaGrid::extractLocalMap(const Eigen::Vector3d& c,
                                      std::vector<Eigen::Vector3d>& f) {
   o.clear();
   f.clear();
-  auto add = [&](const std::vector<Cell>& in, auto& out) {
-    for (const auto& k : in) {
-      auto p = center(k);
-      if (((p - c).array().abs() <= s.array() * .5).all()) out.push_back(p);
-    }
-  };
-  add(occupied_, o);
-  add(free_, f);
+  cellsWhere(true, [&](const Eigen::Vector3d& p) {
+    return ((p - c).array().abs() <= s.array() * .5).all();
+  }, o);
+  cellsWhere(false, [&](const Eigen::Vector3d& p) {
+    return ((p - c).array().abs() <= s.array() * .5).all();
+  }, f);
 }
 void NativeMolaGrid::extractLocalMapAlongAxis(const Eigen::Vector3d& c,
                                               const Eigen::Vector3d& axis,
@@ -738,14 +860,22 @@ void NativeMolaGrid::getLocalPointcloud(const Eigen::Vector3d& c, double range,
                                         bool include_free) {
   points.clear();
   if (!c.allFinite() || !std::isfinite(range) || range < 0) return;
-  const auto append = [&](const std::vector<Cell>& cells) {
-    for (const auto& k : cells) {
-      const auto p = center(k);
-      if ((p - c).norm() <= range) points.push_back(p);
-    }
-  };
-  append(occupied_);
-  if (include_free) append(free_);
+  const auto near = [&](const Eigen::Vector3d& p) { return (p - c).norm() <= range; };
+  cellsWhere(true, near, points);
+  std::vector<Eigen::Vector3d> free_points;
+  if (include_free) cellsWhere(false, near, free_points);
+  points.insert(points.end(), free_points.begin(), free_points.end());
+}
+template <class F>
+void NativeMolaGrid::cellsWhere(bool occupied, F inside,
+                                std::vector<Eigen::Vector3d>& out) const {
+  std::vector<Cell> cells;
+  for (const auto& entry : tiles_)
+    for (const auto& k : occupied ? entry.second->occupied : entry.second->free)
+      if (inside(center(k))) cells.push_back(k);
+  std::sort(cells.begin(), cells.end());
+  out.clear();
+  for (const auto& k : cells) out.push_back(center(k));
 }
 void NativeMolaGrid::getFreeSpacePointCloud(
     const std::vector<Eigen::Vector3d>& ends, const StateVec& s,
