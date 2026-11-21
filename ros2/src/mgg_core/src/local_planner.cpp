@@ -4,6 +4,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 #include "mgg_core/departure.h"
 #include "mgg_core/rolling_ground_search.h"
@@ -427,14 +428,16 @@ bool LocalPlanner::commitmentStillCertified(const LocalPathPlan& path,
   return certify(remaining, zones_);
 }
 void LocalPlanner::noteBlocked(const StateVec& pose, const LocalPathPlan* path) {
+  // The first block after a straight drive was that drive's: the way back
+  // along its track then, not the same drive. Only that one: remembered
+  // longer, a robot that drove out and jammed again near there was never
+  // sent straight again (170 s, rc-after2-railnorth-r2, 2026-11-22).
+  const bool after_straight = std::exchange(drove_straight_, false);
   if (path && !path->reverse.empty() && path->reverse.front()) {
     blocked_.reset();
     return;
   }
-  // Blocked again within a body length of where it drove straight out, it
-  // was that drive: the way back along its track then, not the same drive.
-  straight_next_ =
-      path && !(straight_from_ && (pose.head<2>() - *straight_from_).norm() <= robot_.size.x());
+  straight_next_ = path && !after_straight;
   blocked_ = pose.head<2>();
 }
 LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
@@ -727,7 +730,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       if (publish(path)) {
         result.reason = "straight out of where it did not move";
         result.straight_attempt = back ? "back" : "ahead";
-        straight_from_ = in.pose.head<2>();
+        drove_straight_ = true;
         return true;
       }
       result.straight_attempt += certify_refusal_;
