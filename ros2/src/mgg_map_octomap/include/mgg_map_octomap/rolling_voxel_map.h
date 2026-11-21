@@ -175,6 +175,9 @@ class RollingVoxelMap : public MapInterface {
   bool inWindow(std::int64_t x, std::int64_t y, std::int64_t z) const;
   /// The storage slot of a voxel in the window (only those).
   std::size_t slot(std::int64_t x, std::int64_t y, std::int64_t z) const;
+  /// inWindow and slot together: false outside the window, else `s` is
+  /// slot(x, y, z).
+  bool windowSlot(std::int64_t x, std::int64_t y, std::int64_t z, std::size_t& s) const;
   void setOrigin(const VoxelKey& origin);
   VoxelStatus status(std::int64_t x, std::int64_t y, std::int64_t z) const;
   /// The window voxel holding `p`, max faces included.

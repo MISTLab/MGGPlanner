@@ -46,7 +46,33 @@ double GroundProjection::projectSample(Eigen::Vector3d& sample,
   // The same sample again in one plan, from the same map: the same answer
   // (a lattice cell is projected by the sweep, the offer and expandGraph).
   if (!cache_footprint_ground_ || !sample.allFinite()) {
-    return castProjection(sample, status);
+    if (!recent_memo_ || !sample.allFinite()) return castProjection(sample, status);
+    // The same sample again soon (a column's centre, once per step check):
+    // the same map, the same answer.
+    const std::array<std::int64_t, 4> key{
+        projectionBits(sample.x()), projectionBits(sample.y()),
+        projectionBits(sample.z()), projectionBits(max_projection_length)};
+    RecentProjection found;
+    bool known = false;
+    for (std::size_t i = 0; i < recent_count_ && !known; ++i)
+      if (recent_[i].key == key) {
+        found = recent_[i];
+        known = true;
+      }
+    if (!known) {
+      found.key = key;
+      found.value.below = castProjection(sample, status);
+      found.value.sample = sample;
+      found.value.status = status;
+    }
+    // The most recent either way: a column's centre stays known through its
+    // step checks, whatever else they project in between.
+    recent_[recent_next_] = found;
+    recent_next_ = (recent_next_ + 1) % recent_.size();
+    recent_count_ = std::min(recent_count_ + 1, recent_.size());
+    sample = found.value.sample;
+    status = found.value.status;
+    return found.value.below;
   }
   const ProjectionKey key{projectionBits(sample.x()), projectionBits(sample.y()),
                           projectionBits(sample.z())};

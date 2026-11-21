@@ -443,6 +443,22 @@ TEST(GroundLayer, AWithdrawalAllocatesNothingOnceWarm) {
   EXPECT_GT(layer.pendingCount(), 0);
 }
 
+// Each column's step checks, one per direction, all project its own centre
+// from its ground first: the same sample, the same map, the same answer.
+// A recheck casts it once (GroundProjection::setRecentProjectionMemo): on
+// this 400-column floor it cast 11959 ground rays, its centre 1 + 8 times a
+// column (2026-11-22); 7 of those 9 are answered from the first now.
+TEST(GroundLayer, ARecheckCastsAColumnsOwnProjectionOnce) {
+  LayerMap map([](double) { return 0.0; });
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({0.1, 0.1, 0.6}, 0);
+  const auto before = map.ray_queries;
+  finish(layer);
+  ASSERT_EQ(layer.pendingCount(), 0);
+  ASSERT_EQ(layer.columnCount(), 400);
+  EXPECT_LE(map.ray_queries - before, 11959u - 7 * 400);
+}
+
 TEST(GroundLayer, CleanRecheckReturnsBeforeVisitingColumns) {
   LayerMap map([](double) { return 0.0; });
   GroundLayer layer(map, planning(), robot());

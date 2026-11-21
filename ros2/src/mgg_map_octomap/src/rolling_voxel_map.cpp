@@ -99,6 +99,25 @@ bool RollingVoxelMap::inWindow(std::int64_t x, std::int64_t y,
          z < origin_.z + dims_[2];
 }
 
+bool RollingVoxelMap::windowSlot(std::int64_t x, std::int64_t y, std::int64_t z,
+                                 std::size_t& s) const {
+  // inWindow and slot from one offset per axis: in the window exactly when
+  // 0 <= offset < dims, one unsigned compare.
+  const auto dx = std::uint64_t(x - origin_.x), dy = std::uint64_t(y - origin_.y),
+             dz = std::uint64_t(z - origin_.z);
+  if (!placed_ || dx >= std::uint64_t(dims_[0]) || dy >= std::uint64_t(dims_[1]) ||
+      dz >= std::uint64_t(dims_[2]))
+    return false;
+  const auto wrap = [](std::int64_t index, std::int64_t count) {
+    return index >= count ? index - count : index;
+  };
+  s = std::size_t((wrap(std::int64_t(dx) + ring_[0], dims_[0]) * dims_[1] +
+                   wrap(std::int64_t(dy) + ring_[1], dims_[1])) *
+                      dims_[2] +
+                  wrap(std::int64_t(dz) + ring_[2], dims_[2]));
+  return true;
+}
+
 namespace {
 // Whether the ray origin + t * ray, 0 <= t <= 1, passes over `surface` in the
 // voxel at `lo`: its lowest point there is above it, allowing a descending
@@ -142,7 +161,8 @@ void RollingVoxelMap::setOrigin(const VoxelKey& origin) {
 
 VoxelStatus RollingVoxelMap::status(std::int64_t x, std::int64_t y,
                                     std::int64_t z) const {
-  return inWindow(x, y, z) ? status_[slot(x, y, z)] : VoxelStatus::kUnknown;
+  std::size_t s;
+  return windowSlot(x, y, z, s) ? status_[s] : VoxelStatus::kUnknown;
 }
 
 Eigen::AlignedBox3d RollingVoxelMap::windowAt(const VoxelKey& origin) const {
@@ -328,6 +348,7 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
   const auto beyond = [](std::int64_t v, std::int64_t lo, std::int64_t n, double d) {
     return (d >= 0 && v >= lo + n + 2) || (d <= 0 && v <= lo - 3);
   };
+  const ScanWalkStart start = scanWalkStart(origin, resolution_);
   for (const Eigen::Vector3d& point : points) {
     if (!point.allFinite()) continue;
     const Eigen::Vector3d ray = point - origin;
@@ -337,14 +358,14 @@ MapChange RollingVoxelMap::insertScan(const std::vector<Eigen::Vector3d>& points
     const Eigen::Vector3d end = hit ? point : origin + ray * (kMaxRange / length);
     const Eigen::Vector3d direction = end - origin;  // as the walk takes it
     has_data_ = true;
-    walkScanVoxels(origin, end, resolution_, kMaxWork, [&](const VoxelIndex& v) {
-      if (!inWindow(v.x, v.y, v.z))
+    walkScanVoxels(start, end, resolution_, kMaxWork, [&](const VoxelIndex& v) {
+      std::size_t s;
+      if (!windowSlot(v.x, v.y, v.z, s))
         return !(beyond(v.x, origin_.x, dims_[0], direction.x()) ||
                  beyond(v.y, origin_.y, dims_[1], direction.y()) ||
                  beyond(v.z, origin_.z, dims_[2], direction.z()));
       // A voxel this scan has marked already is settled for it: the mark
       // only rises, and a hit wins.
-      const std::size_t s = slot(v.x, v.y, v.z);
       if (scan_mark_[s] != kUntouched) return true;
       // Voxels whose closed box holds the end belong to the return, not to
       // the free space the ray crossed.

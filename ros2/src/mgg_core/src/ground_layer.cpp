@@ -329,6 +329,9 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
   // and each column's verdict rests on the ground of the columns it checks.
   projection.setSupportedGroundOnly(true);
   projection.setOffsetProbes(false);
+  // The map does not change during a recheck: a column's step checks, one
+  // per direction, each project its centre again, answered from the first.
+  projection.setRecentProjectionMemo(true);
   // (later tier, squared distance from the robot, column): the executing
   // commitment's columns form tier 0.
   using Work = std::tuple<int, double, int>;

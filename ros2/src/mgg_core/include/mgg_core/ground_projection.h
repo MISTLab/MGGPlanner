@@ -359,6 +359,7 @@ class GroundProjection {
     offset_probes_ = offset_probes;
     projections_.clear();
     ground_ahead_cache_.clear();
+    recent_count_ = 0;
   }
 
   void setSupportedGroundOnly(bool supported_ground_only) {
@@ -366,6 +367,17 @@ class GroundProjection {
     projections_.clear();
     ground_below_column_.clear();
     ground_ahead_cache_.clear();
+    recent_count_ = 0;
+  }
+
+  /// Answers a sample projected again soon from its last projection: the
+  /// last four uncached projections (sample, max_projection_length) are
+  /// kept. Only for a projector whose map does not change while it is in
+  /// use: GroundLayer::recheck's, whose step checks project a column's own
+  /// centre once per direction.
+  void setRecentProjectionMemo(bool on) {
+    recent_memo_ = on;
+    recent_count_ = 0;
   }
 
   /// How far down projectSample looks. Was a bare 5.0 in the original.
@@ -456,6 +468,13 @@ class GroundProjection {
   };
   mutable std::unordered_map<ProjectionKey, Projection, CacheKeyHash>
       projections_;
+  struct RecentProjection {
+    std::array<std::int64_t, 4> key{};  // sample bits, max_projection_length bits
+    Projection value;
+  };
+  bool recent_memo_ = false;
+  mutable std::array<RecentProjection, 4> recent_{};
+  mutable std::size_t recent_count_ = 0, recent_next_ = 0;
   using GroundAheadKey = std::array<std::int64_t, 9>;
   mutable std::unordered_map<GroundAheadKey, double, CacheKeyHash> ground_ahead_cache_;
   double measureObservedGroundAhead(const Eigen::Vector3d& point,
