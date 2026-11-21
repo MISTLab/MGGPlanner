@@ -28,3 +28,23 @@ TEST(RecentTrack, ShufflingInPlaceLeavesNoLoopToBackAlong) {
   for (const auto& p : back) EXPECT_LE(p.x(), 3 + 1e-9);
   EXPECT_LT(back.back().x(), .5);
 }
+TEST(RecentTrack, WhereTheBodyRestedAndHowTiltedItWasThere) {
+  RecentTrack track;
+  // 3 m east at odometry spacing, turning from 0 to 0.3 rad, tilted 0.1 rad
+  // but 0.5 rad round x = 2.
+  for (int i = 0; i <= 300; ++i) {
+    const double x = i * 0.01;
+    track.add(StateVec(x, 0, .5, 0.1 * x), std::abs(x - 2) < 0.05 ? 0.5 : 0.1);
+  }
+  const auto at = track.restedAt({1.0, 0.05}, 0.35);
+  ASSERT_TRUE(at);
+  EXPECT_NEAR(at->x(), 1.0, 0.01);
+  EXPECT_NEAR(at->y(), 0.0, 1e-9);
+  EXPECT_NEAR((*at)[3], 0.1, 0.01);  // the heading it drove there
+  EXPECT_FALSE(track.restedAt({1.0, 0.15}, 0.35)) << "off the track";
+  EXPECT_FALSE(track.restedAt({2.0, 0.0}, 0.35)) << "tilted past the limit there";
+  EXPECT_TRUE(track.restedAt({2.0, 0.0}, 0.6));
+  RecentTrack unmeasured;
+  for (int i = 0; i <= 300; ++i) unmeasured.add(StateVec(i * 0.01, 0, .5, 0));
+  EXPECT_FALSE(unmeasured.restedAt({1.0, 0.0}, 0.35));
+}

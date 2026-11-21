@@ -159,7 +159,9 @@ class LocalPlanningCore {
   /// Integrates one scan with the robot at base pose `robot`.
   MapChange onScan(const OdomScan& scan, const StateVec& robot);
   /// Moves the window and records the track; a jump resets everything.
-  MapChange onOdometry(const StateVec& robot);
+  /// `tilt`: the body's measured tilt (radians from upright), NaN if unknown.
+  MapChange onOdometry(const StateVec& robot,
+                       double tilt = std::numeric_limits<double>::quiet_NaN());
   LocalModeResponse setMode(const LocalModeRequest& request);
   /// The latest guidance of the current session wins. Guidance of another
   /// session is held until setMode starts that session (the global planner

@@ -199,7 +199,8 @@ void LocalPlannerNode::onOdometry(const nav_msgs::msg::Odometry& msg) {
     return;
   }
   base_ = base;
-  const MapChange change = core_.onOdometry(base);
+  const MapChange change =
+      core_.onOdometry(base, mgg_ros::tiltFromQuaternion(msg.pose.pose.orientation));
   if (change.everything) {
     publishGrid();
     // A reset withdraws everything: report it now, not next cycle.

@@ -108,12 +108,16 @@ class GroundLayer {
   /// `drop_margin` of the footprint too. A column under the same footprint
   /// at `standing` (its centre, and heading in [3]), where the robot stands,
   /// counts only once the footprint's centre comes nearer it: the robot is
-  /// on it, and may leave it, but not go further onto it. `why`, if given,
-  /// names the column that refused.
+  /// on it, and may leave it, but not go further onto it. With `rested`,
+  /// the footprint is one the robot's body rested on (its own track, at the
+  /// heading it drove there, its tilt then under the limit): a column under
+  /// the body then refuses it only if its ground has changed since by more
+  /// than max_footprint_step (restedUnchanged). `why`, if given, names the
+  /// column that refused.
   bool refusedUnder(const Eigen::Vector2d& at, double heading,
                     const Eigen::Vector2d& size, double drop_margin = 0,
                     const StateVec* standing = nullptr,
-                    RefusedColumn* why = nullptr) const;
+                    RefusedColumn* why = nullptr, bool rested = false) const;
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
   Eigen::Vector2d origin() const { return origin_; }
@@ -187,6 +191,10 @@ class GroundLayer {
   std::map<std::pair<long, long>, double> driven_;
   std::set<std::pair<long, long>> swept_;
   std::set<std::pair<long, long>> occupied_under_body_;
+  // World cell -> its ground when the physical body first rested over it
+  // (NaN: none observed then); refusedUnder's `rested`.
+  std::map<std::pair<long, long>, double> rested_ground_;
+  bool restedUnchanged(int column) const;
   // The pose (x, y, z, heading) occupied_under_body_ was last read at.
   Eigen::Vector4d body_recorded_at_ = Eigen::Vector4d::Constant(std::nan(""));
   std::pair<long, long> drivenKey(const Eigen::Vector2d& p) const {

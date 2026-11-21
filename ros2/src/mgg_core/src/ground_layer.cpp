@@ -71,6 +71,7 @@ void GroundLayer::reset(const Eigen::Vector3d& robot, double ground_z) {
   driven_.clear();  // A reset is a jump of the frame the memory is kept in.
   swept_.clear();
   occupied_under_body_.clear();
+  rested_ground_.clear();
   body_recorded_at_ = Eigen::Vector4d::Constant(std::nan(""));
   place(robot, ground_z, true);
 }
@@ -653,10 +654,22 @@ std::optional<double> GroundLayer::observedGroundHeight(
   }
   return column.ground_z;
 }
+bool GroundLayer::restedUnchanged(int i) const {
+  const auto found = rested_ground_.find(drivenKey(center(i)));
+  if (found == rested_ground_.end()) return false;
+  const double then = found->second;
+  const auto& column = columns_[i];
+  // Unobserved then and now, or observed both times within a step: the
+  // ground the body rested on. A rise or a pit since is not.
+  if (std::isnan(then)) return !column.observed;
+  return column.observed &&
+         std::abs(column.ground_z - then) <= planning_.max_footprint_step;
+}
 
 bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
                                const Eigen::Vector2d& size, double drop_margin,
-                               const StateVec* standing, RefusedColumn* why) const {
+                               const StateVec* standing, RefusedColumn* why,
+                               bool rested) const {
   if (columns_.empty() || !at.allFinite() || !std::isfinite(heading))
     return false;
   const Eigen::Vector2d half = size / 2;
@@ -691,7 +704,8 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
     for (int x = x0; x <= x1; ++x) {
       const int i = y * width_ + x;
       if (!refused(columns_[i].verdict) ||
-          (swept(center(i)) && columns_[i].verdict != GroundVerdict::kRefusedDrop))
+          (swept(center(i)) && columns_[i].verdict != GroundVerdict::kRefusedDrop) ||
+          (rested && restedUnchanged(i)))
         continue;
       // Under the body where it stands: refuses no footprint no nearer it.
       const bool under = standing && overlaps(i, standing->head<2>(), (*standing)[3], half);
@@ -765,8 +779,14 @@ void GroundLayer::markDriven(const Eigen::Vector3d& at, double heading,
   for (long x = first.first; x <= last.first; ++x)
     for (long y = first.second; y <= last.second; ++y) {
       const Eigen::Vector2d cell = resolution_ * Eigen::Vector2d(x + 0.5, y + 0.5);
-      if (occupied_under_body_.count({x, y}) || !cellMeetsBox(cell, resolution_, body, -1e-9))
-        continue;
+      if (!cellMeetsBox(cell, resolution_, body, -1e-9)) continue;
+      // The ground under the body as it first rested there, once judged: a
+      // way back over it is checked against what has changed since.
+      const int i = index(cell);
+      if (i >= 0 && !columns_[i].dirty && columns_[i].verdict != GroundVerdict::kPending)
+        rested_ground_.emplace(std::make_pair(x, y),
+                               columns_[i].observed ? columns_[i].ground_z : std::nan(""));
+      if (occupied_under_body_.count({x, y})) continue;
       if (map_.getStaticCellStatus({cell.x(), cell.y(), body.center.z()}, body.size.z(), false,
                                    false, cellFootprint(cell, resolution_, body)) ==
           VoxelStatus::kOccupied)
