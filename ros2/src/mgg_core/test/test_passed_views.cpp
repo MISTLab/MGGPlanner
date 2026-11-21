@@ -111,4 +111,42 @@ TEST(PassedViews, AResumedTargetIsJudgedFromWhereTheDroneIsThen) {
   }
   EXPECT_EQ(passed.size(), 1u);
 }
+
+TEST(PassedViews, WithNothingRememberedItFliesToAPlaceTheGroundRobotsShared) {
+  // fleet6-integ11-r1 robot_5: nothing open in its window, nothing
+  // remembered, and no goal for 830 s.
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  PassedViews passed;
+  EXPECT_TRUE(passed.wayBack(flown, {10, 0, 1.5}, 0.0, kNowhere).empty());
+  const Vector3d frontier(40, 14, 1.5);  // a ground frontier, at flight height
+  passed.offerShared({frontier});
+  const auto way = passed.wayBack(flown, {10, 0, 1.5}, 1.0, kNowhere);
+  ASSERT_GE(way.size(), 3u);
+  EXPECT_EQ(way.back(), frontier);
+  EXPECT_NEAR(way[way.size() - 2].x(), 40, FlownGraph::kStepM);
+  EXPECT_TRUE(passed.targetShared());
+  // What its own selector offers there is a view it passed, not a place shared.
+  passed.update({frontier}, kNowhere, kNowhere);
+  EXPECT_FALSE(passed.targetShared());
+}
+
+TEST(PassedViews, ASharedPlaceItStalledOnTheWayToIsNotOfferedAgain) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  PassedViews passed;
+  const Vector3d frontier(40, 14, 1.5);
+  passed.offerShared({frontier});
+  // Blocked at the trail's point nearest it: no nearer for 10 s.
+  double t = 0;
+  for (; t <= PassedViews::kStalledS + 1; t += 1.0)
+    passed.wayBack(flown, {40, 0, 1.5}, t, kNowhere);
+  EXPECT_EQ(passed.size(), 0u);
+  passed.offerShared({frontier});
+  EXPECT_EQ(passed.size(), 0u);
+  EXPECT_TRUE(passed.wayBack(flown, {40, 0, 1.5}, t, kNowhere).empty());
+  // Another place is still taken.
+  passed.offerShared({frontier, Vector3d(20, 14, 1.5)});
+  EXPECT_EQ(passed.size(), 1u);
+}
 }  // namespace

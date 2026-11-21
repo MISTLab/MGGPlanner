@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include <Eigen/Core>
@@ -38,6 +39,12 @@ class PassedViews {
   std::vector<Eigen::Vector3d> wayBack(
       const FlownGraph& flown, const Eigen::Vector3d& here, double now_s,
       const std::function<bool(const Eigen::Vector3d&)>& in_window);
+  /// With nothing remembered: places others shared (the ground robots'
+  /// frontiers, at the drone's flight height), remembered as passed views
+  /// but for one already forgotten as stalled on the way to it.
+  void offerShared(const std::vector<Eigen::Vector3d>& shared);
+  /// Whether the target is a place offerShared gave.
+  bool targetShared() const { return target_ && shared_.count(*target_); }
   std::size_t size() const { return views_.size(); }
   void clear();
 
@@ -48,6 +55,9 @@ class PassedViews {
   static Key key(const Eigen::Vector3d& position);
 
   std::map<Key, Eigen::Vector3d> views_;
+  /// Of views_, those offerShared gave; and the places it gave that were
+  /// forgotten as stalled on the way (never offered again).
+  std::set<Key> shared_, stalled_shared_;
   std::optional<Key> target_;
   /// The target's way at its shortest, and when it last got kProgressM shorter.
   double target_way_m_ = 0.0, target_since_s_ = 0.0;
