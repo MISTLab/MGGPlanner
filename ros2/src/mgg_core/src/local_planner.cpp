@@ -426,6 +426,30 @@ bool LocalPlanner::commitmentStillCertified(const LocalPathPlan& path,
   auto remaining = remainingCommitment(path, progress);
   return certify(remaining, zones_);
 }
+void LocalPlanner::noteBlocked(const StateVec& pose, const LocalPathPlan* path) {
+  if (path && !path->reverse.empty() && path->reverse.front()) {
+    blocked_.reset();
+    return;
+  }
+  blocked_ = pose.head<2>();
+  blocked_turning_ = path && turnsOnTheSpot(*path, pose);
+}
+bool LocalPlanner::turnsOnTheSpot(const LocalPathPlan& path,
+                                  const StateVec& pose) const {
+  if (turnOnSpot(path)) return true;
+  if (path.poses.size() < 2 || path.reverse.empty() || path.reverse.front()) return false;
+  size_t nearest = 0;
+  for (size_t i = 1; i < path.poses.size(); ++i)
+    if ((path.poses[i] - pose).head<2>().norm() <
+        (path.poses[nearest] - pose).head<2>().norm())
+      nearest = i;
+  std::vector<Eigen::Vector3d> on{pose.head<3>()};
+  for (size_t i = nearest + 1; i < path.poses.size(); ++i)
+    on.push_back(path.poses[i].head<3>());
+  if (on.size() < 2) return false;
+  const double window = std::max(robot_.size.x(), robot_.size.y());
+  return pathTurns(on, pose[3], window).front() > kTurnOnSpotRad;
+}
 LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
                                    const MapChange& change) {
   const auto start = Clock::now();
@@ -683,9 +707,40 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   if (blocked_ &&
       (in.pose.head<2>() - *blocked_).norm() > robot_.turningRadius())
     blocked_.reset();
-  const bool blocked_here = blocked_ && prefix.poses.empty() &&
-                            planning_.departure_reverse_allowed;
-  if (blocked_here && back_out()) return result;
+  const bool blocked_here = blocked_ && prefix.poses.empty();
+  // A robot whose turn on the spot did not move it first drives straight
+  // along its heading, ahead else back, a body length within certified
+  // space, before it turns again. Astride a rail head a Bunker turns only
+  // about 30 degrees off the rail (the real track ends' geometry), and the
+  // way on, planned again from there, turned it into the same jam for up to
+  // 15 minutes (integ12, 2026-11-21); driven straight it crosses the rail.
+  const auto straight_out = [&]() -> bool {
+    for (const bool back : {false, true}) {
+      if (back && !planning_.departure_reverse_allowed) break;
+      const double heading = in.pose[3] + (back ? M_PI : 0.0);
+      const auto end = onLocalGround(
+          in.pose.head<3>() +
+          robot_.size.x() * Eigen::Vector3d(std::cos(heading), std::sin(heading), 0));
+      if (!end) continue;
+      auto path = identity;
+      path.poses = {in.pose};
+      const int steps = static_cast<int>(std::ceil(robot_.size.x() / 0.25));
+      for (int k = 1; k <= steps; ++k) {
+        StateVec p = in.pose;
+        p.head<3>() += (*end - in.pose.head<3>()) * (double(k) / steps);
+        path.poses.push_back(p);
+      }
+      path.reverse.assign(path.poses.size(), back);
+      path.reaches_goal = target && (*end - *target).norm() <= in.goal_tolerance_m;
+      if (publish(path)) {
+        result.reason = "straight out of a turn it did not make";
+        return true;
+      }
+    }
+    return false;
+  };
+  if (blocked_here && blocked_turning_ && straight_out()) return result;
+  if (blocked_here && planning_.departure_reverse_allowed && back_out()) return result;
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   if (layer_.pending(dependency(root, root))) {
     result.status = LocalStatus::kWaitingForMap;

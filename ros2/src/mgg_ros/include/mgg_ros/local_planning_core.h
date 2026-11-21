@@ -295,11 +295,12 @@ class LocalPlanningCore {
   std::optional<NoGoZones> zonesInOdom(std::string& failed) const;
   void withdrawAgainstZones(const std::optional<NoGoZones>& zones,
                             const std::string& failed);
-  /// The robot did not move as commanded where it stands (the executor's
-  /// report), or stands on refused terrain with somewhere to go (plan):
-  /// the planner backs it out along its track, and unless it was backing
-  /// (`backing`: that way is not tried again) the spot is remembered.
-  void noteBlocked(bool backing);
+  /// The robot did not move as commanded where it stands on `path` (the
+  /// executor's report; null when the path is not known), or stands on
+  /// refused terrain with somewhere to go (plan): the planner gets it out
+  /// (LocalPlanner::noteBlocked), and unless `path` was the way back along
+  /// its track the spot is remembered.
+  void noteBlocked(const LocalPathPlan* path);
   /// Whether a remembered spot lies within a back-out's reach of the robot.
   bool blockedHereBefore() const;
   void invalidate(std::uint64_t sequence, const std::string& reason);
