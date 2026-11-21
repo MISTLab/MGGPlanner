@@ -22,7 +22,8 @@ class PassedViews {
  public:
   /// A target the drone has come no nearer to, along its way, by
   /// kProgressM in kStalledS is forgotten: the ground robots' rule for a
-  /// target they stall on the way to.
+  /// target they stall on the way to. Resumed after the selector's goals,
+  /// it is judged from where they took the drone.
   static constexpr double kStalledS = 10.0, kProgressM = 0.5;
 
   /// `open`: the selector's current open viewpoints. Remembered viewpoints

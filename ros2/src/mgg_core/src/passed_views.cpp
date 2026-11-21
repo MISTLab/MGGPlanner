@@ -37,12 +37,13 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
     const std::size_t node = flown.nearest(view);
     return reach[node] + (flown.nodes()[node] - view).norm();
   };
-  // Time spent on the selector's goals is not time stalled on this one.
-  if (now_s - asked_s_ > kAskedS) target_since_s_ = now_s;
+  // Time spent on the selector's goals is not time stalled on this one, and
+  // where they took the drone is where its progress is judged from again.
+  const bool resumed = now_s - asked_s_ > kAskedS;
   asked_s_ = now_s;
   if (target_) {
     const double way = wayTo(views_.at(*target_));
-    if (way < target_way_m_ - kProgressM) {
+    if (std::isfinite(way) && (resumed || way < target_way_m_ - kProgressM)) {
       target_way_m_ = way;
       target_since_s_ = now_s;
     } else if (!std::isfinite(way) || now_s - target_since_s_ >= kStalledS) {

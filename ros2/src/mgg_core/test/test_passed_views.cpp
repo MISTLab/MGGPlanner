@@ -90,4 +90,25 @@ TEST(PassedViews, TimeOnOtherGoalsIsNotTimeStalled) {
   EXPECT_EQ(passed.wayBack(flown, {50, 0, 1.5}, 30.0, kNowhere).back(), b);
   EXPECT_EQ(passed.size(), 1u);
 }
+
+TEST(PassedViews, AResumedTargetIsJudgedFromWhereTheDroneIsThen) {
+  // fleet6-integ11-r1 robot_5: target taken 18 m off, then 35 s on the
+  // selector's goals took the drone 50 m off; flying back toward it, it was
+  // forgotten 10 s after it was asked again, as never nearer than 18 m.
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  PassedViews passed;
+  const Vector3d b(42, 14, 1.5);
+  passed.update({b}, kNowhere, kNowhere);
+  EXPECT_EQ(passed.wayBack(flown, {46, 0, 1.5}, 0.0, kNowhere).back(), b);
+  // 30 s on the selector's goals to the dead end at x = 60, then back
+  // toward b at 1 m/s, asked every second.
+  for (double t = 30.0; t <= 41.0; t += 1.0) {
+    const Vector3d here(60 - (t - 30.0), 0, 1.5);
+    const auto way = passed.wayBack(flown, here, t, kNowhere);
+    ASSERT_FALSE(way.empty()) << t;
+    EXPECT_EQ(way.back(), b) << t;
+  }
+  EXPECT_EQ(passed.size(), 1u);
+}
 }  // namespace
