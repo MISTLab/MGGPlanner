@@ -24,9 +24,6 @@ inline constexpr double kMaxPathM = 10;
 /// The ground controller's turn rate cap: SwarmDeck's RPP turns on the spot
 /// at it and never faster while driving (faster turns tipped Bunkers).
 inline constexpr double kTurnRateRadps = 0.6;
-/// SwarmDeck's RPP turns on the spot onto a path more than this off its
-/// heading (rotate_to_heading_min_angle, 15 degrees).
-inline constexpr double kTurnOnSpotRad = 0.26;
 /// Unknown ground this near a robot's trail is not new: its lidar covered it.
 /// The local planner's gain ignores it, and global ground targets begin past it.
 inline constexpr double kTrailSeenM = 6.0;
@@ -146,9 +143,9 @@ struct LocalPlanResult {
   // to follow or was "refused" by certification. Empty when not tried.
   std::string reverse_attempt;
   // Attribution only, where the robot did not move (noteBlocked): the
-  // straight drive out of a turn it did not make went "ahead" or "back", or
-  // was "refused" (each way's refusal), or the path was "not_a_turn".
-  // Empty when not judged.
+  // straight drive out of there went "ahead" or "back", or was "refused"
+  // (each way's refusal), or was "not_tried" (no path known, or blocked
+  // again where it drove straight out). Empty when not judged.
   std::string straight_attempt;
   // A stopped robot with somewhere to go and refused terrain under its
   // footprint on every way there: every candidate refused at its
@@ -203,22 +200,17 @@ class LocalPlanner {
   /// when not known), did not move at `pose`: until it is out of its body's
   /// circle there (RobotParams::turningRadius), the next path is the way
   /// back along its own track (search). A path marked reverse was that way
-  /// back: it is not tried again. A path that turned it on the spot there,
-  /// by more than kTurnOnSpotRad (turnOnTheSpot), is first followed by a
-  /// straight drive along its heading, ahead else back, a body length within
-  /// certified space.
+  /// back: it is not tried again. Any other known path is first followed by
+  /// a straight drive along its heading, ahead else back, a body length
+  /// within certified space, unless the robot was blocked within a body
+  /// length of where it last drove straight out (that drive).
   void noteBlocked(const StateVec& pose, const LocalPathPlan* path = nullptr);
-  /// The turn on the spot `path` asks of a robot standing at `pose`,
-  /// radians in [0, pi]: to a turn on the spot's heading, or for a forward
-  /// path the turn onto its way on from its point nearest the robot,
-  /// measured over the robot's length as pathTurns measures it. 0 for a
-  /// path marked reverse.
-  double turnOnTheSpot(const LocalPathPlan& path, const StateVec& pose) const;
   void reset() {
     track_.clear();
     travel_.setZero();
     travel_from_.reset();
     blocked_.reset();
+    straight_from_.reset();
     cache_.flushAll();
   }
   /// The robot stands in the standing disk (StandingStart, which the v2
@@ -308,10 +300,11 @@ class LocalPlanner {
   mutable CandidateRefusals::Terrain footprint_refusal_;
   Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
   std::optional<Eigen::Vector2d> travel_from_;
-  /// Where the robot last did not move as commanded (noteBlocked), and
-  /// the turn on the spot the path it did not move on asked there.
+  /// Where the robot last did not move as commanded (noteBlocked), whether
+  /// it drives straight out of there first, and where it last did.
   std::optional<Eigen::Vector2d> blocked_;
-  double blocked_turn_ = 0.0;
+  bool straight_next_ = false;
+  std::optional<Eigen::Vector2d> straight_from_;
 };
 }  // namespace mgg
 #endif

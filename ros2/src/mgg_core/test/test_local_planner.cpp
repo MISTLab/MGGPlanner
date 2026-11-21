@@ -991,13 +991,18 @@ TEST(LocalPlanner, BacksOutFromWhereItDidNotMoveAsCommanded) {
   const auto on = planner.plan(in, {});
   ASSERT_TRUE(on.path) << on.reason;
   EXPECT_FALSE(on.path->reverse.front());
-  // Commanded along it, the robot did not move: back the way it came, to
-  // more than its length from there.
+  // Commanded along it, the robot did not move: straight along its heading
+  // first (WhereAPathDidNotMoveItItDrivesStraightFirst); that drive did not
+  // move it either: back the way it came, to more than its length from there.
   planner.noteBlocked(in.pose, &*on.path);
+  const auto straight = planner.plan(in, {});
+  ASSERT_TRUE(straight.path) << straight.reason << " / " << straight.straight_attempt;
+  EXPECT_EQ(straight.straight_attempt, "ahead");
+  planner.noteBlocked(in.pose, &*straight.path);
   const auto back = planner.plan(in, {});
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   EXPECT_TRUE(back.path->reverse.front());
-  EXPECT_EQ(back.straight_attempt, "not_a_turn:0");
+  EXPECT_EQ(back.straight_attempt, "not_tried");
   EXPECT_EQ(back.path->poses.front(), in.pose);
   EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
   EXPECT_NEAR(back.path->poses.back().y(), 0, 1e-9);
@@ -1030,34 +1035,51 @@ TEST(LocalPlanner, WithNoTrackBackItPlansOnFromWhereItDidNotMove) {
   EXPECT_EQ(result.reverse_attempt, "no_track");
 }
 
-TEST(LocalPlanner, WhereATurnOnTheSpotDidNotMoveItItDrivesStraightFirst) {
-  // Astride a rail head a Bunker turns only about 30 degrees off the rail;
-  // backed out along the rail and sent round again it jammed again, for up
-  // to 15 minutes (integ12 r1 robot_1, r2 robot_4, 2026-11-21). Driven
-  // straight, ahead or back, it crosses the rail.
-  // A wall half a body length ahead of it the second time: straight back.
-  for (const bool wall : {false, true}) {
+TEST(LocalPlanner, WhereAPathDidNotMoveItItDrivesStraightFirst) {
+  // Astride a rail head a Bunker turns only about 30 degrees off the rail,
+  // and RPP's tight arcs onto paths 4-12 degrees off its heading jam there
+  // too; backed out along the rail and sent on again it jammed again, for up
+  // to 15 minutes (integ12 r1 robot_1, r2 robot_4, 2026-11-21; spot
+  // rc-after-railramp-r2). Driven straight, ahead or back, it crosses.
+  struct Case { Eigen::Vector3d target; bool wall; };
+  // A path a few degrees off its heading; a turn to its left with a wall
+  // half a body length ahead of it: straight back.
+  for (const auto& c : {Case{{7, 0.8, .5}, false}, Case{{0, 7, .5}, true}}) {
     mgg_test::LocalScene s;
-    if (wall) s.map.solids.emplace_back(Eigen::Vector3d(1.1, -1, 0), Eigen::Vector3d(1.5, 1, 1));
+    if (c.wall) s.map.solids.emplace_back(Eigen::Vector3d(1.1, -1, 0), Eigen::Vector3d(1.5, 1, 1));
     LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     for (double x = -3; x <= 0.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
     auto in = s.inputs();
     in.speed_mps = 0;
-    in.target = Eigen::Vector3d(0, 7, .5);  // to its left: it turns on the spot
+    in.target = c.target;
     const auto on = planner.plan(in, {});
     ASSERT_TRUE(on.path) << on.reason;
-    ASSERT_GT(planner.turnOnTheSpot(*on.path, in.pose), kTurnOnSpotRad);
+    if (!c.wall) {
+      const auto ahead = std::find_if(on.path->poses.begin(), on.path->poses.end(),
+                                      [](const StateVec& p) { return p.head<2>().norm() >= 1.0; });
+      ASSERT_NE(ahead, on.path->poses.end());
+      const double off = std::abs(std::atan2(ahead->y(), ahead->x())) * 180 / M_PI;
+      EXPECT_GT(off, 3.0);
+      EXPECT_LT(off, 13.0);
+    }
     planner.noteBlocked(in.pose, &*on.path);
     const auto out = planner.plan(in, {});
     ASSERT_TRUE(out.path) << out.reason << " / " << out.straight_attempt;
-    EXPECT_EQ(out.reason, "straight out of a turn it did not make");
-    EXPECT_EQ(out.straight_attempt, wall ? "back" : "ahead");
+    EXPECT_EQ(out.reason, "straight out of where it did not move");
+    EXPECT_EQ(out.straight_attempt, c.wall ? "back" : "ahead");
     for (size_t i = 0; i < out.path->poses.size(); ++i) {
-      EXPECT_EQ(out.path->reverse[i], wall);
+      EXPECT_EQ(out.path->reverse[i], c.wall);
       EXPECT_NEAR(out.path->poses[i].y(), 0, 1e-9);
       EXPECT_NEAR(out.path->poses[i][3], 0, 1e-9);
     }
-    EXPECT_NEAR(out.path->poses.back().x(), wall ? -s.robot.size.x() : s.robot.size.x(), 1e-9);
+    EXPECT_NEAR(out.path->poses.back().x(), c.wall ? -s.robot.size.x() : s.robot.size.x(), 1e-9);
+    if (c.wall) continue;
+    // The straight drive did not move it either: the way back along its track.
+    planner.noteBlocked(in.pose, &*out.path);
+    const auto back = planner.plan(in, {});
+    ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+    EXPECT_TRUE(back.path->reverse.front());
+    EXPECT_EQ(back.straight_attempt, "not_tried");
   }
 }
 

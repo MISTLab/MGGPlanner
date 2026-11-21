@@ -431,25 +431,11 @@ void LocalPlanner::noteBlocked(const StateVec& pose, const LocalPathPlan* path) 
     blocked_.reset();
     return;
   }
+  // Blocked again within a body length of where it drove straight out, it
+  // was that drive: the way back along its track then, not the same drive.
+  straight_next_ =
+      path && !(straight_from_ && (pose.head<2>() - *straight_from_).norm() <= robot_.size.x());
   blocked_ = pose.head<2>();
-  blocked_turn_ = path ? turnOnTheSpot(*path, pose) : 0.0;
-}
-double LocalPlanner::turnOnTheSpot(const LocalPathPlan& path,
-                                   const StateVec& pose) const {
-  if (turnOnSpot(path))
-    return std::abs(std::remainder(path.poses[1][3] - pose[3], 2 * M_PI));
-  if (path.poses.size() < 2 || path.reverse.empty() || path.reverse.front()) return 0.0;
-  size_t nearest = 0;
-  for (size_t i = 1; i < path.poses.size(); ++i)
-    if ((path.poses[i] - pose).head<2>().norm() <
-        (path.poses[nearest] - pose).head<2>().norm())
-      nearest = i;
-  std::vector<Eigen::Vector3d> on{pose.head<3>()};
-  for (size_t i = nearest + 1; i < path.poses.size(); ++i)
-    on.push_back(path.poses[i].head<3>());
-  if (on.size() < 2) return 0.0;
-  const double window = std::max(robot_.size.x(), robot_.size.y());
-  return pathTurns(on, pose[3], window).front();
 }
 LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
                                    const MapChange& change) {
@@ -709,12 +695,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       (in.pose.head<2>() - *blocked_).norm() > robot_.turningRadius())
     blocked_.reset();
   const bool blocked_here = blocked_ && prefix.poses.empty();
-  // A robot whose turn on the spot did not move it first drives straight
-  // along its heading, ahead else back, a body length within certified
-  // space, before it turns again. Astride a rail head a Bunker turns only
-  // about 30 degrees off the rail (the real track ends' geometry), and the
-  // way on, planned again from there, turned it into the same jam for up to
-  // 15 minutes (integ12, 2026-11-21); driven straight it crosses the rail.
+  // A robot whose path did not move it first drives straight along its
+  // heading, ahead else back, a body length within certified space, before
+  // the next path. Astride a rail head a Bunker turns only about 30 degrees
+  // off the rail (the real track ends' geometry), and the way on, planned
+  // again from there, turned or arced it into the same jam for up to 15
+  // minutes (integ12, 2026-11-21); driven straight it crosses the rail.
   const auto straight_out = [&]() -> bool {
     result.straight_attempt = "refused";
     for (const bool back : {false, true}) {
@@ -739,19 +725,17 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       path.reverse.assign(path.poses.size(), back);
       path.reaches_goal = target && (*end - *target).norm() <= in.goal_tolerance_m;
       if (publish(path)) {
-        result.reason = "straight out of a turn it did not make";
+        result.reason = "straight out of where it did not move";
         result.straight_attempt = back ? "back" : "ahead";
+        straight_from_ = in.pose.head<2>();
         return true;
       }
       result.straight_attempt += certify_refusal_;
     }
     return false;
   };
-  const bool turned = blocked_turn_ > kTurnOnSpotRad;
-  if (blocked_here && !turned)
-    result.straight_attempt =
-        "not_a_turn:" + std::to_string(std::lround(blocked_turn_ * 180 / M_PI));
-  if (blocked_here && turned && straight_out()) return result;
+  if (blocked_here && !straight_next_) result.straight_attempt = "not_tried";
+  if (blocked_here && straight_next_ && straight_out()) return result;
   if (blocked_here && planning_.departure_reverse_allowed && back_out()) return result;
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   if (layer_.pending(dependency(root, root))) {
