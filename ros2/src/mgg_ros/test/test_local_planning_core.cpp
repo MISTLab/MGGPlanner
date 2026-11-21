@@ -385,6 +385,65 @@ TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereTheRobotDidNotMove)
   EXPECT_LT(nearest(*route.path, held), 0.3);
 }
 
+TEST(LocalPlanningCore, AStraightDriveOutIsNotHeldAwayFromWhereTheRobotHadNotMovedJustBefore) {
+  // Astride a rail a Bunker jams every 0.5 to 1 m as it creeps along it;
+  // each spot kept exploration a turning radius away, so the straight drive
+  // out of the newest spot, ahead and back, met an earlier one: refused
+  // "no_go_zone" 1137 cycles of 1383 (fleet6-integ13 r1 robot_1 573 running,
+  // rails at y -39.6 and -20, 2026-11-22).
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
+  LocalGuidance guidance;
+  guidance.session_id = "s1";
+  guidance.sequence_id = 1;
+  guidance.kind = GuidanceKind::kTarget;
+  guidance.target = drivingPoint(7.1, 0.1);
+  guidance.route = {drivingPoint(0.1, 0.1), guidance.target};
+  core.setGuidance(guidance);
+  const auto first = core.plan(soon(5));
+  ASSERT_TRUE(first.path) << first.reason;
+  robot.drive(*first.path, 2.0);
+  const Eigen::Vector2d held = robot.at.head<2>();
+  robot.report("blocked", first.path->sequence_id);
+  straightDidNotMoveIt(core, robot);
+  const auto back = core.plan(soon(5));
+  ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+  ASSERT_TRUE(back.path->reverse.front());
+  robot.drive(*back.path, mgg_test::pathLength(back.path->poses));
+  robot.report("idle", 0);
+  const auto round = core.plan(soon(5));
+  ASSERT_TRUE(round.path) << round.reason << " / " << round.blocked_cause;
+  ASSERT_FALSE(round.path->reverse.front());
+  // It jams again short of the first spot, facing it: the straight drive
+  // ahead passes within a turning radius of where it first did not move.
+  robot.drive(*round.path, 0.25);
+  const double gap = (held - robot.at.head<2>()).norm();
+  ASSERT_GT(gap, core.params().robot.turningRadius());
+  ASSERT_LT(gap, core.params().robot.size.x());
+  robot.report("blocked", round.path->sequence_id);
+  const auto out = core.plan(soon(5));
+  ASSERT_TRUE(out.path) << out.reason << " / " << out.straight_attempt;
+  EXPECT_EQ(out.reason, "straight out of where it did not move");
+  EXPECT_EQ(out.straight_attempt, "ahead");
+  // Exploration still keeps a turning radius from the newest spot.
+  robot.report("executing", out.path->sequence_id);
+  robot.report("blocked", out.path->sequence_id);
+  const auto away = core.plan(soon(5));
+  ASSERT_TRUE(away.path) << away.reason << " / " << away.reverse_attempt;
+  robot.drive(*away.path, mgg_test::pathLength(away.path->poses));
+  robot.report("idle", 0);
+  const Eigen::Vector2d newest = mgg_test::poseAt(round.path->poses, 0.25).head<2>();
+  const auto next = core.plan(soon(5));
+  ASSERT_TRUE(next.path) << next.reason << " / " << next.blocked_cause;
+  EXPECT_GE(nearest(*next.path, newest), core.params().robot.turningRadius() - 1e-6);
+}
+
 TEST(LocalPlanningCore, ARobotStillInTheSpotItDidNotMoveAtIsBackedOutOfIt) {
   // A disc centred where the report found the robot refused its way back
   // whenever the robot had since settled or crept past that centre: fleet

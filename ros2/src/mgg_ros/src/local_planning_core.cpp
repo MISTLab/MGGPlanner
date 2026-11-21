@@ -559,12 +559,16 @@ void LocalPlanningCore::noteBlocked(const LocalPathPlan* path) {
   planner_.noteBlocked(anchor_, path);
   if (path && !path->reverse.empty() && path->reverse.front()) return;
   const Eigen::Vector2d here = anchor_.head<2>();
-  // One per map cell (the newer report), and the newest kMaxBlocked: a
-  // bounded memory.
+  // One spot per place it jams (the newest report): it replaces every spot
+  // its straight drive out (a body length) could not leave a turning radius
+  // from. Kept one per map cell, the spots a Bunker left every 0.5 to 1 m
+  // astride a rail fenced that drive both ways (fleet6-integ13, 2026-11-22).
+  // And the newest kMaxBlocked: a bounded memory.
+  const double site = params_.robot.size.x() + params_.robot.turningRadius();
   blocked_.erase(
       std::remove_if(blocked_.begin(), blocked_.end(),
                      [&](const BlockedSpot& spot) {
-                       return (spot.at - here).norm() < map_.getResolution();
+                       return (spot.at - here).norm() < site;
                      }),
       blocked_.end());
   if (blocked_.size() >= kMaxBlocked) blocked_.erase(blocked_.begin());
