@@ -13,6 +13,8 @@
 namespace mgg {
 namespace {
 using Clock = std::chrono::steady_clock;
+// Match the measured stopped-speed definition used by exploration scoring.
+constexpr double kStoppedSpeedMps = 0.05;
 // Records partial work too when deadline cancellation unwinds the search.
 struct PhaseTimer {
   double& elapsed;
@@ -266,12 +268,28 @@ bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to,
   // its map's y axis crosswise, and 0.3 m off the middle of a 1.7 m SubT
   // passage its own track read as walled up; it stood 17.7 minutes, and two
   // robots behind it (2026-11-14).
+  // Inside the robot's own body where it stands, while it stands, nothing
+  // else can be: what the map holds there is its own returns or the ground
+  // it rests on (orientedBoxPathStatus `standing`: a cell reaching past the
+  // body is still checked where the moving body enters it beyond). Tilted 15
+  // degrees in SubT's crosswise passage, a Bunker's every way back met such
+  // cells, turned occupied after it had stopped (fleet6-integ9-r1,
+  // 2026-11-20).
+  std::optional<OrientedBox> standing;
+  if (standing_pose_) {
+    standing.emplace();
+    standing->heading = (*standing_pose_)[3];
+    standing->size = robot_.physicalSize();
+    standing->center = standing_pose_->head<3>() +
+        robot_.physicalOffsetForHeading(standing->heading);
+  }
+  const OrientedBox* stands = standing ? &*standing : nullptr;
   OrientedBox body;
   body.heading = std::atan2(step.y(), step.x());
   body.size = bareBody();
   const Eigen::Vector3d offset = robot_.physicalOffsetForHeading(body.heading);
   const Eigen::Vector3d a = from.head<3>() + offset, b = to.head<3>() + offset;
-  if (orientedBoxPathStatus(map_, a, b, body, false, nullptr) == VoxelStatus::kOccupied)
+  if (orientedBoxPathStatus(map_, a, b, body, false, stands) == VoxelStatus::kOccupied)
     return false;
   // And the whole body against everything occupied, bar where its body met
   // what the map then held there: the map's error, the body stood there. A
@@ -289,7 +307,7 @@ bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to,
     return layer_.occupiedUnderBody(cell);
   };
   return orientedBoxPathStatus(map_, from.head<3>() + driven, to.head<3>() + driven, body,
-                               false, nullptr, false, std::nullopt, nullptr, false, nullptr,
+                               false, stands, false, std::nullopt, nullptr, false, nullptr,
                                &under_the_body) != VoxelStatus::kOccupied;
 }
 Eigen::Vector3d LocalPlanner::bareBody() const {
@@ -410,6 +428,8 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
     cache_.flushAll();
   zones_ = in.no_go_zones;
   track_.add(in.pose);
+  standing_pose_.reset();
+  if (in.pose.allFinite() && std::abs(in.speed_mps) < kStoppedSpeedMps) standing_pose_ = in.pose;
   LocalPlanResult result;
   LocalPlanProfile profile;
   profile.grid_profile_enabled = in.profile_grid;
@@ -508,8 +528,6 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       if (!timed_certify(prefix, in.no_go_zones)) prefix = LocalPathPlan{};
     }
   }
-  // Match the measured stopped-speed definition used by exploration scoring.
-  constexpr double kStoppedSpeedMps = 0.05;
   // A stopped executor can be trapped before an obsolete forward hairpin:
   // its retained horizon goes out and comes back, while the target is now
   // behind it. Keeping that loop prevents the controller from reaching the

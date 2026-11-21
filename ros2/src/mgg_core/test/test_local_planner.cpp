@@ -1153,6 +1153,40 @@ TEST(LocalPlanner, ItsWayBackIsCheckedAtTheHeadingItDroveThere) {
   EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
 }
 
+TEST(LocalPlanner, WhatTheMapHoldsInsideItsStandingBodyDoesNotHoldItThere) {
+  // Tilted in SubT's crosswise passage, a Bunker's every way back met cells
+  // inside its own body that had turned occupied after it stopped: its own
+  // returns or the ground it rests on; excusing them released all 154 refused
+  // cycles of the replayed stand (fleet6-integ9-r1, dback-i9-r1, 2026-11-20).
+  // Here a return inside its body, seen after it stopped, holds a column of
+  // the cell under its middle.
+  const auto wayBack = [](bool parked_behind) {
+    mgg_test::LocalScene s;
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+    const auto size = s.robot.getPlanningSize().head<2>();
+    for (int k = 0; k <= 60; ++k) {
+      const StateVec pose(-3 + 0.05 * k, 0, .5, 0);
+      planner.recordPose(pose);
+      s.layer.markDriven(pose.head<3>(), pose[3], size);
+    }
+    s.map.solids.emplace_back(Eigen::Vector3d(-0.14, 0.06, 0), Eigen::Vector3d(-0.06, 0.14, 1));
+    // Another robot come up behind it since, its face 6 cm off its tail.
+    if (parked_behind)
+      s.map.solids.emplace_back(Eigen::Vector3d(-0.9, -0.4, 0), Eigen::Vector3d(-0.56, 0.4, 1));
+    s.cache.flushAll();
+    auto in = s.inputs();
+    in.speed_mps = 0;
+    planner.plan(in, {});  // It stands there.
+    LocalPathPlan back;
+    for (double x = 0; x >= -1.5 - 1e-9; x -= 0.25) back.poses.push_back(StateVec(x, 0, .5, 0));
+    back.reverse.assign(back.poses.size(), true);
+    return planner.pathStillCertified(back, 0);
+  };
+  EXPECT_TRUE(wayBack(false));
+  // Something just behind its body, where it would back into: refused.
+  EXPECT_FALSE(wayBack(true));
+}
+
 TEST(LocalPlanner, APathOnFromItsOwnTrackCertifiesTheTrackAsDriven) {
   // Facing back out of a corridor it drove into, with rubble at the outline
   // of its track: the track fails the strict body checks, the open ground

@@ -231,7 +231,8 @@ class LocalPlanner {
   /// drove there, met what the map then held (GroundLayer::occupiedUnderBody).
   /// On its own track (`own_track`: the poses are the track's, headings as it
   /// drove) the whole body is swept at the heading it drove there, not turned
-  /// along the segment.
+  /// along the segment. Cells inside the robot's own body where it stands,
+  /// while it stands, are passed over (standing_pose_).
   bool drivenEdgeClear(const StateVec& from, const StateVec& to, bool own_track = false) const;
   /// The body less a map cell each side: a cell straddling the outline of a
   /// body that stands or drove there is not something in its way.
@@ -264,6 +265,10 @@ class LocalPlanner {
   std::optional<StandingStart> standing_;
   DependencyHalos halos_;
   RecentTrack track_;
+  /// Where the robot stands, while it stands (plan(), below the stopped
+  /// speed): what the map holds inside its body there is its own returns or
+  /// the ground it rests on (drivenEdgeClear).
+  std::optional<StateVec> standing_pose_;
   /// The follower swings the body this far off a path reversing round a
   /// turn: 0.45-0.55 m, twice over a pit's lip (SubT, 2026-10-22).
   static constexpr double kDropMarginM = 0.6;
