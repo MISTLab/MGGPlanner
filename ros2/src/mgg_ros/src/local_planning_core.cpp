@@ -170,7 +170,7 @@ MapChange LocalPlanningCore::place(const StateVec& anchor, bool* reset) {
   return change;
 }
 
-MapChange LocalPlanningCore::onOdometry(const StateVec& robot) {
+MapChange LocalPlanningCore::onOdometry(const StateVec& robot, double tilt) {
   ProfileScope callback_time(profile_grid_ ? &callback_profile_.total : nullptr);
   if (!robot.allFinite()) return MapChange{map_.revision(), {}, false};
   const StateVec anchor = anchorOf(robot);
@@ -179,7 +179,7 @@ MapChange LocalPlanningCore::onOdometry(const StateVec& robot) {
   if (!reset) merge(change, map_.recenter(anchor.head<3>()));
   if (!aerial_) {
     if (!reset) layer_.recenter(anchor.head<3>(), floorUnder(anchor));
-    planner_.recordPose(anchor);
+    planner_.recordPose(anchor, tilt);
     layer_.markDriven(anchor.head<3>(), anchor[3],
                       params_.robot.getPlanningSize().head<2>());
   }

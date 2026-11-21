@@ -323,6 +323,7 @@ struct Replay {
   std::unique_ptr<LocalPlanningCore> core;
   tf2::BufferCore tf;
   std::optional<StateVec> base;
+  double base_tilt = std::numeric_limits<double>::quiet_NaN();
   std::optional<Eigen::Vector3d> sensor;  // the last integrated scan's origin
   std::string odom_frame, boot;
   using Identity = std::tuple<std::string, std::uint64_t, std::uint64_t>;
@@ -460,7 +461,8 @@ struct Replay {
       return;
     }
     odom_frame = m.header.frame_id; base = pose;
-    if (core->onOdometry(pose).everything) {
+    base_tilt = mgg_ros::tiltFromQuaternion(m.pose.pose.orientation);
+    if (core->onOdometry(pose, base_tilt).everything) {
       ++resets;
       core_has_scan = false;
     }
@@ -581,7 +583,7 @@ struct Replay {
       clearTiming();
     if (!boot.empty() && boot != current_boot) {
       newCore(); publications.clear(); unreproduced.clear(); ++resets;
-      if (base) core->onOdometry(*base);
+      if (base) core->onOdometry(*base, base_tilt);
     }
     boot = current_boot;
     require(recorded.continuation == (recorded.request.session_id == core->sessionId()),

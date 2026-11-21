@@ -20,6 +20,9 @@ namespace mgg_ros {
 /// Yaw about z from a quaternion. Replaces tf::getYaw, which does not exist in
 /// ROS 2.
 double yawFromQuaternion(const geometry_msgs::msg::Quaternion& q);
+/// The angle between the body's up axis and the frame's (roll and pitch
+/// together), radians; NaN for a degenerate quaternion.
+double tiltFromQuaternion(const geometry_msgs::msg::Quaternion& q);
 
 geometry_msgs::msg::Pose toPoseMsg(const mgg::StateVec& state);
 mgg::StateVec fromPoseMsg(const geometry_msgs::msg::Pose& pose);

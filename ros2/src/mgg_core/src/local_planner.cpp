@@ -318,13 +318,13 @@ Eigen::Vector3d LocalPlanner::bareBody() const {
 }
 bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
                                               double heading, double drop_margin,
-                                              const StateVec* standing) const {
+                                              const StateVec* standing, bool rested) const {
   const Eigen::Vector3d body = position + robot_.offsetForHeading(heading);
   std::optional<StateVec> under = standing ? std::optional<StateVec>(*standing) : std::nullopt;
   if (under) under->head<3>() += robot_.offsetForHeading((*under)[3]);
   return !layer_.refusedUnder(body.head<2>(), heading,
                               robot_.getPlanningSize().head<2>(), drop_margin,
-                              under ? &*under : nullptr, &footprint_refusal_.column);
+                              under ? &*under : nullptr, &footprint_refusal_.column, rested);
 }
 bool LocalPlanner::footprintsOffRefusedTerrain(
     const LocalPathPlan& path) const {
@@ -359,6 +359,21 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     footprint_refusal_.turning = turning;
     return false;
   };
+  // On its own track (a reverse path), where its body rested with its tilt
+  // then within the limit: the footprint as it stood there, at the heading
+  // it drove there, refused only for ground changed since. Turned along the
+  // 0.13 m first segment of its way back, off the heading it stood at, the
+  // planning footprint's corner met a step column of the raised side of
+  // SubT's V-floored tube 0.76 m off its track, and every way back out was
+  // refused (fleet6-integ11-r2 robot_1, 821 s; spot sp-i11-tube3, 460 cycles).
+  const bool own_track = !path.reverse.empty() && path.reverse.front() &&
+                         planning_.max_footprint_tilt > 0;
+  const auto off = [&](const Eigen::Vector3d& at, double towards) {
+    if (own_track)
+      if (const auto rested = track_.restedAt(at.head<2>(), planning_.max_footprint_tilt))
+        return footprintOffRefusedTerrain(rested->head<3>(), (*rested)[3], margin, &start, true);
+    return footprintOffRefusedTerrain(at, towards, margin, &start);
+  };
   for (size_t i = 1; i < path.poses.size(); ++i) {
     const Eigen::Vector3d a = path.poses[i - 1].head<3>();
     const Eigen::Vector3d step = path.poses[i].head<3>() - a;
@@ -376,15 +391,14 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     const int turns =
         static_cast<int>(std::ceil(std::abs(turn) / (M_PI / 12)));
     for (int k = 1; k <= turns; ++k)
-      if (!footprintOffRefusedTerrain(a, heading + turn * k / turns, margin, &start))
+      if (!off(a, heading + turn * k / turns))
         return refused_at(along, true);
     heading = travel;
     // At most a map cell apart along the segment.
     const int samples = std::max(
         1, static_cast<int>(std::ceil(length / map_.getResolution())));
     for (int k = 1; k <= samples; ++k)
-      if (!footprintOffRefusedTerrain(a + step * (double(k) / samples),
-                                      heading, margin, &start))
+      if (!off(a + step * (double(k) / samples), heading))
         return refused_at(along + length * k / samples, false);
     along += length;
   }

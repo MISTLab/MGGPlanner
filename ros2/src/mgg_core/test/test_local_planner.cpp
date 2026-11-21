@@ -1873,6 +1873,93 @@ TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
       << "its nose swung over the drop beside";
 }
 
+// In SubT's V-floored tube a Bunker's way back set off along a 0.13 m first
+// segment off the heading it stood at (the last odometry pose a few cm off
+// its track), the footprint swung on the spot onto it and met the tube's
+// raised side, and every way back was refused for 821 s (fleet6-integ11-r2
+// robot_1). On its own track a pose its body rested on, at the heading it
+// drove there with its tilt then within the limit, is not refused for the
+// terrain under the footprint: it stood there.
+namespace {
+struct RestedScene {
+  mgg_test::LocalMap map;
+  PlanningParams planning = [] {
+    auto p = mgg_test::localPlanning();
+    p.max_footprint_tilt = 0.35;
+    p.max_footprint_step = 0.1;
+    return p;
+  }();
+  RobotParams robot = mgg_test::localRobot();
+  GroundLayer layer{map, planning, robot};
+  CertificationCache cache{dependencyHalos(robot, planning, 0.2, 5)};
+  // A drop beside the track, 0.6 m off its centre line, beyond what its body
+  // swept: a turn on the spot where it stands would put its corner within
+  // the drop margin of it.
+  RestedScene() { map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(-5, 0.6), Eigen::Vector2d(2, 2)); }
+  void judge() {
+    layer.reset({0, 0, 0.5}, 0);
+    layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  }
+  // Driven in along +x to x = 0, tilted `tilt` all the way.
+  void driveIn(LocalPlanner& planner, double tilt) {
+    for (double x = -3; x <= 1e-9; x += 0.05) {
+      planner.recordPose({x, 0, 0.5, 0}, tilt);
+      layer.markDriven({x, 0, 0.5}, 0, robot.getPlanningSize().head<2>());
+    }
+  }
+  // The way back as back_out builds it: from the pose 4 cm off the track's
+  // end, then along the track.
+  static LocalPathPlan wayBack() {
+    LocalPathPlan back;
+    back.poses.push_back(StateVec(0, 0.04, 0.5, 0));
+    for (double x = 0; x >= -2.5 - 1e-9; x -= 0.25) back.poses.push_back(StateVec(x, 0, 0.5, 0));
+    back.reverse.assign(back.poses.size(), true);
+    return back;
+  }
+};
+}  // namespace
+
+TEST(LocalPlanner, ItsWayBackOverWhereItRestedIsNotRefusedForTheTerrain) {
+  RestedScene s;
+  s.judge();
+  ASSERT_EQ(s.layer.verdict({-1, 0.7}), GroundVerdict::kRefusedDrop);
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  s.driveIn(planner, 0.2);
+  EXPECT_TRUE(planner.pathStillCertified(RestedScene::wayBack(), 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, WhereItRestedTiltedPastTheLimitItsWayBackIsStillChecked) {
+  RestedScene s;
+  s.judge();
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  s.driveIn(planner, 0.4);
+  EXPECT_FALSE(planner.pathStillCertified(RestedScene::wayBack(), 0));
+  EXPECT_STREQ(planner.lastRefusal(), "footprint_on_refused_terrain");
+  // No tilt measured: none rested within the limit.
+  LocalPlanner unmeasured(s.map, s.layer, s.cache, s.planning, s.robot);
+  for (double x = -3; x <= 1e-9; x += 0.05) unmeasured.recordPose({x, 0, 0.5, 0});
+  EXPECT_FALSE(unmeasured.pathStillCertified(RestedScene::wayBack(), 0));
+}
+
+TEST(LocalPlanner, GroundThatChangedOnItsTrackSinceItRestedThereIsStillRefused) {
+  RestedScene s;
+  s.map.hole.reset();
+  s.judge();
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  s.driveIn(planner, 0.2);
+  auto back = RestedScene::wayBack();
+  back.poses.front() = StateVec(0, 0, 0.5, 0);
+  ASSERT_TRUE(planner.pathStillCertified(back, 0)) << planner.lastRefusal();
+  // A pit has opened on the track since, under where the body stood.
+  s.map.pit = Eigen::AlignedBox2d(Eigen::Vector2d(-1.6, -0.1), Eigen::Vector2d(-1.4, 0.1));
+  s.layer.withdraw(MapChange{2, {Eigen::AlignedBox3d(Eigen::Vector3d(-2, -0.5, -2),
+                                                     Eigen::Vector3d(-1, 0.5, 2))}, false});
+  s.cache.flushAll();
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  EXPECT_FALSE(planner.pathStillCertified(back, 0));
+  EXPECT_STREQ(planner.lastRefusal(), "footprint_on_refused_terrain");
+}
+
 // Its tilt retreat left a Bunker 0.5 m from where it tripped, in the no-go
 // zone (2.2 m reach) round it: every root edge ended inside the zone, and
 // it stood there to the end (SubT, 2026-11-05). It leaves outward.

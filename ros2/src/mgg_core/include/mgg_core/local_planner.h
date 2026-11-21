@@ -174,9 +174,11 @@ class LocalPlanner {
   // all the executor may drive without a newer path. Failing this breaks
   // the commitment; failing only pathStillCertified withdraws the suffix.
   bool commitmentStillCertified(const LocalPathPlan&, double progress_m);
-  // Node calls for every odometry sample, not only each planning cycle.
-  void recordPose(const StateVec& pose) {
-    track_.add(pose);
+  // Node calls for every odometry sample, not only each planning cycle;
+  // `tilt`, the body's measured tilt (radians from upright), NaN if unknown.
+  void recordPose(const StateVec& pose,
+                  double tilt = std::numeric_limits<double>::quiet_NaN()) {
+    track_.add(pose, tilt);
     // The direction of travel, low-pass filtered and updated every 0.75 m
     // driven (OmniPlanner's exploring direction): which way "onward" is,
     // whichever end of the body leads.
@@ -241,14 +243,21 @@ class LocalPlanner {
   /// `heading`, stays off every column the ground layer exports as refused,
   /// and `drop_margin` clear of a drop, bar those under the footprint at
   /// `standing`, where the robot stands, while it comes no nearer them.
+  /// `rested`: the footprint is one the body rested on (GroundLayer::
+  /// refusedUnder).
   bool footprintOffRefusedTerrain(const Eigen::Vector3d& position,
                                   double heading, double drop_margin = 0,
-                                  const StateVec* standing = nullptr) const;
+                                  const StateVec* standing = nullptr,
+                                  bool rested = false) const;
   /// No planning footprint along the path, at most a map cell apart and
   /// turning on the spot at its vertices included, overlaps a column the
   /// ground layer exports as refused, nor comes within kDropMarginM of a
   /// drop (nor nearer one than its first pose stands), bar the columns
-  /// under its first pose's footprint while it comes no nearer them.
+  /// under its first pose's footprint while it comes no nearer them. On a
+  /// reverse path (its own track), a point within RecentTrack::kRestedM of a
+  /// pose its body rested on with its tilt then at most max_footprint_tilt
+  /// is checked as the body stood there, at the heading it drove there, and
+  /// only for ground changed since.
   bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
   Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
   /// Whether a root at `pose` departs as a hanging root: in the standing

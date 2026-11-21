@@ -184,6 +184,19 @@ bool PlannerNode::answerDronePlanRequest(
     }, [&](const Eigen::Vector3d& position) {
       return !open(navigation_from_deployment * position);
     });
+    // With no open viewpoint in its window and none remembered, the frontiers
+    // the ground robots share, at its flight height over them, where it has
+    // not been: the way there, as to a view it passed, over its flown trail.
+    // (With its own memory empty the drone had no goal at all and hovered in
+    // the hangar for 830 s: fleet6-integ11-r1, 2026-11-21.)
+    if (!answer.goal && drone_passed_.size() == 0 && aerial_home_height_m_ > 0) {
+      std::vector<Eigen::Vector3d> shared;
+      for (const auto& frontier : peerFrontiers()) {
+        const Eigen::Vector3d lifted = frontier + Eigen::Vector3d(0, 0, aerial_home_height_m_);
+        if (open(navigation_from_deployment * lifted)) shared.push_back(lifted);
+      }
+      drone_passed_.offerShared(shared);
+    }
     if (!answer.goal)
       for (const auto& point : drone_passed_.wayBack(drone_flown_,
                deployment_from_navigation * current_state_.head<3>(), stamp.seconds(), in_window))
@@ -262,7 +275,8 @@ bool PlannerNode::answerDronePlanRequest(
     // What the drone was sent to, and why.
     nlohmann::json payload = {
         {"source", answer.goal ? "viewpoint" : best_path_.empty() ? "none" :
-            !coverage_mode ? "roadmap" : "passed_view"},
+            !coverage_mode ? "roadmap" :
+            drone_passed_.targetShared() ? "shared_frontier" : "passed_view"},
         {"selector", {mgg::statusName(answer.report.status), answer.report.reason}},
         {"views", {open_views, snapshot.viewpoints.size()}},
         {"passed_views", drone_passed_.size()}, {"flown_nodes", drone_flown_.nodes().size()},
