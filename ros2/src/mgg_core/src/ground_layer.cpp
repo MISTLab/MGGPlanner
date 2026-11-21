@@ -216,19 +216,27 @@ void GroundLayer::markChanged(int i) {
   markPending(i);
 }
 void GroundLayer::withdrawDescendants() {
-  std::vector<std::vector<int>> children(columns_.size());
-  std::queue<int> queue;
-  for (int i = 0; i < static_cast<int>(columns_.size()); ++i) {
-    if (columns_[i].parent >= 0) children[columns_[i].parent].push_back(i);
-    if (columns_[i].dirty) queue.push(i);
+  // Children by parent (in index order), counting-sorted into buffers kept
+  // across calls: this runs on every map change.
+  const int n = static_cast<int>(columns_.size());
+  child_begin_.assign(n + 1, 0);
+  for (const auto& column : columns_)
+    if (column.parent >= 0) ++child_begin_[column.parent + 1];
+  for (int i = 0; i < n; ++i) child_begin_[i + 1] += child_begin_[i];
+  child_fill_.assign(child_begin_.begin(), child_begin_.end() - 1);
+  children_.resize(child_begin_[n]);
+  queue_.clear();
+  for (int i = 0; i < n; ++i) {
+    if (columns_[i].parent >= 0) children_[child_fill_[columns_[i].parent]++] = i;
+    if (columns_[i].dirty) queue_.push_back(i);
   }
-  while (!queue.empty()) {
-    const int i = queue.front();
-    queue.pop();
-    for (const int child : children[i]) {
+  for (std::size_t next = 0; next < queue_.size(); ++next) {
+    const int i = queue_[next];
+    for (int c = child_begin_[i]; c < child_begin_[i + 1]; ++c) {
+      const int child = children_[c];
       if (!columns_[child].dirty) {
         markPending(child);
-        queue.push(child);
+        queue_.push_back(child);
       }
     }
   }
@@ -255,9 +263,55 @@ void GroundLayer::setStandingStart(const std::optional<StandingStart>& standing)
     if (reads(old, center(i)) != reads(standing_, center(i))) markChanged(i);
   withdrawDescendants();
 }
+template <class Visit>
+bool GroundLayer::anyColumnNear(const Eigen::AlignedBox3d& region, Visit visit) const {
+  if (columns_.empty() || region.isEmpty()) return false;
+  // Each dependency contains its column's halo and at most an adjacent
+  // parent's halo. Scrolling keeps these world-coordinate dependencies.
+  // Accumulated remap drift matters at large world origins, where relative
+  // centre equality can preserve boxes across repeated sub-cell shifts.
+  // The spare index on each side covers arithmetic rounding;
+  // changeReaches remains the authority, including its inclusive-face slack.
+  const double reach = dependencyRadius() + resolution_ +
+                       retained_dependency_drift_ + 1e-9;
+  const double coordinate = std::max(origin_.cwiseAbs().maxCoeff(),
+      (origin_ + resolution_ * Eigen::Vector2d(width_, height_)).cwiseAbs().maxCoeff());
+  const double ulp = std::nextafter(coordinate,
+      std::numeric_limits<double>::infinity()) - coordinate;
+  // When floating-point coordinates cannot resolve cells reliably, preserve
+  // the full-scan predicate instead of relying on nominal index distances.
+  if (!region.min().allFinite() || !region.max().allFinite() ||
+      !std::isfinite(reach) || !std::isfinite(ulp) || ulp >= resolution_ / 4) {
+    for (int i = 0; i < static_cast<int>(columns_.size()); ++i)
+      if (visit(i)) return true;
+    return false;
+  }
+  const auto bound = [&](double value, double origin, int count, int spare) {
+    const double cell = std::floor((value - origin) / resolution_) + spare;
+    return static_cast<int>(std::clamp(cell, 0.0, double(count - 1)));
+  };
+  const int x0 = bound(region.min().x() - reach, origin_.x(), width_, -1);
+  const int x1 = bound(region.max().x() + reach, origin_.x(), width_, 1);
+  const int y0 = bound(region.min().y() - reach, origin_.y(), height_, -1);
+  const int y1 = bound(region.max().y() + reach, origin_.y(), height_, 1);
+  for (int y = y0; y <= y1; ++y)
+    for (int x = x0; x <= x1; ++x)
+      if (visit(y * width_ + x)) return true;
+  return false;
+}
+
 void GroundLayer::withdraw(const MapChange& change) {
-  for (int i = 0; i < static_cast<int>(columns_.size()); ++i)
-    if (changeReaches(change, columns_[i].dependency)) markChanged(i);
+  if (change.everything) {
+    for (int i = 0; i < static_cast<int>(columns_.size()); ++i) markChanged(i);
+  } else {
+    // A column is withdrawn when one of the boxes reaches its dependency;
+    // each box is tested against the columns near it only.
+    for (const auto& box : change.boxes)
+      anyColumnNear(box, [&](int i) {
+        if (boxReaches(box, columns_[i].dependency)) markChanged(i);
+        return false;
+      });
+  }
   withdrawDescendants();
 }
 
@@ -275,6 +329,9 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
   // and each column's verdict rests on the ground of the columns it checks.
   projection.setSupportedGroundOnly(true);
   projection.setOffsetProbes(false);
+  // The map does not change during a recheck: a column's step checks, one
+  // per direction, each project its centre again, answered from the first.
+  projection.setRecentProjectionMemo(true);
   // (later tier, squared distance from the robot, column): the executing
   // commitment's columns form tier 0.
   using Work = std::tuple<int, double, int>;
@@ -603,41 +660,9 @@ int GroundLayer::pendingCount() const {
 }
 bool GroundLayer::pending(const Eigen::AlignedBox3d& region) const {
   if (pending_count_ == 0) return false;
-  MapChange change;
-  change.boxes.push_back(region);
-  if (columns_.empty() || region.isEmpty()) return false;
-  const auto reaches = [&](const Column& c) {
-    return c.dirty && changeReaches(change, c.dependency);
-  };
-  // Each dependency contains its column's halo and at most an adjacent
-  // parent's halo. Scrolling keeps these world-coordinate dependencies.
-  // Accumulated remap drift matters at large world origins, where relative
-  // centre equality can preserve boxes across repeated sub-cell shifts.
-  // The spare index on each side covers arithmetic rounding;
-  // changeReaches remains the authority, including its inclusive-face slack.
-  const double reach = dependencyRadius() + resolution_ +
-                       retained_dependency_drift_ + 1e-9;
-  const double coordinate = std::max(origin_.cwiseAbs().maxCoeff(),
-      (origin_ + resolution_ * Eigen::Vector2d(width_, height_)).cwiseAbs().maxCoeff());
-  const double ulp = std::nextafter(coordinate,
-      std::numeric_limits<double>::infinity()) - coordinate;
-  // When floating-point coordinates cannot resolve cells reliably, preserve
-  // the full-scan predicate instead of relying on nominal index distances.
-  if (!region.min().allFinite() || !region.max().allFinite() ||
-      !std::isfinite(reach) || !std::isfinite(ulp) || ulp >= resolution_ / 4)
-    return std::any_of(columns_.begin(), columns_.end(), reaches);
-  const auto bound = [&](double value, double origin, int count, int spare) {
-    const double cell = std::floor((value - origin) / resolution_) + spare;
-    return static_cast<int>(std::clamp(cell, 0.0, double(count - 1)));
-  };
-  const int x0 = bound(region.min().x() - reach, origin_.x(), width_, -1);
-  const int x1 = bound(region.max().x() + reach, origin_.x(), width_, 1);
-  const int y0 = bound(region.min().y() - reach, origin_.y(), height_, -1);
-  const int y1 = bound(region.max().y() + reach, origin_.y(), height_, 1);
-  for (int y = y0; y <= y1; ++y)
-    for (int x = x0; x <= x1; ++x)
-      if (reaches(columns_[y * width_ + x])) return true;
-  return false;
+  return anyColumnNear(region, [&](int i) {
+    return columns_[i].dirty && boxReaches(region, columns_[i].dependency);
+  });
 }
 std::optional<double> GroundLayer::observedGroundHeight(
     const Eigen::Vector2d& position) const {

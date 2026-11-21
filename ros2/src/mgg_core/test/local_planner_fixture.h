@@ -23,6 +23,7 @@ class LocalMap : public TerrainFixture {
                                Eigen::Vector3d(8, 8, 4));
   }
   mgg::VoxelStatus getVoxelStatus(const Eigen::Vector3d& p) const override {
+    slowDown();
     if (delay_voxel_queries && (++voxel_queries % 1024 == 0))
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (solid(p, Eigen::Vector3d::Zero())) return mgg::VoxelStatus::kOccupied;
@@ -53,6 +54,7 @@ class LocalMap : public TerrainFixture {
   mgg::VoxelStatus getBoxStatus(const Eigen::Vector3d& p,
                                 const Eigen::Vector3d& size,
                                 bool stop) const override {
+    slowDown();
     if (solid(p, size)) return mgg::VoxelStatus::kOccupied;
     if (inHole(p))
       return stop && p.z() - size.z() / 2 <= hole_seen_to ? mgg::VoxelStatus::kUnknown
@@ -88,6 +90,7 @@ class LocalMap : public TerrainFixture {
   mgg::VoxelStatus getRayStatus(const Eigen::Vector3d& a,
                                 const Eigen::Vector3d& b, bool stop,
                                 Eigen::Vector3d& end) const override {
+    slowDown();
     // Downward rays only, as ground projection casts.
     if (inHole(a)) {
       end = Eigen::Vector3d(a.x(), a.y(), hole_seen_to);
@@ -130,6 +133,13 @@ class LocalMap : public TerrainFixture {
   bool unknown_beside_corridor = false, delay_voxel_queries = false;
   bool unknown_ground = false;
   mutable size_t voxel_queries = 0;
+  /// A slow map: 1 ms every 128 voxel, box and ray queries.
+  bool slow_queries = false;
+  mutable size_t slow_count = 0;
+  void slowDown() const {
+    if (slow_queries && ++slow_count % 128 == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   double wall_x = 2;
   bool wall = false, narrow = false, boundary_unknown = false,
        interior_unknown = false;

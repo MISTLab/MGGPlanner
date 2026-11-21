@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <set>
 #include <tuple>
@@ -1346,6 +1347,65 @@ TEST(VoxelWalk, IndexLimitIsInclusiveAndOutsideRejectsBeforeVisit) {
         }));
     EXPECT_EQ(calls, 0u);
   }
+}
+
+// Ground projections cast vertical rays down every column: walkVoxels takes
+// those through walkColumn, which must visit what the general walk visits,
+// in the same order, stop where it stops and refuse what it refuses: from
+// and to voxel faces (exactly and within the tie tolerance), up and down,
+// stopped after any visit, and at every work budget about the threshold.
+TEST(VoxelWalk, AColumnWalkVisitsWhatTheGeneralWalkVisits) {
+  const double resolution = 0.2;
+  std::mt19937 random(1122);
+  std::uniform_int_distribution<int> cell(-40, 40), offset(0, 4);
+  // Within a voxel, on its face, just off it either side, and a tie away.
+  const auto z_at = [&](int k) {
+    const double face = resolution * k;
+    switch (offset(random)) {
+      case 0: return face + 0.37 * resolution;
+      case 1: return face;
+      case 2: return std::nextafter(face, 1e9);
+      case 3: return std::nextafter(face, -1e9);
+      default: return face * (1 + 4 * std::numeric_limits<double>::epsilon());
+    }
+  };
+  using Visits = std::vector<std::array<std::int64_t, 3>>;
+  const auto walk = [&](bool general, const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+                        std::uint64_t budget, std::size_t stop_after, Visits& visits) {
+    const auto visit = [&](const mgg::VoxelIndex& v) {
+      visits.push_back({v.x, v.y, v.z});
+      return visits.size() < stop_after;
+    };
+    return general ? mgg::walkVoxelsAnyDirection(a, b, resolution, budget, visit)
+                   : mgg::walkVoxels(a, b, resolution, budget, visit);
+  };
+  int columns = 0;
+  const auto any = [](const mgg::VoxelIndex&) { return true; };
+  for (int trial = 0; trial < 4000; ++trial) {
+    // Column centres, as the ground layer's, anywhere inside a voxel, or on
+    // a voxel face (the general walk's, both sides of it).
+    const double x =
+        resolution * (cell(random) + (trial % 7 == 0 ? 0.0 : trial % 2 ? 0.5 : 0.123));
+    const double y = resolution * (cell(random) + (trial % 3 ? 0.5 : 0.877));
+    const Eigen::Vector3d a(x, y, z_at(cell(random) / 4));
+    const Eigen::Vector3d b(x, y, z_at(cell(random) / 4));
+    Visits all;
+    ASSERT_TRUE(walk(true, a, b, 1u << 22, SIZE_MAX, all));
+    columns += mgg::walkColumn(a, b, resolution, 1u << 22, any) >= 0;
+    const std::uint64_t crossings = static_cast<std::uint64_t>(
+        std::abs(std::floor(b.z() / resolution) - std::floor(a.z() / resolution)));
+    for (std::size_t stop = 1; stop <= all.size() + 1; ++stop)
+      for (std::uint64_t budget : {std::uint64_t{1u << 22}, 15 + 7 * crossings,
+                                   14 + 7 * crossings, std::uint64_t{all.size()},
+                                   std::uint64_t{all.size() > 0 ? all.size() - 1 : 0}}) {
+        Visits general, fast;
+        const bool general_ok = walk(true, a, b, budget, stop, general);
+        EXPECT_EQ(walk(false, a, b, budget, stop, fast), general_ok)
+            << a.transpose() << " -> " << b.transpose() << " budget " << budget;
+        EXPECT_EQ(fast, general) << a.transpose() << " -> " << b.transpose();
+      }
+  }
+  EXPECT_GT(columns, 2500);  // most trials took the column walk
 }
 
 TEST(NativeMolaGrid, RaySupercoverIncludesCornerCellsInBothDirections) {

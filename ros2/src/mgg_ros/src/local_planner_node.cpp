@@ -7,6 +7,7 @@
 
 #include <tf2/exceptions.h>
 
+#include "mgg_core/planning_budget.h"
 #include "mgg_ros/conversions.h"
 #include "mgg_ros/exploration_event.h"
 #include "mgg_ros/local_events.h"
@@ -93,6 +94,7 @@ LocalPlannerNode::LocalPlannerNode(const rclcpp::NodeOptions& options)
       "peer_positions", rclcpp::QoS(5),
       [this](geometry_msgs::msg::PoseArray::ConstSharedPtr msg) {
         const std::lock_guard<std::mutex> lock(mutex_);
+        const InputTimer input(*this);
         std::vector<Eigen::Vector3d> positions;
         for (const auto& pose : msg->poses)
           if (std::isfinite(pose.position.x) && std::isfinite(pose.position.y) &&
@@ -184,6 +186,7 @@ std::optional<Eigen::Isometry3d> LocalPlannerNode::lookup(
 
 void LocalPlannerNode::onOdometry(const nav_msgs::msg::Odometry& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   const StateVec base = mgg_ros::fromPoseMsg(msg.pose.pose);
   if (!base.allFinite() || msg.header.frame_id.empty()) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -213,16 +216,19 @@ void LocalPlannerNode::onOdometry(const nav_msgs::msg::Odometry& msg) {
 
 void LocalPlannerNode::onPointCloud(const sensor_msgs::msg::PointCloud2& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   integrateCloud(msg);
 }
 
 void LocalPlannerNode::onCameraInfo(const sensor_msgs::msg::CameraInfo& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   camera_info_ = msg;
 }
 
 void LocalPlannerNode::onDepth(const sensor_msgs::msg::Image& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   const std::int64_t ns = static_cast<std::int64_t>(msg.header.stamp.sec) *
                              1000000000LL + msg.header.stamp.nanosec;
   if (ns > 0 && last_depth_ns_ > 0 && ns >= last_depth_ns_ &&
@@ -262,11 +268,13 @@ void LocalPlannerNode::integrateCloud(const sensor_msgs::msg::PointCloud2& msg,
 
 void LocalPlannerNode::onFeedback(const mgg_msgs::msg::LocalPathFeedback& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   core_.onFeedback(fromFeedbackMsg(msg));
 }
 
 void LocalPlannerNode::onGuidance(const mgg_msgs::msg::GlobalGuidance& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   try {
     core_.setGuidance(fromGuidanceMsg(msg));
   } catch (const std::invalid_argument& error) {
@@ -276,6 +284,7 @@ void LocalPlannerNode::onGuidance(const mgg_msgs::msg::GlobalGuidance& msg) {
 
 void LocalPlannerNode::onNoGoZones(const geometry_msgs::msg::PoseArray& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   std::vector<Eigen::Vector2d> centres;
   for (const auto& pose : msg.poses)
     if (std::isfinite(pose.position.x) && std::isfinite(pose.position.y))
@@ -292,6 +301,7 @@ void LocalPlannerNode::onNoGoZones(const geometry_msgs::msg::PoseArray& msg) {
 
 void LocalPlannerNode::onSharedBlocked(const geometry_msgs::msg::PoseArray& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   std::vector<Eigen::Vector3d> spots;
   for (const auto& pose : msg.poses)
     if (std::isfinite(pose.position.x) && std::isfinite(pose.position.y) &&
@@ -304,6 +314,7 @@ void LocalPlannerNode::onSharedBlocked(const geometry_msgs::msg::PoseArray& msg)
 void LocalPlannerNode::onSetMode(const SetMode::Request& request,
                                  SetMode::Response& response) {
   const std::lock_guard<std::mutex> lock(mutex_);
+  const InputTimer input(*this);
   response.epoch = core_.epoch();
   LocalModeRequest mode;
   LocalModeResponse result;
@@ -338,10 +349,30 @@ void LocalPlannerNode::planCycle() {
   runPlan();
 }
 
+LocalPlannerNode::InputTimer::InputTimer(LocalPlannerNode& n) : node(n) {
+  node.input_since_ = Clock::now();
+}
+
+LocalPlannerNode::InputTimer::~InputTimer() {
+  if (node.input_since_) node.input_time_ += Clock::now() - *node.input_since_;
+  node.input_since_.reset();
+}
+
 void LocalPlannerNode::runPlan() {
+  // A plan a callback runs is the cycle's time, not the callback's: the
+  // callback's timer pauses for it.
+  const bool in_callback = input_since_.has_value();
+  if (in_callback) input_time_ += Clock::now() - *input_since_;
+  const double input_ms =
+      std::chrono::duration<double, std::milli>(input_time_).count();
+  input_time_ = {};
+  planAndPublish(input_ms);
+  if (in_callback) input_since_ = Clock::now();
+}
+
+void LocalPlannerNode::planAndPublish(double input_callbacks_ms) {
   const auto deadline =
-      Clock::now() + std::chrono::duration_cast<Clock::duration>(
-                         std::chrono::duration<double>(planning_budget_s_));
+      budgetDeadline(std::chrono::duration<double>(planning_budget_s_));
   auto result = core_.plan(deadline);
   if (result.path) {
     result.path->frame_id = odom_frame_;
@@ -384,7 +415,7 @@ void LocalPlannerNode::runPlan() {
   if (core_.mode() != LocalMode::kIdle)
     emitEvent("local_plan",
               localPlanPayload(result, core_.sessionId(), core_.requestId(),
-                               status.map_revision),
+                               status.map_revision, input_callbacks_ms),
               now().seconds());
   const std::string status_event = status.status + '\n' + status.reason +
                                    '\n' + status.session_id + '\n' +

@@ -18,5 +18,10 @@ int runLocalReplay(const std::filesystem::path& manifest,
                    bool profile_grid = false,
                    const std::filesystem::path& ground_dump = {},
                    double ground_dump_period_s = 1.0);
+// Replay only (mgg_local_replay --no-budgets; never the node): every
+// wall-clock budget of the planning cycle (mgg_core budgetDeadline) is
+// lifted for the rest of the process, so a cycle's decisions depend on the
+// recording alone. The decision-equality gate replays two builds this way.
+void liftPlanningBudgets();
 }  // namespace mgg
 #endif

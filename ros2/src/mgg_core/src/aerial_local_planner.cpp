@@ -7,6 +7,8 @@
 #include <queue>
 #include <vector>
 
+#include "mgg_core/planning_budget.h"
+
 namespace mgg {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -137,9 +139,8 @@ bool AerialLocalPlanner::commitmentStillCertified(const LocalPathPlan& path,
 LocalPlanResult AerialLocalPlanner::plan(const LocalPlanInputs& in) {
   const auto start = Clock::now();
   const auto deadline = std::min(
-      in.deadline, start + std::chrono::duration_cast<Clock::duration>(
-                               std::chrono::duration<double>(
-                                   kLocalPlanningBudgetS)));
+      in.deadline,
+      budgetDeadline(std::chrono::duration<double>(kLocalPlanningBudgetS)));
   zones_ = in.no_go_zones;
   LocalPlanResult result;
   try {

@@ -36,11 +36,14 @@ nlohmann::json localPlanProfilePayload(const LocalPlanProfile& profile);
 /// waiting_for_map or blocked from its status, else no_path;
 /// path_length_m is null without a path. Extras: epoch, sequence_id,
 /// extension_m (beyond the retained prefix), reverse_m, checks_complete,
-/// reason, and frontier_count when candidate scoring ran.
+/// reason, input_callbacks_ms (the node's input callback time since the
+/// previous cycle: with duration_ms, the thread's work per period), and
+/// frontier_count when candidate scoring ran.
 nlohmann::json localPlanPayload(const LocalPlanResult& result,
                                 const std::string& session_id,
                                 const std::string& request_id,
-                                std::uint64_t map_revision);
+                                std::uint64_t map_revision,
+                                double input_callbacks_ms);
 
 /// local_status: the C2a fields (stamp in seconds); extra
 /// guidance_sequence_id.

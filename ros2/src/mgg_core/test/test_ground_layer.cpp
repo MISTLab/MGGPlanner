@@ -2,18 +2,34 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
+#include <new>
 #include <optional>
+#include <queue>
 #include <random>
 #include <limits>
 #include <thread>
+#include <tuple>
 
 #include "mgg_core/ground_layer.h"
 #include "mgg_core/planning_cancellation.h"
 #include "terrain_fixture.h"
 #include "voxel_runs_map.h"
+
+// Every allocation of this test binary, counted (a work measure that does
+// not depend on timing: AWithdrawalAllocatesNothingOnceWarm).
+static std::atomic<std::size_t> g_allocations{0};
+void* operator new(std::size_t size) {
+  g_allocations.fetch_add(1, std::memory_order_relaxed);
+  if (void* p = std::malloc(size ? size : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace mgg {
 // The old implementation is the oracle: inspect every stored dependency,
@@ -55,6 +71,31 @@ struct GroundLayerPendingTestPeer {
   static std::pair<bool, Eigen::AlignedBox3d> withdrawal(const GroundLayer& layer,
                                                         int index) {
     return {layer.columns_[index].evaluated, layer.columns_[index].dependency};
+  }
+  // The old withdrawal: every column tested against every box, then the
+  // descendants of every pending column.
+  static void exhaustiveWithdraw(GroundLayer& layer, const MapChange& change) {
+    auto& columns = layer.columns_;
+    for (int i = 0; i < static_cast<int>(columns.size()); ++i)
+      if (changeReaches(change, columns[i].dependency)) layer.markChanged(i);
+    std::vector<std::vector<int>> children(columns.size());
+    std::queue<int> queue;
+    for (int i = 0; i < static_cast<int>(columns.size()); ++i) {
+      if (columns[i].parent >= 0) children[columns[i].parent].push_back(i);
+      if (columns[i].dirty) queue.push(i);
+    }
+    for (; !queue.empty(); queue.pop())
+      for (const int child : children[queue.front()])
+        if (!columns[child].dirty) {
+          layer.markPending(child);
+          queue.push(child);
+        }
+  }
+  // What a withdrawal leaves: each column's pending, measured and verdict.
+  static std::vector<std::tuple<bool, bool, GroundVerdict>> withdrawn(const GroundLayer& layer) {
+    std::vector<std::tuple<bool, bool, GroundVerdict>> out;
+    for (const auto& c : layer.columns_) out.emplace_back(c.dirty, c.measured, c.verdict);
+    return out;
   }
 };
 namespace {
@@ -322,6 +363,100 @@ TEST(GroundLayer, PendingFallsBackWhenWorldCoordinatesCannotResolveCells) {
       }
     }
   }
+}
+
+// withdraw tests each box against the columns near it only (anyColumnNear,
+// as pending does): it must leave what testing every column against every
+// box left, through the window's lifecycle, at accumulated remap drift and
+// where coordinates cannot resolve cells (a full pass then).
+void expectWithdrawOracle(const GroundLayer& layer, const Eigen::Vector3d& at) {
+  std::mt19937 random(523);
+  std::uniform_real_distribution<double> position(-3, 3), size(0, 1.5);
+  const double inf = std::numeric_limits<double>::infinity();
+  const auto dependencies = GroundLayerPendingTestPeer::dependencies(layer);
+  for (int i = 0; i < 120; ++i) {
+    MapChange change;
+    for (int b = 0; b <= i % 4; ++b) {
+      const Eigen::Vector3d low =
+          at + Eigen::Vector3d(position(random), position(random), position(random) / 2);
+      change.boxes.emplace_back(low, low + Eigen::Vector3d(size(random), size(random), size(random)));
+    }
+    if (i % 10 == 1) change.boxes.emplace_back();  // empty
+    if (i % 10 == 2)  // a scroll slab, unbounded across the window
+      change.boxes.emplace_back(Eigen::Vector3d(at.x() + 1.0, -inf, -inf),
+                                Eigen::Vector3d(at.x() + 1.2, inf, inf));
+    const auto& d = dependencies[(i * 37) % dependencies.size()];
+    if (i % 10 == 3 && !d.isEmpty()) {  // touching a dependency's corner, and just off one
+      change.boxes.emplace_back(d.max(), d.max());
+      const Eigen::Vector3d off = d.min() - Eigen::Vector3d::Constant(2e-9);
+      change.boxes.emplace_back(off, off);
+    }
+    auto bounded = layer, exhaustive = layer;
+    bounded.withdraw(change);
+    GroundLayerPendingTestPeer::exhaustiveWithdraw(exhaustive, change);
+    EXPECT_EQ(GroundLayerPendingTestPeer::withdrawn(bounded),
+              GroundLayerPendingTestPeer::withdrawn(exhaustive)) << "change " << i;
+    EXPECT_EQ(bounded.pendingCount(), exhaustive.pendingCount()) << "change " << i;
+  }
+}
+
+TEST(GroundLayer, BoundedWithdrawMatchesFullScan) {
+  LayerMap map([](double x) { return x > 0.8 ? 0.3 : 0.0; });
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({0.1, 0.1, 0.6}, 0);
+  finish(layer);
+  expectWithdrawOracle(layer, {0, 0, 0});
+  map.bounds->translate(Eigen::Vector3d(0.4, -0.2, 0));
+  layer.recenter({0.5, -0.1, 0.6}, 0);
+  expectWithdrawOracle(layer, {0.4, -0.2, 0});
+  finish(layer);
+  expectWithdrawOracle(layer, {0.4, -0.2, 0});
+  for (double world : {1e9, 1e16}) {
+    LayerMap far([](double) { return 0.0; });
+    far.bounds->translate(Eigen::Vector3d(world, 0, 0));
+    GroundLayer distant(far, planning(), robot());
+    distant.reset({world + 0.1, 0.1, 0.6}, 0);
+    for (int i = 0; i < 40 && world < 1e10; ++i) {
+      far.bounds->translate(Eigen::Vector3d(0.09, 0, 0));
+      distant.recenter({world + 0.1 + (i + 1) * 0.09, 0.1, 0.6}, 0);
+    }
+    expectWithdrawOracle(distant, {world + 1.0, 0, 0});
+  }
+}
+
+// Every scan and odometry step withdraws ground. Its work must not allocate
+// per column: it built a child list per parent column on every call, and
+// the local planner node's input callbacks paid for it (2026-11-22).
+TEST(GroundLayer, AWithdrawalAllocatesNothingOnceWarm) {
+  LayerMap map([](double) { return 0.0; });
+  map.bounds = Eigen::AlignedBox3d(Eigen::Vector3d(-4, -4, -2), Eigen::Vector3d(4, 4, 3));
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({0.1, 0.1, 0.6}, 0);
+  finish(layer);
+  ASSERT_GT(GroundLayerPendingTestPeer::parents(layer), 1000u);
+  const MapChange change = changeAt({1.1, 0.7, -0.1});
+  layer.withdraw(change);
+  finish(layer);
+  const std::size_t before = g_allocations.load();
+  layer.withdraw(change);
+  EXPECT_EQ(g_allocations.load() - before, 0u);
+  EXPECT_GT(layer.pendingCount(), 0);
+}
+
+// Each column's step checks, one per direction, all project its own centre
+// from its ground first: the same sample, the same map, the same answer.
+// A recheck casts it once (GroundProjection::setRecentProjectionMemo): on
+// this 400-column floor it cast 11959 ground rays, its centre 1 + 8 times a
+// column (2026-11-22); 7 of those 9 are answered from the first now.
+TEST(GroundLayer, ARecheckCastsAColumnsOwnProjectionOnce) {
+  LayerMap map([](double) { return 0.0; });
+  GroundLayer layer(map, planning(), robot());
+  layer.reset({0.1, 0.1, 0.6}, 0);
+  const auto before = map.ray_queries;
+  finish(layer);
+  ASSERT_EQ(layer.pendingCount(), 0);
+  ASSERT_EQ(layer.columnCount(), 400);
+  EXPECT_LE(map.ray_queries - before, 11959u - 7 * 400);
 }
 
 TEST(GroundLayer, CleanRecheckReturnsBeforeVisitingColumns) {

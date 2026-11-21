@@ -5,17 +5,13 @@
 #include <limits>
 #include <stdexcept>
 
+#include "mgg_core/planning_budget.h"
 #include "mgg_core/planning_cancellation.h"
 
 namespace mgg {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-Clock::time_point after(double seconds) {
-  return Clock::now() + std::chrono::duration_cast<Clock::duration>(
-                            std::chrono::duration<double>(seconds));
-}
 
 // A bounded repair retry is still one planning cycle. Count work from both
 // searches, including the optional inclusive geometry diagnostics. finish()
@@ -197,10 +193,6 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
   const StateVec anchor = anchorOf(robot);
   bool reset = false;
   MapChange change = place(anchor, &reset);
-  std::vector<Eigen::Vector3d> points;
-  points.reserve(scan.points.size());
-  for (const auto& p : scan.points)
-    if (p.allFinite()) points.push_back(p);
   // The other robots where they are reported, in this map's frame; left out
   // where their frame does not resolve.
   std::vector<RollingVoxelMap::PeerBody> peers;
@@ -213,7 +205,8 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
     }
   {
     ProfileScope timed(profile_grid_ ? &callback_profile_.scan_insertion : nullptr);
-    merge(change, map_.insertScan(points, scan.origin, anchor.head<3>(), peers));
+    // insertScan skips non-finite returns itself.
+    merge(change, map_.insertScan(scan.points, scan.origin, anchor.head<3>(), peers));
   }
   if (!aerial_) layer_.recenter(anchor.head<3>(), floorUnder(anchor));
   afterChange(change);
@@ -338,7 +331,8 @@ std::vector<Eigen::AlignedBox3d> LocalPlanningCore::commitmentDependencies()
 void LocalPlanningCore::recheckGround(Clock::time_point deadline) {
   if (layer_.pendingCount() == 0) return;
   const auto commitment = commitmentDependencies();
-  layer_.recheck(std::min(deadline, after(ground_recheck_s_)), commitment);
+  const std::chrono::duration<double> slice(ground_recheck_s_);
+  layer_.recheck(std::min(deadline, budgetDeadline(slice)), commitment);
   // Some of the commitment's columns are reached only late in the flood,
   // round an obstacle or a peer, or are cleared only when it completes
   // (unreachable). Pending work alone must not break the commitment before
@@ -348,7 +342,7 @@ void LocalPlanningCore::recheckGround(Clock::time_point deadline) {
                   [&](const Eigen::AlignedBox3d& box) {
                     return layer_.pending(box);
                   }))
-    layer_.recheck(std::min(deadline, after(ground_recheck_s_)), commitment);
+    layer_.recheck(std::min(deadline, budgetDeadline(slice)), commitment);
 }
 
 bool LocalPlanningCore::takeReplanRequest() {
@@ -472,7 +466,7 @@ std::optional<NoGoZones> LocalPlanningCore::zonesInOdom(
     reaches = zones_.reaches();
   }
   if (mode_ == LocalMode::kExplore) {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = clock_();
     for (const auto& spot : blocked_) {
       if (std::chrono::duration<double>(now - spot.when).count() >=
           blocked_forget_s_)
@@ -499,7 +493,7 @@ std::optional<NoGoZones> LocalPlanningCore::zonesInOdom(
 
 void LocalPlanningCore::setSharedBlocked(const std::vector<Eigen::Vector3d>& spots,
                                          const std::string& frame_id) {
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = clock_();
   bool moved = frame_id != shared_blocked_frame_ || spots.size() != shared_blocked_.size();
   std::vector<SharedBlocked> next;
   for (std::size_t i = 0; i < spots.size(); ++i) {
@@ -524,7 +518,7 @@ void LocalPlanningCore::setPeerBodies(const std::vector<Eigen::Vector3d>& positi
 
 std::vector<Eigen::Vector3d> LocalPlanningCore::blockedSpots() const {
   std::vector<Eigen::Vector3d> spots;
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = clock_();
   for (const auto& spot : blocked_) {
     const double left = blocked_forget_s_ -
         std::chrono::duration<double>(now - spot.when).count();
@@ -572,7 +566,7 @@ void LocalPlanningCore::noteBlocked(const LocalPathPlan* path) {
                      }),
       blocked_.end());
   if (blocked_.size() >= kMaxBlocked) blocked_.erase(blocked_.begin());
-  blocked_.push_back({here, std::chrono::steady_clock::now()});
+  blocked_.push_back({here, clock_()});
 }
 
 bool LocalPlanningCore::blockedHereBefore() const {
@@ -581,7 +575,7 @@ bool LocalPlanningCore::blockedHereBefore() const {
   // way on stays refused from there too would be backed up its whole track,
   // a spot each body length.
   const double reach = 3 * params_.robot.size.x();
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = clock_();
   return std::any_of(blocked_.begin(), blocked_.end(), [&](const BlockedSpot& spot) {
     return std::chrono::duration<double>(now - spot.when).count() < blocked_forget_s_ &&
            (spot.at - anchor_.head<2>()).norm() <= reach;
@@ -746,7 +740,8 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   in.braking = braking_;
   // Both searches share the first search's absolute cap. A retry must not
   // restart the planner's budget or alter the publication identity.
-  in.deadline = std::min(deadline, after(kLocalPlanningBudgetS));
+  in.deadline = std::min(
+      deadline, budgetDeadline(std::chrono::duration<double>(kLocalPlanningBudgetS)));
   if (!in.target && in.coarse_route.empty() && ground_recheck_s_ > 0 &&
       layer_.pendingCount() > 0 && Clock::now() < in.deadline &&
       (!planning_cancelled || !(*planning_cancelled)())) {
@@ -770,7 +765,8 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
       (!planning_cancelled || !(*planning_cancelled)())) {
     const int pending_before = layer_.pendingCount();
     const auto repair_start = Clock::now();
-    layer_.recheck(std::min(in.deadline, after(ground_recheck_s_)),
+    layer_.recheck(std::min(in.deadline,
+                            budgetDeadline(std::chrono::duration<double>(ground_recheck_s_))),
                    commitmentDependencies());
     ground_ms += std::chrono::duration<double, std::milli>(
         Clock::now() - repair_start).count();
