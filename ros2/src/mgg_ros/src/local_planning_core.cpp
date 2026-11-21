@@ -555,9 +555,9 @@ void LocalPlanningCore::withdrawAgainstZones(
   }
 }
 
-void LocalPlanningCore::noteBlocked(bool backing) {
-  planner_.noteBlocked(anchor_, backing);
-  if (backing) return;
+void LocalPlanningCore::noteBlocked(const LocalPathPlan* path) {
+  planner_.noteBlocked(anchor_, path);
+  if (path && !path->reverse.empty() && path->reverse.front()) return;
   const Eigen::Vector2d here = anchor_.head<2>();
   // One per map cell (the newer report), and the newest kMaxBlocked: a
   // bounded memory.
@@ -591,11 +591,9 @@ void LocalPlanningCore::onFeedback(const LocalFeedback& feedback) {
       feedback.progress_m < 0)
     return;
   if (feedback.blocked && have_pose_ && !aerial_) {
-    // Before the report retires anything: whether it was backing out.
+    // Before the report retires anything: the path it did not move on.
     const auto found = retained_.find(feedback.sequence_id);
-    noteBlocked(found != retained_.end() &&
-                !found->second.path.reverse.empty() &&
-                found->second.path.reverse.front());
+    noteBlocked(found != retained_.end() ? &found->second.path : nullptr);
   }
   if (feedback.refused) {
     if (feedback.sequence_id != 0) {
@@ -785,7 +783,7 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   // kept away) stands there, and its route ends as one with no way on.
   if (!result.path && result.stands_on_refused_terrain && !aerial_ &&
       !blockedHereBefore())
-    noteBlocked(false);
+    noteBlocked(nullptr);
   if (result.path) {
     const std::uint64_t sequence = next_sequence_++;
     retained_[sequence] = Retained{*result.path, false, false, false, standing_};

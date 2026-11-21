@@ -142,6 +142,12 @@ struct LocalPlanResult {
   // Attribution only: a backing-out escape was tried and found "no_track"
   // to follow or was "refused" by certification. Empty when not tried.
   std::string reverse_attempt;
+  // Attribution only, where the robot did not move (noteBlocked): the
+  // straight drive out of there went "ahead" or "back", or was "refused"
+  // (each way's refusal), or was "not_tried" (no path known, or the first
+  // block since a straight drive, in its body's circle where the drive set
+  // off). Empty when not judged.
+  std::string straight_attempt;
   // A stopped robot with somewhere to go and refused terrain under its
   // footprint on every way there: every candidate refused at its
   // certificate was refused for that (footprint_on_refused_terrain), or for
@@ -191,20 +197,22 @@ class LocalPlanner {
   }
   /// The certification check that refused the last path checked ("" if none).
   const char* lastRefusal() const { return certify_refusal_; }
-  /// The executor's report that the robot, commanded along a path, did not
-  /// move at `pose`: until it is out of its body's circle there
-  /// (RobotParams::turningRadius), the next path is the way back along its
-  /// own track (search). `backing` says the path was that way back: it is
-  /// not tried again.
-  void noteBlocked(const StateVec& pose, bool backing) {
-    if (backing) blocked_.reset();
-    else blocked_ = pose.head<2>();
-  }
+  /// The executor's report that the robot, commanded along `path` (null
+  /// when not known), did not move at `pose`: until it is out of its body's
+  /// circle there (RobotParams::turningRadius), the next path is the way
+  /// back along its own track (search). A path marked reverse was that way
+  /// back: it is not tried again. Any other known path is first followed by
+  /// a straight drive along its heading, ahead else back, a body length
+  /// within certified space, unless it is the first block since the last
+  /// straight drive and the robot is still in its body's circle where that
+  /// drive set off (that drive's: the way back then).
+  void noteBlocked(const StateVec& pose, const LocalPathPlan* path = nullptr);
   void reset() {
     track_.clear();
     travel_.setZero();
     travel_from_.reset();
     blocked_.reset();
+    straight_from_.reset();
     cache_.flushAll();
   }
   /// The robot stands in the standing disk (StandingStart, which the v2
@@ -294,8 +302,12 @@ class LocalPlanner {
   mutable CandidateRefusals::Terrain footprint_refusal_;
   Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
   std::optional<Eigen::Vector2d> travel_from_;
-  /// Where the robot last did not move as commanded (noteBlocked).
+  /// Where the robot last did not move as commanded (noteBlocked), whether
+  /// it drives straight out of there first, and where it last drove
+  /// straight out (until the next such report).
   std::optional<Eigen::Vector2d> blocked_;
+  bool straight_next_ = false;
+  std::optional<Eigen::Vector2d> straight_from_;
 };
 }  // namespace mgg
 #endif

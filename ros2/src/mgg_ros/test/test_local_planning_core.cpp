@@ -286,9 +286,25 @@ double nearest(const LocalPathPlan& path, const Eigen::Vector2d& point) {
   return distance;
 }
 
+/// The first answer to a report that a forward path did not move the robot:
+/// a straight drive along its heading, ahead, a body length (LocalPlanner);
+/// reported as not moving it either.
+void straightDidNotMoveIt(LocalPlanningCore& core, Executor& robot) {
+  const auto straight = core.plan(soon(5));
+  ASSERT_TRUE(straight.path) << straight.reason << " / " << straight.straight_attempt;
+  EXPECT_EQ(straight.reason, "straight out of where it did not move");
+  EXPECT_EQ(straight.straight_attempt, "ahead");
+  const auto& poses = straight.path->poses;
+  EXPECT_FALSE(straight.path->reverse.front());
+  EXPECT_NEAR((poses.back() - poses.front()).head<2>().norm(), core.params().robot.size.x(), 1e-6);
+  for (const auto& pose : poses) EXPECT_NEAR(pose[3], poses.front()[3], 1e-9);
+  robot.report("executing", straight.path->sequence_id);
+  robot.report("blocked", straight.path->sequence_id);
+}
+
 }  // namespace
 
-TEST(LocalPlanningCore, ABlockedReportSendsTheRobotBackTheWayItCame) {
+TEST(LocalPlanningCore, ABlockedReportSendsTheRobotStraightThenBackTheWayItCame) {
   // The executor's report of a robot that did not move as commanded:
   // nothing in the map changed, and the way on is certified.
   mgg_test::Corridor corridor;
@@ -303,6 +319,7 @@ TEST(LocalPlanningCore, ABlockedReportSendsTheRobotBackTheWayItCame) {
   robot.drive(*first.path, 2.0);
   const Eigen::Vector2d held = robot.at.head<2>();
   robot.report("blocked", first.path->sequence_id);
+  straightDidNotMoveIt(core, robot);
   const auto back = core.plan(soon(5));
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   EXPECT_EQ(back.path->kind, LocalPathKind::kStart);
@@ -348,6 +365,7 @@ TEST(LocalPlanningCore, ExplorationKeepsABodysRadiusFromWhereTheRobotDidNotMove)
   const Eigen::Vector2d held = robot.at.head<2>();
   EXPECT_LT(nearest(*first.path, held), 0.15);
   robot.report("blocked", first.path->sequence_id);
+  straightDidNotMoveIt(core, robot);
   const auto back = core.plan(soon(5));
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   ASSERT_TRUE(back.path->reverse.front());
@@ -375,6 +393,7 @@ TEST(LocalPlanningCore, ARobotStillInTheSpotItDidNotMoveAtIsBackedOutOfIt) {
   // disc was forgotten (SubT, fleet6-integ1-r1, 679.8 to 979.8 s); integ2's
   // robot_4 had crept 0.4 m on.
   for (const double crept : {1e-4, 0.02, 0.4}) {
+    SCOPED_TRACE(crept);
     mgg_test::Corridor corridor;
     LocalPlanningCore core(mgg_test::sceneParams());
     core.setGroundRecheckBudget(5);
@@ -397,6 +416,7 @@ TEST(LocalPlanningCore, ARobotStillInTheSpotItDidNotMoveAtIsBackedOutOfIt) {
     const Eigen::Vector2d held = robot.at.head<2>();
     robot.at.x() += crept;
     observe(core, corridor, robot.at, 1);
+    straightDidNotMoveIt(core, robot);
     const auto back = core.plan(soon(5));
     ASSERT_TRUE(back.path) << "crept " << crept << ": " << back.reason << " / "
                            << back.blocked_cause << " / " << back.reverse_attempt;
@@ -496,6 +516,7 @@ TEST(LocalPlanningCore, ExplorationTriesASpotAgainOnceItIsForgotten) {
   robot.drive(*first.path, 2.0);
   const Eigen::Vector2d held = robot.at.head<2>();
   robot.report("blocked", first.path->sequence_id);
+  straightDidNotMoveIt(core, robot);
   const auto back = core.plan(soon(5));
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   robot.drive(*back.path, mgg_test::pathLength(back.path->poses));

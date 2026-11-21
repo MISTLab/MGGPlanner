@@ -991,24 +991,30 @@ TEST(LocalPlanner, BacksOutFromWhereItDidNotMoveAsCommanded) {
   const auto on = planner.plan(in, {});
   ASSERT_TRUE(on.path) << on.reason;
   EXPECT_FALSE(on.path->reverse.front());
-  // Commanded along it, the robot did not move: back the way it came, to
-  // more than its length from there.
-  planner.noteBlocked(in.pose, false);
+  // Commanded along it, the robot did not move: straight along its heading
+  // first (WhereAPathDidNotMoveItItDrivesStraightFirst); that drive did not
+  // move it either: back the way it came, to more than its length from there.
+  planner.noteBlocked(in.pose, &*on.path);
+  const auto straight = planner.plan(in, {});
+  ASSERT_TRUE(straight.path) << straight.reason << " / " << straight.straight_attempt;
+  EXPECT_EQ(straight.straight_attempt, "ahead");
+  planner.noteBlocked(in.pose, &*straight.path);
   const auto back = planner.plan(in, {});
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   EXPECT_TRUE(back.path->reverse.front());
+  EXPECT_EQ(back.straight_attempt, "not_tried");
   EXPECT_EQ(back.path->poses.front(), in.pose);
   EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
   EXPECT_NEAR(back.path->poses.back().y(), 0, 1e-9);
   // Still there, it is still sent back.
   EXPECT_TRUE(planner.plan(in, {}).path->reverse.front());
   // The way back did not move it either: that is not tried again.
-  planner.noteBlocked(in.pose, true);
+  planner.noteBlocked(in.pose, &*back.path);
   const auto forward = planner.plan(in, {});
   ASSERT_TRUE(forward.path) << forward.reason;
   EXPECT_FALSE(forward.path->reverse.front());
   // Out of its body's circle round where it did not move, the robot plans on.
-  planner.noteBlocked(in.pose, false);
+  planner.noteBlocked(in.pose, &*on.path);
   in.pose.x() = -(s.robot.turningRadius() + 0.05);
   const auto away = planner.plan(in, {});
   ASSERT_TRUE(away.path) << away.reason;
@@ -1022,11 +1028,113 @@ TEST(LocalPlanner, WithNoTrackBackItPlansOnFromWhereItDidNotMove) {
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 0;
-  planner.noteBlocked(in.pose, false);
+  planner.noteBlocked(in.pose);
   const auto result = planner.plan(in, {});
   ASSERT_TRUE(result.path) << result.reason;
   EXPECT_FALSE(result.path->reverse.front());
   EXPECT_EQ(result.reverse_attempt, "no_track");
+}
+
+TEST(LocalPlanner, WhereAPathDidNotMoveItItDrivesStraightFirst) {
+  // Astride a rail head a Bunker turns only about 30 degrees off the rail,
+  // and RPP's tight arcs onto paths 4-12 degrees off its heading jam there
+  // too; backed out along the rail and sent on again it jammed again, for up
+  // to 15 minutes (integ12 r1 robot_1, r2 robot_4, 2026-11-21; spot
+  // rc-after-railramp-r2). Driven straight, ahead or back, it crosses.
+  struct Case { Eigen::Vector3d target; bool wall; };
+  // A path a few degrees off its heading; a turn to its left with a wall
+  // half a body length ahead of it: straight back.
+  for (const auto& c : {Case{{7, 0.8, .5}, false}, Case{{0, 7, .5}, true}}) {
+    mgg_test::LocalScene s;
+    if (c.wall) s.map.solids.emplace_back(Eigen::Vector3d(1.1, -1, 0), Eigen::Vector3d(1.5, 1, 1));
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+    for (double x = -3; x <= 0.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
+    auto in = s.inputs();
+    in.speed_mps = 0;
+    in.target = c.target;
+    const auto on = planner.plan(in, {});
+    ASSERT_TRUE(on.path) << on.reason;
+    if (!c.wall) {
+      const auto ahead = std::find_if(on.path->poses.begin(), on.path->poses.end(),
+                                      [](const StateVec& p) { return p.head<2>().norm() >= 1.0; });
+      ASSERT_NE(ahead, on.path->poses.end());
+      const double off = std::abs(std::atan2(ahead->y(), ahead->x())) * 180 / M_PI;
+      EXPECT_GT(off, 3.0);
+      EXPECT_LT(off, 13.0);
+    }
+    planner.noteBlocked(in.pose, &*on.path);
+    const auto out = planner.plan(in, {});
+    ASSERT_TRUE(out.path) << out.reason << " / " << out.straight_attempt;
+    EXPECT_EQ(out.reason, "straight out of where it did not move");
+    EXPECT_EQ(out.straight_attempt, c.wall ? "back" : "ahead");
+    for (size_t i = 0; i < out.path->poses.size(); ++i) {
+      EXPECT_EQ(out.path->reverse[i], c.wall);
+      EXPECT_NEAR(out.path->poses[i].y(), 0, 1e-9);
+      EXPECT_NEAR(out.path->poses[i][3], 0, 1e-9);
+    }
+    EXPECT_NEAR(out.path->poses.back().x(), c.wall ? -s.robot.size.x() : s.robot.size.x(), 1e-9);
+    if (c.wall) continue;
+    // The straight drive did not move it either: the way back along its track.
+    planner.noteBlocked(in.pose, &*out.path);
+    const auto back = planner.plan(in, {});
+    ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+    EXPECT_TRUE(back.path->reverse.front());
+    EXPECT_EQ(back.straight_attempt, "not_tried");
+  }
+}
+
+TEST(LocalPlanner, OnlyTheFirstBlockAfterAStraightDriveInItsCircleIsTakenForThatDrives) {
+  // Out of a rail jam it drove straight back, the next path turned it into
+  // the rail again 0.72 m on, and for 170 s every block there, within a
+  // body length of where it had driven straight out, was taken for that
+  // drive's: the way back (not certified), never straight
+  // (rc-after2-railnorth-r2, 2026-11-22).
+  ASSERT_LT(mgg_test::localRobot().turningRadius(), 0.7);
+  ASSERT_LT(0.7, mgg_test::localRobot().size.x());
+  for (const double driven : {0.3, 0.7}) {
+    SCOPED_TRACE(driven);
+    mgg_test::LocalScene s;
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+    for (double x = -3; x <= 0.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
+    auto in = s.inputs();
+    in.speed_mps = 0;
+    in.target = Eigen::Vector3d(7, 0.8, .5);
+    const auto on = planner.plan(in, {});
+    ASSERT_TRUE(on.path) << on.reason;
+    planner.noteBlocked(in.pose, &*on.path);
+    const auto out = planner.plan(in, {});
+    ASSERT_TRUE(out.path) << out.reason << " / " << out.straight_attempt;
+    ASSERT_EQ(out.straight_attempt, "ahead");
+    for (double x = 0.05; x <= driven + 1e-4; x += 0.05) planner.recordPose({x, 0, .5, 0});
+    in.pose.x() = driven;
+    const auto next = planner.plan(in, {});
+    ASSERT_TRUE(next.path) << next.reason;
+    EXPECT_FALSE(next.path->reverse.front());
+    planner.noteBlocked(in.pose, &*next.path);
+    if (driven < s.robot.turningRadius()) {
+      // Still in its body's circle where it did not move, it drove straight
+      // out again from there; that did not move it: the way back.
+      EXPECT_EQ(next.straight_attempt, "ahead");
+      const auto back = planner.plan(in, {});
+      ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
+      EXPECT_TRUE(back.path->reverse.front());
+      EXPECT_EQ(back.straight_attempt, "not_tried");
+      // The way back did not move it (not tried again), nor the path on
+      // after it: that block is not the straight drive's.
+      planner.noteBlocked(in.pose, &*back.path);
+      const auto again = planner.plan(in, {});
+      ASSERT_TRUE(again.path) << again.reason;
+      EXPECT_FALSE(again.path->reverse.front());
+      planner.noteBlocked(in.pose, &*again.path);
+    }
+    // Out of the circle where the straight drive set off, or not the first
+    // block since: straight along its heading again.
+    const auto straight = planner.plan(in, {});
+    ASSERT_TRUE(straight.path) << straight.reason << " / " << straight.straight_attempt;
+    EXPECT_EQ(straight.reason, "straight out of where it did not move");
+    EXPECT_EQ(straight.straight_attempt, "ahead");
+    EXPECT_NEAR(straight.path->poses.back().x(), driven + s.robot.size.x(), 1e-9);
+  }
 }
 
 TEST(LocalPlanner, GroundTheRobotHasDrivenStaysTraversable) {
@@ -1145,7 +1253,7 @@ TEST(LocalPlanner, ItsWayBackIsCheckedAtTheHeadingItDroveThere) {
   auto in = s.inputs();
   in.pose = {0, 0.06, .5, 0};
   in.speed_mps = 0;
-  planner.noteBlocked(in.pose, false);
+  planner.noteBlocked(in.pose);
   const auto back = planner.plan(in, {});
   ASSERT_TRUE(back.path) << back.reason << " / " << back.blocked_cause << " / "
                          << back.reverse_attempt;
@@ -1854,12 +1962,12 @@ TEST(LocalPlanner, OverADropOnlyBackingOffIsCertified) {
   moving.speed_mps = 0.6;
   EXPECT_FALSE(planner.plan(moving, {}).stands_on_refused_terrain);
   // As the driver has it: back the way it came, more than its length.
-  planner.noteBlocked(in.pose, false);
+  planner.noteBlocked(in.pose);
   const auto back = planner.plan(in, {});
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   EXPECT_TRUE(back.path->reverse.front());
   EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
-  planner.noteBlocked(in.pose, true);
+  planner.noteBlocked(in.pose, &*back.path);
   const auto certified = [&](const StateVec& to, bool reverse) {
     LocalPathPlan path;
     path.poses = {StateVec(0, 0, 0.5, 0), to};
@@ -2006,7 +2114,7 @@ TEST(LocalPlanner, BacksOutOfAZoneItStandsInTheWayItCame) {
     in.no_go_zones.set({zone.centre}, zone.reach);
     ASSERT_TRUE(in.no_go_zones.inside(in.pose.head<3>()));
     ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
-    if (zone.reported) planner.noteBlocked(in.pose, false);
+    if (zone.reported) planner.noteBlocked(in.pose);
     const auto back = planner.plan(in, {});
     ASSERT_TRUE(back.path) << zone.what << ": " << back.reason << " / "
                            << back.blocked_cause << " / " << back.reverse_attempt;

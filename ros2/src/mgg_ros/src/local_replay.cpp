@@ -696,6 +696,7 @@ struct Replay {
     // paths whatever this build publishes.
     if (!result.blocked_cause.empty()) row["blocked_cause"] = result.blocked_cause;
     if (!result.reverse_attempt.empty()) row["reverse_attempt"] = result.reverse_attempt;
+    if (!result.straight_attempt.empty()) row["straight_attempt"] = result.straight_attempt;
     row["executing_sequence_id"] = core->executingSequenceId();
     if (base) row["pose"] = {(*base)[0], (*base)[1], (*base)[2], (*base)[3]};
     return row;

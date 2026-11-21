@@ -426,6 +426,24 @@ bool LocalPlanner::commitmentStillCertified(const LocalPathPlan& path,
   auto remaining = remainingCommitment(path, progress);
   return certify(remaining, zones_);
 }
+void LocalPlanner::noteBlocked(const StateVec& pose, const LocalPathPlan* path) {
+  // A block is that straight drive's (the way back along its track then,
+  // not the same drive) only if it is the first since the drive and the
+  // robot is still in its body's circle where the drive set off. Taken for
+  // it anywhere within a body length, for good, a robot that drove out and
+  // jammed again 0.72 m on stood 170 s (rc-after2-railnorth-r2); remembered
+  // to the next block alone, a block 17 s and 7 m on was taken for it (its
+  // replay).
+  const bool after_straight =
+      straight_from_ && (pose.head<2>() - *straight_from_).norm() <= robot_.turningRadius();
+  straight_from_.reset();
+  if (path && !path->reverse.empty() && path->reverse.front()) {
+    blocked_.reset();
+    return;
+  }
+  straight_next_ = path && !after_straight;
+  blocked_ = pose.head<2>();
+}
 LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
                                    const MapChange& change) {
   const auto start = Clock::now();
@@ -683,9 +701,49 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   if (blocked_ &&
       (in.pose.head<2>() - *blocked_).norm() > robot_.turningRadius())
     blocked_.reset();
-  const bool blocked_here = blocked_ && prefix.poses.empty() &&
-                            planning_.departure_reverse_allowed;
-  if (blocked_here && back_out()) return result;
+  const bool blocked_here = blocked_ && prefix.poses.empty();
+  // A robot whose path did not move it first drives straight along its
+  // heading, ahead else back, a body length within certified space, before
+  // the next path. Astride a rail head a Bunker turns only about 30 degrees
+  // off the rail (the real track ends' geometry), and the way on, planned
+  // again from there, turned or arced it into the same jam for up to 15
+  // minutes (integ12, 2026-11-21); driven straight it crosses the rail.
+  const auto straight_out = [&]() -> bool {
+    result.straight_attempt = "refused";
+    for (const bool back : {false, true}) {
+      if (back && !planning_.departure_reverse_allowed) break;
+      const double heading = in.pose[3] + (back ? M_PI : 0.0);
+      const auto end = onLocalGround(
+          in.pose.head<3>() +
+          robot_.size.x() * Eigen::Vector3d(std::cos(heading), std::sin(heading), 0));
+      result.straight_attempt += back ? " back:" : " ahead:";
+      if (!end) {
+        result.straight_attempt += "no_ground";
+        continue;
+      }
+      auto path = identity;
+      path.poses = {in.pose};
+      const int steps = static_cast<int>(std::ceil(robot_.size.x() / 0.25));
+      for (int k = 1; k <= steps; ++k) {
+        StateVec p = in.pose;
+        p.head<3>() += (*end - in.pose.head<3>()) * (double(k) / steps);
+        path.poses.push_back(p);
+      }
+      path.reverse.assign(path.poses.size(), back);
+      path.reaches_goal = target && (*end - *target).norm() <= in.goal_tolerance_m;
+      if (publish(path)) {
+        result.reason = "straight out of where it did not move";
+        result.straight_attempt = back ? "back" : "ahead";
+        straight_from_ = in.pose.head<2>();
+        return true;
+      }
+      result.straight_attempt += certify_refusal_;
+    }
+    return false;
+  };
+  if (blocked_here && !straight_next_) result.straight_attempt = "not_tried";
+  if (blocked_here && straight_next_ && straight_out()) return result;
+  if (blocked_here && planning_.departure_reverse_allowed && back_out()) return result;
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   if (layer_.pending(dependency(root, root))) {
     result.status = LocalStatus::kWaitingForMap;
