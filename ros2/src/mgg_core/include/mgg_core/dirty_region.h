@@ -60,6 +60,20 @@ struct MapChange {
 /// Whether `change` reaches the closed box `dependency`, touching included.
 bool changeReaches(const MapChange& change,
                    const Eigen::AlignedBox3d& dependency);
+/// Whether the closed box `changed`, one of a change's boxes, reaches the
+/// closed box `dependency` (changeReaches without `everything`). Inline:
+/// withdrawals test it per box and column.
+inline bool boxReaches(const Eigen::AlignedBox3d& changed,
+                       const Eigen::AlignedBox3d& dependency) {
+  // Floating-point slack for inclusive reach: box faces computed from voxel
+  // keys and from dependency arithmetic may differ by rounding. Erring
+  // towards reach withdraws more, never less.
+  constexpr double kReachTolerance = 1e-9;
+  if (changed.isEmpty() || dependency.isEmpty()) return false;
+  const Eigen::Vector3d slack = Eigen::Vector3d::Constant(kReachTolerance);
+  return ((changed.min() - slack).array() <= dependency.max().array()).all() &&
+         ((dependency.min() - slack).array() <= changed.max().array()).all();
+}
 
 }  // namespace mgg
 

@@ -166,6 +166,10 @@ class GroundLayer {
   void markChanged(int index);
   void replaceColumn(int index, const Column& checked);
   void withdrawDescendants();
+  /// Calls visit(i) for every column whose dependency may reach `region`
+  /// (and possibly others), until one returns true; whether one did.
+  template <class Visit>
+  bool anyColumnNear(const Eigen::AlignedBox3d& region, Visit visit) const;
   /// Whether the voxel of column `index` holding height z is known free.
   bool seenUnder(int index, double z) const;
   /// Whether a floor `height` under another is a step down from it by the
@@ -187,6 +191,10 @@ class GroundLayer {
   // Bound their accumulated XY displacement without adding a spatial index.
   double retained_dependency_drift_ = 0;
   std::vector<Column> columns_;
+  // withdrawDescendants' scratch, kept to spare an allocation per change:
+  // each column's children (child_begin_ ranges into children_) and the
+  // columns withdrawn.
+  std::vector<int> child_begin_, child_fill_, children_, queue_;
   // World cell -> the floor height the robot stood on there.
   std::map<std::pair<long, long>, double> driven_;
   std::set<std::pair<long, long>> swept_;

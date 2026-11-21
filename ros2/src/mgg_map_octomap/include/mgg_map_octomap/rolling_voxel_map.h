@@ -173,7 +173,9 @@ class RollingVoxelMap : public MapInterface {
 
  private:
   bool inWindow(std::int64_t x, std::int64_t y, std::int64_t z) const;
+  /// The storage slot of a voxel in the window (only those).
   std::size_t slot(std::int64_t x, std::int64_t y, std::int64_t z) const;
+  void setOrigin(const VoxelKey& origin);
   VoxelStatus status(std::int64_t x, std::int64_t y, std::int64_t z) const;
   /// The window voxel holding `p`, max faces included.
   bool cellOf(const Eigen::Vector3d& p, VoxelKey& key) const;
@@ -192,8 +194,10 @@ class RollingVoxelMap : public MapInterface {
   std::array<std::int64_t, 3> dims_{};
   bool placed_ = false;
   bool has_data_ = false;
-  /// Key of the window's min voxel.
+  /// Key of the window's min voxel, and its slot coordinates (the key
+  /// modulo dims_), kept with it by setOrigin.
   VoxelKey origin_;
+  std::array<std::int64_t, 3> ring_{};
   std::uint64_t revision_ = 0;
   std::vector<float> log_odds_;
   std::vector<VoxelStatus> status_;

@@ -14,11 +14,6 @@ std::int32_t floorToKey(double scaled) {
   if (f >= hi) return std::numeric_limits<std::int32_t>::max();
   return static_cast<std::int32_t>(f);
 }
-
-// Floating-point slack for inclusive reach: box faces computed from voxel
-// keys and from dependency arithmetic may differ by rounding. Erring towards
-// reach withdraws more, never less.
-constexpr double kReachTolerance = 1e-9;
 }  // namespace
 
 VoxelKey keyOf(const Eigen::Vector3d& p, double resolution) {
@@ -35,14 +30,8 @@ Eigen::Vector3d centerOf(const VoxelKey& key, double resolution) {
 bool changeReaches(const MapChange& change,
                    const Eigen::AlignedBox3d& dependency) {
   if (change.everything) return true;
-  if (dependency.isEmpty()) return false;
-  const Eigen::Vector3d slack = Eigen::Vector3d::Constant(kReachTolerance);
-  for (const auto& box : change.boxes) {
-    if (box.isEmpty()) continue;
-    if (((box.min() - slack).array() <= dependency.max().array()).all() &&
-        ((dependency.min() - slack).array() <= box.max().array()).all())
-      return true;
-  }
+  for (const auto& box : change.boxes)
+    if (boxReaches(box, dependency)) return true;
   return false;
 }
 

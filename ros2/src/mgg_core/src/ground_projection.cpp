@@ -73,12 +73,12 @@ double GroundProjection::castProjection(Eigen::Vector3d& sample,
   // The centre plus four local offsets, so a sample straddling a small hole
   // still finds ground without probing onto distant sidewalks or kerbs.
   const double probe_offset = probeOffset(map_);
-  const std::vector<Eigen::Vector3d> extra_samples = {
-      {0.0, 0.0, probe_offset},
-      {probe_offset, 0.0, probe_offset},
-      {-probe_offset, 0.0, probe_offset},
-      {0.0, probe_offset, probe_offset},
-      {0.0, -probe_offset, probe_offset}};
+  const std::array<Eigen::Vector3d, 5> extra_samples = {
+      Eigen::Vector3d(0.0, 0.0, probe_offset),
+      Eigen::Vector3d(probe_offset, 0.0, probe_offset),
+      Eigen::Vector3d(-probe_offset, 0.0, probe_offset),
+      Eigen::Vector3d(0.0, probe_offset, probe_offset),
+      Eigen::Vector3d(0.0, -probe_offset, probe_offset)};
 
 
   // With the per-plan column cache, the central ray is the one footprint

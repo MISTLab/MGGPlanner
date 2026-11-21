@@ -197,10 +197,6 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
   const StateVec anchor = anchorOf(robot);
   bool reset = false;
   MapChange change = place(anchor, &reset);
-  std::vector<Eigen::Vector3d> points;
-  points.reserve(scan.points.size());
-  for (const auto& p : scan.points)
-    if (p.allFinite()) points.push_back(p);
   // The other robots where they are reported, in this map's frame; left out
   // where their frame does not resolve.
   std::vector<RollingVoxelMap::PeerBody> peers;
@@ -213,7 +209,8 @@ MapChange LocalPlanningCore::onScan(const OdomScan& scan,
     }
   {
     ProfileScope timed(profile_grid_ ? &callback_profile_.scan_insertion : nullptr);
-    merge(change, map_.insertScan(points, scan.origin, anchor.head<3>(), peers));
+    // insertScan skips non-finite returns itself.
+    merge(change, map_.insertScan(scan.points, scan.origin, anchor.head<3>(), peers));
   }
   if (!aerial_) layer_.recenter(anchor.head<3>(), floorUnder(anchor));
   afterChange(change);

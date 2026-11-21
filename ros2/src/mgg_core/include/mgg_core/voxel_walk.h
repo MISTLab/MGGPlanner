@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 
 #include <Eigen/Dense>
@@ -38,6 +39,81 @@ inline bool voxelIndexOf(const Eigen::Vector3d& p, double resolution,
   return true;
 }
 
+/// The voxels a segment touches when it runs along the z axis through the
+/// inside of a column of voxels (x and y equal at both ends, neither on a
+/// voxel face): the visits, order and result of walkVoxelsAnyDirection,
+/// without its per-step bookkeeping for other axes. Ground projections
+/// cast such rays down every column. -1 where the segment is not one.
+template <class F>
+int walkColumn(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+               double resolution, std::uint64_t max_work, F& visit) {
+  const auto on_face = [](double scaled) {
+    return std::abs(scaled - std::round(scaled)) <=
+           16.0 * std::numeric_limits<double>::epsilon() *
+               std::max(1.0, std::abs(scaled));
+  };
+  if (a.x() != b.x() || a.y() != b.y() || a.z() == b.z()) return -1;
+  VoxelIndex current, target;
+  if (!voxelIndexOf(a, resolution, current) ||
+      !voxelIndexOf(b, resolution, target) || on_face(a.x() / resolution) ||
+      on_face(a.y() / resolution))
+    return -1;
+  const std::uint64_t crossings = static_cast<std::uint64_t>(
+      target.z >= current.z ? target.z - current.z : current.z - target.z);
+  if (max_work < 15 || crossings > (max_work - 15) / 7) return 0;
+  const double direction = b.z() - a.z();
+  const int step = direction > 0.0 ? 1 : -1;
+  double next = (resolution * double(current.z + (step > 0)) - a.z()) / direction;
+  const double delta = resolution / std::abs(direction);
+  std::int64_t end_low = target.z, end_high = target.z;
+  if (on_face(b.z() / resolution)) {
+    end_high = std::llround(b.z() / resolution);
+    end_low = end_high - 1;
+  }
+  // Visited cells of the end's range (at most two) and of the start (the
+  // start's and, on a face, the one under it): visited once each.
+  std::int64_t end_seen[2];
+  int end_seen_count = 0;
+  std::int64_t initial[2];
+  int initial_count = 0;
+  std::uint64_t work = 0;
+  // 1: go on, 0: the visitor stopped, -2: out of work.
+  const auto call = [&](std::int64_t z) {
+    if (++work > max_work) return -2;
+    if (z >= end_low && z <= end_high &&
+        !(end_seen_count > 0 && end_seen[0] == z) &&
+        !(end_seen_count > 1 && end_seen[1] == z))
+      end_seen[end_seen_count++] = z;
+    return visit(VoxelIndex{current.x, current.y, z}) ? 1 : 0;
+  };
+  // The start: with it on a face, the cell under the face first.
+  const bool start_on_face = on_face(a.z() / resolution);
+  for (const std::int64_t z : {current.z - 1, current.z}) {
+    if (z < current.z && !start_on_face) continue;
+    initial[initial_count++] = z;
+    const int action = call(z);
+    if (action <= 0) return action == 0 ? 1 : 0;
+  }
+  while (current.z != target.z) {
+    if (!std::isfinite(next)) return 0;
+    const std::int64_t z = current.z + step;
+    if (!(initial[0] == z || (initial_count > 1 && initial[1] == z))) {
+      const int action = call(z);
+      if (action <= 0) return action == 0 ? 1 : 0;
+    }
+    current.z = z;
+    next += delta;
+  }
+  for (auto z = end_low; z <= end_high; ++z) {
+    if ((end_seen_count > 0 && end_seen[0] == z) ||
+        (end_seen_count > 1 && end_seen[1] == z))
+      continue;
+    if (++work > max_work) return 0;
+    if (!visit(VoxelIndex{current.x, current.y, z})) return 1;
+  }
+  return 1;
+}
+
 /// Calls `visit` on every voxel the closed segment from `a` to `b` touches,
 /// in order: where it passes through an edge or a corner, every voxel
 /// meeting there, and where it lies on a grid plane, the voxels on both
@@ -45,8 +121,8 @@ inline bool voxelIndexOf(const Eigen::Vector3d& p, double resolution,
 /// visit, for an invalid segment or one that would visit more than
 /// `max_work` voxels; true otherwise.
 template <class F>
-bool walkVoxels(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
-                double resolution, std::uint64_t max_work, F visit) {
+bool walkVoxelsAnyDirection(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+                            double resolution, std::uint64_t max_work, F visit) {
   VoxelIndex current, target;
   if (!voxelIndexOf(a, resolution, current) ||
       !voxelIndexOf(b, resolution, target))
@@ -217,6 +293,15 @@ bool walkVoxels(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
         if (!visit(touched)) return true;
       }
   return true;
+}
+
+/// walkVoxelsAnyDirection, by walkColumn where it applies.
+template <class F>
+bool walkVoxels(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+                double resolution, std::uint64_t max_work, F visit) {
+  const int column = walkColumn(a, b, resolution, max_work, visit);
+  return column >= 0 ? column == 1
+                     : walkVoxelsAnyDirection(a, b, resolution, max_work, visit);
 }
 
 }  // namespace mgg
