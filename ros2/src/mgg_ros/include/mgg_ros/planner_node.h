@@ -182,10 +182,14 @@ class PlannerNode : public rclcpp::Node {
   static constexpr std::size_t kFrontiersSent = 16;
   std::vector<Eigen::Vector3d> peerFrontiers() const;
   /// What this robot sends: the open frontiers of its map between
-  /// kTrailSeenM and kFrontierReachM of a ground trail that are another
+  /// kViewRangeM and kFrontierReachM of a ground trail that are another
   /// ground robot's (Ownership), the kFrontiersSent nearest to those
   /// robots, nearest first (deployment frame).
   std::vector<Eigen::Vector3d> sharedFrontiers() const;
+  /// A frontier another robot shares within this of a ground robot's trail
+  /// is seen: the view range, the floor a robot sees round its trail. Only
+  /// beyond it is a shared frontier a way on.
+  static constexpr double kViewRangeM = 10.0;
   // The local planner's last report was a path that only follows another
   // robot's trail: nothing fresh, but not nothing to do. Then only a way on
   // is a target, never a frontier outside the band.
