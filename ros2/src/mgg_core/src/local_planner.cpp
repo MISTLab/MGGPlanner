@@ -667,6 +667,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
                       standing_ ? &*standing_ : nullptr,
                       StandingTurnBody::kWholeCellInDisk);
   });
+  // Where it has room to turn round, its track reaches back at least to
+  // here (RecentTrack::markRefuge): the way out of a dead end it drove into.
+  if (planning_.departure_reverse_allowed && room(in.pose)) track_.markRefuge();
   // Reverse is an escape to the first turn refuge along the robot's own
   // track, never a new reverse plan through unexplored space. Validate all
   // of it against today's map.

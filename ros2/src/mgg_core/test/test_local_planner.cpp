@@ -1001,6 +1001,40 @@ TEST(LocalPlanner, DrivesBackwardsOutOfAPocketTooNarrowToTurnIn) {
   EXPECT_LT(result.path->poses.back().x(), 3.5);
 }
 
+// A dead end deeper than its last 10 m of track: backed out along that,
+// the robot ran out of track 1 m short of where it could turn, every way
+// back then refused for good. SubT's V-floored tubes at x = 62 and 82, 17 m
+// deep: robots stood 620 to 855 s facing the dead end, 0.2 m from the
+// oldest pose of their track (fleet6-integ12/13, 2026-11-21).
+TEST(LocalPlanner, ItBacksOutOfADeadEndAllTheWayToWhereItCouldTurn) {
+  mgg_test::LocalScene s;
+  s.planning.departure_reverse_allowed = true;
+  // A 0.8 m corridor from x = -6 to beyond the window, open floor west of it.
+  s.map.solids.emplace_back(Eigen::Vector3d(-6, 0.4, 0.1), Eigen::Vector3d(9, 1, 1));
+  s.map.solids.emplace_back(Eigen::Vector3d(-6, -1, 0.1), Eigen::Vector3d(9, -0.4, 1));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  // It planned where it set off, on the open floor, and drove 14.5 m in.
+  in.pose = {-7, 0, .5, 0};
+  ASSERT_TRUE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+  planner.plan(in, {});
+  for (double x = -7; x <= 7.5001; x += 0.05) {
+    planner.recordPose({x, 0, .5, 0});
+    s.layer.markDriven({x, 0, .5}, 0, s.robot.getPlanningSize().head<2>());
+  }
+  // Backed out 9.5 m, it stands 5 m short of the open floor.
+  for (double x = 7.5; x >= -1.9999; x -= 0.05) planner.recordPose({x, 0, .5, 0});
+  in.pose = {-2, 0, .5, 0};
+  in.target = Eigen::Vector3d(-7.5, 0, .5);
+  ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+  const auto back = planner.plan(in, {});
+  ASSERT_TRUE(back.path) << back.blocked_cause << " / " << back.reverse_attempt;
+  EXPECT_TRUE(back.path->reverse.front());
+  EXPECT_LT(back.path->poses.back().x(), -2 - s.robot.size.x());
+  EXPECT_NEAR(back.path->poses.back().y(), 0, 1e-9);
+}
+
 TEST(LocalPlanner, BacksOutFromWhereItDidNotMoveAsCommanded) {
   // Open floor, room to turn and a certified way on: what holds the robot
   // is under the map's resolution (5 to 14 cm planks at the SubT ramp's

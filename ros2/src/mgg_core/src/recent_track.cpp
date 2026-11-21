@@ -23,19 +23,34 @@ void RecentTrack::add(const StateVec& pose, double tilt) {
     for (auto t = tilts_.begin() + (again + 1 - poses_.begin()); t != tilts_.end(); ++t)
       tilt = std::isnan(tilt) || std::isnan(*t) ? std::nan("") : std::max(tilt, *t);
     tilts_.erase(tilts_.begin() + (again + 1 - poses_.begin()), tilts_.end());
+    refuges_.erase(refuges_.begin() + (again + 1 - poses_.begin()), refuges_.end());
     poses_.erase(again + 1, poses_.end());
   }
   poses_.push_back(pose);
   tilts_.push_back(tilt);
+  refuges_.push_back(false);
   double length = 0;
   for (size_t i = poses_.size() - 1; i > 0; --i) {
     length += (poses_[i] - poses_[i - 1]).head<3>().norm();
-    if (length > 10) {
-      poses_.erase(poses_.begin(), poses_.begin() + i);
-      tilts_.erase(tilts_.begin(), tilts_.begin() + i);
+    if (length > kKeepM) {
+      // Not past the newest place it could turn round: backed out of SubT's
+      // V-floored tubes, 17 m deep, robots ran out of track 1 to 2 m short
+      // of it and stood 620 to 855 s facing the dead end (fleet6-integ12/13).
+      size_t first = i;
+      if (std::find(refuges_.begin() + i, refuges_.end(), true) == refuges_.end()) {
+        const auto refuge =
+            std::find(refuges_.rbegin() + (refuges_.size() - i), refuges_.rend(), true);
+        if (refuge != refuges_.rend()) first = refuges_.rend() - refuge - 1;
+      }
+      poses_.erase(poses_.begin(), poses_.begin() + first);
+      tilts_.erase(tilts_.begin(), tilts_.begin() + first);
+      refuges_.erase(refuges_.begin(), refuges_.begin() + first);
       break;
     }
   }
+}
+void RecentTrack::markRefuge() {
+  if (!refuges_.empty()) refuges_.back() = true;
 }
 std::optional<StateVec> RecentTrack::restedAt(const Eigen::Vector2d& at,
                                               double max_tilt) const {

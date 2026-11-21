@@ -28,6 +28,29 @@ TEST(RecentTrack, ShufflingInPlaceLeavesNoLoopToBackAlong) {
   for (const auto& p : back) EXPECT_LE(p.x(), 3 + 1e-9);
   EXPECT_LT(back.back().x(), .5);
 }
+TEST(RecentTrack, ItReachesBackToWhereTheBodyLastHadRoomToTurn) {
+  // 15 m east; room to turn round only where it set off, or at x = 2 too.
+  const auto drive = [](bool turned_at_2) {
+    RecentTrack track;
+    for (int i = 0; i <= 60; ++i) {
+      track.add(StateVec(i * .25, 0, .5, 0));
+      if (i == 0 || (turned_at_2 && i == 8)) track.markRefuge();
+    }
+    return track.backFrom(StateVec(15, 0, .5, 0), 20);
+  };
+  const auto from_start = drive(false);
+  ASSERT_GT(from_start.size(), 1u);
+  EXPECT_NEAR(from_start.back().x(), 0, 1e-9);
+  const auto from_2 = drive(true);
+  ASSERT_GT(from_2.size(), 1u);
+  EXPECT_NEAR(from_2.back().x(), 2, 1e-9) << "the newest such place";
+  // Never anywhere with room: its last 10 m.
+  RecentTrack nowhere;
+  for (int i = 0; i <= 60; ++i) nowhere.add(StateVec(i * .25, 0, .5, 0));
+  const auto last = nowhere.backFrom(StateVec(15, 0, .5, 0), 20);
+  ASSERT_GT(last.size(), 1u);
+  EXPECT_GT(last.back().x(), 4.5);
+}
 TEST(RecentTrack, WhereTheBodyRestedAndHowTiltedItWasThere) {
   RecentTrack track;
   // 3 m east at odometry spacing, turning from 0 to 0.3 rad, tilted 0.1 rad
