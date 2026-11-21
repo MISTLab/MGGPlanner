@@ -145,6 +145,11 @@ struct LocalPlanResult {
   // Attribution only: a backing-out escape was tried and found "no_track"
   // to follow or was "refused" by certification. Empty when not tried.
   std::string reverse_attempt;
+  // Attribution only, where the robot did not move (noteBlocked): the
+  // straight drive out of a turn it did not make went "ahead" or "back", or
+  // was "refused" (each way's refusal), or the path was "not_a_turn".
+  // Empty when not judged.
+  std::string straight_attempt;
   // A stopped robot with somewhere to go and refused terrain under its
   // footprint on every way there: every candidate refused at its
   // certificate was refused for that (footprint_on_refused_terrain), or for
@@ -198,15 +203,17 @@ class LocalPlanner {
   /// when not known), did not move at `pose`: until it is out of its body's
   /// circle there (RobotParams::turningRadius), the next path is the way
   /// back along its own track (search). A path marked reverse was that way
-  /// back: it is not tried again. A path that turned it on the spot there
-  /// (turnsOnTheSpot) is first followed by a straight drive along its
-  /// heading, ahead else back, a body length within certified space.
+  /// back: it is not tried again. A path that turned it on the spot there,
+  /// by more than kTurnOnSpotRad (turnOnTheSpot), is first followed by a
+  /// straight drive along its heading, ahead else back, a body length within
+  /// certified space.
   void noteBlocked(const StateVec& pose, const LocalPathPlan* path = nullptr);
-  /// Whether `path` turns a robot standing at `pose` on the spot: it is a
-  /// turn on the spot, or a forward path whose way on from its point
-  /// nearest the robot, measured over the robot's length as pathTurns
-  /// measures it, sets off more than kTurnOnSpotRad off the heading.
-  bool turnsOnTheSpot(const LocalPathPlan& path, const StateVec& pose) const;
+  /// The turn on the spot `path` asks of a robot standing at `pose`,
+  /// radians in [0, pi]: to a turn on the spot's heading, or for a forward
+  /// path the turn onto its way on from its point nearest the robot,
+  /// measured over the robot's length as pathTurns measures it. 0 for a
+  /// path marked reverse.
+  double turnOnTheSpot(const LocalPathPlan& path, const StateVec& pose) const;
   void reset() {
     track_.clear();
     travel_.setZero();
@@ -302,9 +309,9 @@ class LocalPlanner {
   Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
   std::optional<Eigen::Vector2d> travel_from_;
   /// Where the robot last did not move as commanded (noteBlocked), and
-  /// whether the path it did not move on turned it on the spot there.
+  /// the turn on the spot the path it did not move on asked there.
   std::optional<Eigen::Vector2d> blocked_;
-  bool blocked_turning_ = false;
+  double blocked_turn_ = 0.0;
 };
 }  // namespace mgg
 #endif

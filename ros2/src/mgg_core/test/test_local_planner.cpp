@@ -997,6 +997,7 @@ TEST(LocalPlanner, BacksOutFromWhereItDidNotMoveAsCommanded) {
   const auto back = planner.plan(in, {});
   ASSERT_TRUE(back.path) << back.reason << " / " << back.reverse_attempt;
   EXPECT_TRUE(back.path->reverse.front());
+  EXPECT_EQ(back.straight_attempt, "not_a_turn:0");
   EXPECT_EQ(back.path->poses.front(), in.pose);
   EXPECT_LT(back.path->poses.back().x(), -s.robot.size.x());
   EXPECT_NEAR(back.path->poses.back().y(), 0, 1e-9);
@@ -1045,11 +1046,12 @@ TEST(LocalPlanner, WhereATurnOnTheSpotDidNotMoveItItDrivesStraightFirst) {
     in.target = Eigen::Vector3d(0, 7, .5);  // to its left: it turns on the spot
     const auto on = planner.plan(in, {});
     ASSERT_TRUE(on.path) << on.reason;
-    ASSERT_TRUE(planner.turnsOnTheSpot(*on.path, in.pose));
+    ASSERT_GT(planner.turnOnTheSpot(*on.path, in.pose), kTurnOnSpotRad);
     planner.noteBlocked(in.pose, &*on.path);
     const auto out = planner.plan(in, {});
-    ASSERT_TRUE(out.path) << out.reason << " / " << out.reverse_attempt;
+    ASSERT_TRUE(out.path) << out.reason << " / " << out.straight_attempt;
     EXPECT_EQ(out.reason, "straight out of a turn it did not make");
+    EXPECT_EQ(out.straight_attempt, wall ? "back" : "ahead");
     for (size_t i = 0; i < out.path->poses.size(); ++i) {
       EXPECT_EQ(out.path->reverse[i], wall);
       EXPECT_NEAR(out.path->poses[i].y(), 0, 1e-9);

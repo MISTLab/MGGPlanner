@@ -432,12 +432,13 @@ void LocalPlanner::noteBlocked(const StateVec& pose, const LocalPathPlan* path) 
     return;
   }
   blocked_ = pose.head<2>();
-  blocked_turning_ = path && turnsOnTheSpot(*path, pose);
+  blocked_turn_ = path ? turnOnTheSpot(*path, pose) : 0.0;
 }
-bool LocalPlanner::turnsOnTheSpot(const LocalPathPlan& path,
-                                  const StateVec& pose) const {
-  if (turnOnSpot(path)) return true;
-  if (path.poses.size() < 2 || path.reverse.empty() || path.reverse.front()) return false;
+double LocalPlanner::turnOnTheSpot(const LocalPathPlan& path,
+                                   const StateVec& pose) const {
+  if (turnOnSpot(path))
+    return std::abs(std::remainder(path.poses[1][3] - pose[3], 2 * M_PI));
+  if (path.poses.size() < 2 || path.reverse.empty() || path.reverse.front()) return 0.0;
   size_t nearest = 0;
   for (size_t i = 1; i < path.poses.size(); ++i)
     if ((path.poses[i] - pose).head<2>().norm() <
@@ -446,9 +447,9 @@ bool LocalPlanner::turnsOnTheSpot(const LocalPathPlan& path,
   std::vector<Eigen::Vector3d> on{pose.head<3>()};
   for (size_t i = nearest + 1; i < path.poses.size(); ++i)
     on.push_back(path.poses[i].head<3>());
-  if (on.size() < 2) return false;
+  if (on.size() < 2) return 0.0;
   const double window = std::max(robot_.size.x(), robot_.size.y());
-  return pathTurns(on, pose[3], window).front() > kTurnOnSpotRad;
+  return pathTurns(on, pose[3], window).front();
 }
 LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
                                    const MapChange& change) {
@@ -715,13 +716,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // way on, planned again from there, turned it into the same jam for up to
   // 15 minutes (integ12, 2026-11-21); driven straight it crosses the rail.
   const auto straight_out = [&]() -> bool {
+    result.straight_attempt = "refused";
     for (const bool back : {false, true}) {
       if (back && !planning_.departure_reverse_allowed) break;
       const double heading = in.pose[3] + (back ? M_PI : 0.0);
       const auto end = onLocalGround(
           in.pose.head<3>() +
           robot_.size.x() * Eigen::Vector3d(std::cos(heading), std::sin(heading), 0));
-      if (!end) continue;
+      result.straight_attempt += back ? " back:" : " ahead:";
+      if (!end) {
+        result.straight_attempt += "no_ground";
+        continue;
+      }
       auto path = identity;
       path.poses = {in.pose};
       const int steps = static_cast<int>(std::ceil(robot_.size.x() / 0.25));
@@ -734,12 +740,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       path.reaches_goal = target && (*end - *target).norm() <= in.goal_tolerance_m;
       if (publish(path)) {
         result.reason = "straight out of a turn it did not make";
+        result.straight_attempt = back ? "back" : "ahead";
         return true;
       }
+      result.straight_attempt += certify_refusal_;
     }
     return false;
   };
-  if (blocked_here && blocked_turning_ && straight_out()) return result;
+  const bool turned = blocked_turn_ > kTurnOnSpotRad;
+  if (blocked_here && !turned)
+    result.straight_attempt =
+        "not_a_turn:" + std::to_string(std::lround(blocked_turn_ * 180 / M_PI));
+  if (blocked_here && turned && straight_out()) return result;
   if (blocked_here && planning_.departure_reverse_allowed && back_out()) return result;
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   if (layer_.pending(dependency(root, root))) {
