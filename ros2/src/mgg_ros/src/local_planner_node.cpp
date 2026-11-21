@@ -7,6 +7,7 @@
 
 #include <tf2/exceptions.h>
 
+#include "mgg_core/planning_budget.h"
 #include "mgg_ros/conversions.h"
 #include "mgg_ros/exploration_event.h"
 #include "mgg_ros/local_events.h"
@@ -371,8 +372,7 @@ void LocalPlannerNode::runPlan() {
 
 void LocalPlannerNode::planAndPublish(double input_callbacks_ms) {
   const auto deadline =
-      Clock::now() + std::chrono::duration_cast<Clock::duration>(
-                         std::chrono::duration<double>(planning_budget_s_));
+      budgetDeadline(std::chrono::duration<double>(planning_budget_s_));
   auto result = core_.plan(deadline);
   if (result.path) {
     result.path->frame_id = odom_frame_;

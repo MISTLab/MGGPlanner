@@ -214,6 +214,12 @@ class LocalPlanningCore {
   void setGroundRecheckBudget(double seconds);
   /// Replaces kBlockedForgetS for later calls (tests).
   void setBlockedForget(double seconds) { blocked_forget_s_ = seconds; }
+  /// The clock of this robot's blocked spots and other robots' shared ones
+  /// (when a spot is forgotten, when a shared one expires): steady_clock by
+  /// default; mgg_local_replay runs it on the recording's sim time.
+  void setClock(std::function<std::chrono::steady_clock::time_point()> now) {
+    clock_ = std::move(now);
+  }
   /// Offline diagnostics only; live execution leaves nested geometry timers off.
   void setGridProfiling(bool enabled) { profile_grid_ = enabled; }
   const LocalCallbackProfile& callbackProfile() const { return callback_profile_; }
@@ -357,6 +363,8 @@ class LocalPlanningCore {
   };
   std::vector<BlockedSpot> blocked_;
   double blocked_forget_s_ = kBlockedForgetS;
+  std::function<std::chrono::steady_clock::time_point()> clock_ =
+      &std::chrono::steady_clock::now;
   struct SharedBlocked {
     Eigen::Vector2d at;
     std::chrono::steady_clock::time_point until;

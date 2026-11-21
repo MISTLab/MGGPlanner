@@ -9,6 +9,7 @@
 #include "mgg_core/rolling_ground_search.h"
 #include "mgg_core/local_route.h"
 #include "mgg_core/trajectory.h"
+#include "mgg_core/planning_budget.h"
 #include "mgg_core/planning_cancellation.h"
 namespace mgg {
 namespace {
@@ -430,9 +431,8 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
                                    const MapChange& change) {
   const auto start = Clock::now();
   const auto deadline = std::min(
-      in.deadline, start + std::chrono::duration_cast<Clock::duration>(
-                               std::chrono::duration<double>(
-                                   kLocalPlanningBudgetS)));
+      in.deadline,
+      budgetDeadline(std::chrono::duration<double>(kLocalPlanningBudgetS)));
   cache_.withdraw(change);
   if (change.everything) track_.clear();
   // No-go policy is not part of cache keys. Flushing avoids stale admissions
@@ -805,7 +805,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   GroundGridSearch::Options options;
   options.resolution_m = in.grid_resolution_m;
-  options.deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(170));
+  options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(170)));
   options.root_connection_radius_m = hanging_root
       ? std::max(0.6, standing_->radius) : 0.6;
   // Off the grid, the robot's first step went to its nearest grid point and
@@ -1122,7 +1122,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // vertices kept.
   const Clock::time_point leap_deadline =
       std::min(deadline - std::chrono::milliseconds(50),
-               Clock::now() + std::chrono::milliseconds(30));
+               budgetDeadline(std::chrono::milliseconds(30)));
   const auto straighten = [&](const std::vector<Eigen::Vector3d>& points) {
     std::vector<std::size_t> kept;
     const std::size_t head = hanging_root ? 1 : 0;

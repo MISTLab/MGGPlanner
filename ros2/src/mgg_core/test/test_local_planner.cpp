@@ -12,6 +12,7 @@
 #include "mgg_core/graph_expansion.h"
 #include "mgg_core/local_route.h"
 #include "mgg_core/planning_cancellation.h"
+#include "mgg_core/planning_budget.h"
 using namespace mgg;
 
 namespace {
@@ -328,6 +329,28 @@ TEST(LocalPlanner, ExpiredBudgetPublishesNothing) {
   auto result = planner.plan(in, {});
   EXPECT_FALSE(result.path);
   EXPECT_FALSE(result.checks_complete);
+}
+
+// mgg_local_replay --no-budgets: a cycle slower than its wall-clock budgets
+// (the 170 ms lattice and certification budget, the planner's 0.3 s) still
+// completes its checks, so its decisions depend on its inputs alone.
+TEST(LocalPlanner, ACycleSlowerThanItsBudgetsCompletesOnlyWithBudgetsLifted) {
+  const auto slow_cycle = [] {
+    mgg_test::LocalScene s;
+    s.map.slow_queries = true;
+    LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+    return planner.plan(s.inputs(), {});
+  };
+  const auto budgeted = slow_cycle();
+  EXPECT_FALSE(budgeted.checks_complete) << budgeted.cycle_ms << " ms: " << budgeted.reason;
+  struct Lifted {
+    Lifted() { detail::planning_budgets_lifted = true; }
+    ~Lifted() { detail::planning_budgets_lifted = false; }
+  } lifted_budgets;
+  const auto lifted = slow_cycle();
+  EXPECT_GT(lifted.cycle_ms, 300);
+  EXPECT_TRUE(lifted.checks_complete) << lifted.reason;
+  EXPECT_TRUE(lifted.path) << lifted.reason;
 }
 
 TEST(LocalPlanner, DijkstraDoesNotSwallowCancellation) {

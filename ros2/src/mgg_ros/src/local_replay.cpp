@@ -24,6 +24,7 @@
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 
+#include "mgg_core/planning_budget.h"
 #include "mgg_ros/conversions.h"
 #include "mgg_ros/local_events.h"
 #include "mgg_ros/local_path_conversions.h"
@@ -341,6 +342,9 @@ struct Replay {
   bool core_has_scan = false;
   std::optional<CameraInfo> camera_info;
   double accumulated_ms = 0;
+  /// The recording's sim time of the input or cycle being replayed: the
+  /// core's clock for blocked spots (LocalPlanningCore::setClock).
+  double sim_now = 0;
   std::map<std::string, ProfileCounter> callback_types;
   ProfileCounter scan_decode_transform;
   void recordCallbackType(const std::string& type, Clock::duration elapsed) {
@@ -363,6 +367,10 @@ struct Replay {
     camera_info.reset();
     core = std::make_unique<LocalPlanningCore>(bundle.params);
     core->setGridProfiling(profile_grid);
+    core->setClock([this] {
+      return Clock::time_point(std::chrono::duration_cast<Clock::duration>(
+          std::chrono::duration<double>(sim_now)));
+    });
     core->setFrameLookup([this](const std::string& frame) -> std::optional<Eigen::Isometry3d> {
       if (odom_frame.empty()) return std::nullopt;
       if (frame == odom_frame) return Eigen::Isometry3d::Identity();
@@ -430,6 +438,7 @@ struct Replay {
   }
   void deliver(const BagInput& input) {
     const bool measured = active();
+    sim_now = input.time;
     const auto start = Clock::now();
     std::visit([&](const auto& m) { applyMessage(m, input.topic); }, input.message);
     // Integrate even while idle, as production does, but bill only callbacks
@@ -576,6 +585,7 @@ struct Replay {
   }
   void request(const Event& event) {
     const auto start = Clock::now();
+    sim_now = event.time;
     const std::string current_boot = event.value.at("boot");
     const auto& recorded = *event.request;
     if (!active() || recorded.request.mode == LocalMode::kIdle ||
@@ -605,8 +615,9 @@ struct Replay {
     require(!core->sessionId().empty() && p.at("session_id") == core->sessionId() &&
             p.at("request_id") == core->requestId() && event.value.at("boot") == boot,
             "local_plan has no matching local_request");
+    sim_now = event.time;
     const auto start = Clock::now();
-    const auto deadline = start + std::chrono::duration_cast<Clock::duration>(
+    const auto deadline = budgetDeadline(
         std::chrono::duration<double>(kLocalPlanningBudgetS + 2 * bundle.params.ground_recheck_s));
     const double progress = core->progress();
     if (core_has_scan) ++cycles_with_usable_scan;
@@ -757,6 +768,8 @@ struct Replay {
 };
 }  // namespace
 
+void liftPlanningBudgets() { detail::planning_budgets_lifted = true; }
+
 int runLocalReplay(const fs::path& manifest, const fs::path& output) {
   return runLocalReplay(manifest, output, {});
 }
@@ -811,6 +824,7 @@ int runLocalReplay(const fs::path& manifest, const fs::path& output,
         {"ignored_no_go_centres", replay.ignored_no_go_centres},
         {"ignored_stale_feedback", replay.ignored_stale_feedback},
         {"unreproduced_feedback", replay.unreproduced_feedback},
+        {"planning_budgets", detail::planning_budgets_lifted ? "lifted" : "wall_clock"},
         {"local_params", fs::absolute(local_params).string()}, {"local_params_sha256", b.params_hash}};
     // Never expose a partially successful run as a C5 report.
     const fs::path temporary = output.string() + ".tmp";
