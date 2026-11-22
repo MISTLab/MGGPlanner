@@ -41,7 +41,7 @@ std::string hashFile(const fs::path& file) {
 enum class Extra {
   None, DepthCamera, KnownIdle, UnknownIdle, GuidanceAndZones, MissingTf,
   DroppedInputs, IdleGap, RestartFeedback, LateScans, SameTickFeedback,
-  SameTickUnmatchedFeedback, UnreproducedFeedback, BlockedFeedback
+  SameTickUnmatchedFeedback, UnreproducedFeedback, BlockedFeedback, EarlyTickFeedback
 };
 
 struct Bundle {
@@ -166,7 +166,11 @@ struct Bundle {
       fb.deceleration_mps2 = 0.5;
       fb.latency_s = 0.2;
       fb.speed_cap_mps = 0.6;
-      write(fb, "mgg/local_planner/local_path_feedback", same_tick ? 2.0 : 2.5);
+      // Or a tick early: the recorder's /clock can lag the planner's.
+      const double received = same_tick                            ? 2.0
+                              : extra == Extra::EarlyTickFeedback ? 1.95
+                                                                  : 2.5;
+      write(fb, "mgg/local_planner/local_path_feedback", received);
       if (extra == Extra::BlockedFeedback) {
         // The executor's report that the robot did not move as commanded.
         fb.state = "blocked";
@@ -450,6 +454,19 @@ TEST(LocalReplay, SameTickFeedbackFollowsItsPublication) {
   ASSERT_EQ(rows.size(), 5u); ASSERT_EQ(reference.size(), 5u);
   EXPECT_EQ(rows.back()["failures"], 0);
   EXPECT_EQ(rows[0]["progress_m"], 0.0);
+  EXPECT_EQ(rows[1]["progress_m"], 0.5);
+  ASSERT_FALSE(rows[1]["path"].is_null());
+  EXPECT_EQ(rows[1]["path"]["kind"], static_cast<int>(mgg::LocalPathKind::kExtend));
+  EXPECT_EQ(rows[1]["path"]["splice_point"], reference[1]["path"]["splice_point"]);
+}
+// cs-before-dome2-r1's replay failed "unmatched feedback epoch/sequence":
+// the feedback on sequence 226 was received at 183.2, its publication's
+// cycle recorded at 183.3.
+TEST(LocalReplay, FeedbackReceivedATickEarlyFollowsItsPublication) {
+  Bundle early(true, true, Extra::EarlyTickFeedback), later;
+  const auto rows = early.run(), reference = later.run();
+  ASSERT_EQ(rows.size(), 5u); ASSERT_EQ(reference.size(), 5u);
+  EXPECT_EQ(rows.back()["failures"], 0);
   EXPECT_EQ(rows[1]["progress_m"], 0.5);
   ASSERT_FALSE(rows[1]["path"].is_null());
   EXPECT_EQ(rows[1]["path"]["kind"], static_cast<int>(mgg::LocalPathKind::kExtend));

@@ -353,11 +353,12 @@ struct Replay {
     ++counter.calls;
     counter.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
   }
-  // One sim-clock tick can stamp a plan and the feedback it caused alike
-  // (the recorder stamps callbacks with its latest /clock). Within a tick,
-  // EXECUTING or REFUSED feedback waits for the local_plan event it names;
-  // later feedback queues behind it to keep receipt order.
-  double tick = std::numeric_limits<double>::quiet_NaN();
+  // One sim-clock tick can stamp a plan and the feedback it caused alike, or
+  // the feedback even a tick earlier (the recorder stamps callbacks with its
+  // latest /clock, which can lag the planner's: cs-before-dome2-r1, sequence
+  // 226 received at 183.2, published at 183.3). EXECUTING or REFUSED
+  // feedback received since the last tick waits for the local_plan event of
+  // this tick it names; later feedback queues behind it to keep receipt order.
   std::set<Identity> tick_publications;  // recorded, not yet replayed
   std::deque<BagInput> deferred_feedback;
 
@@ -397,9 +398,9 @@ struct Replay {
     core->clearCallbackProfile();
   }
   /// Starts the tick of events[first], whose local_plan identities a
-  /// same-tick feedback may wait for.
+  /// feedback received since the last tick may wait for.
   void beginTick(const std::vector<Event>& events, std::size_t first) {
-    tick = events[first].time;
+    const double tick = events[first].time;
     tick_publications.clear();
     for (auto i = first; i < events.size() && events[i].time == tick; ++i) {
       const auto& e = events[i].value;
@@ -429,7 +430,7 @@ struct Replay {
     }
   }
   void apply(const BagInput& input) {
-    if (std::holds_alternative<Feedback>(input.message) && input.time == tick &&
+    if (std::holds_alternative<Feedback>(input.message) &&
         (!deferred_feedback.empty() || awaitsPublication(input))) {
       deferred_feedback.push_back(input);
       return;
@@ -569,7 +570,10 @@ struct Replay {
         ++unreproduced_feedback;
         return;
       }
-      require(it != publications.end(), "unmatched feedback epoch/sequence for " + m.session_id);
+      require(it != publications.end(),
+              "unmatched feedback epoch/sequence for " + m.session_id + ": " + m.state +
+                  " epoch " + std::to_string(m.epoch) + " sequence " +
+                  std::to_string(m.sequence_id) + " at " + std::to_string(sim_now));
       feedback.sequence_id = it->second;
     } else {
       const auto epochs = bundle.epochs.find({boot, m.session_id});
