@@ -3,12 +3,10 @@
 #include <algorithm>
 #include <cmath>
 namespace mgg {
-void RecentTrack::add(const StateVec& pose, double tilt) {
+void RecentTrack::add(const StateVec& pose) {
   if (!pose.allFinite()) return;
   if (!poses_.empty() && (pose - poses_.back()).head<3>().norm() < 0.01) {
     poses_.back() = pose;
-    // The largest tilt measured there: once past a limit there, past it.
-    if (std::isnan(tilts_.back()) || tilt > tilts_.back()) tilts_.back() = tilt;
     return;
   }
   // The way back, loops cut out: back where it has been, the track resumes
@@ -18,16 +16,10 @@ void RecentTrack::add(const StateVec& pose, double tilt) {
     return (pose - p).head<3>().norm() < kLoopM;
   });
   if (again != poses_.end() && again + 1 != poses_.end()) {
-    // The stretch cut out is the new last segment's: its tilts stay with it
-    // (one unmeasured, the segment's is unmeasured).
-    for (auto t = tilts_.begin() + (again + 1 - poses_.begin()); t != tilts_.end(); ++t)
-      tilt = std::isnan(tilt) || std::isnan(*t) ? std::nan("") : std::max(tilt, *t);
-    tilts_.erase(tilts_.begin() + (again + 1 - poses_.begin()), tilts_.end());
     refuges_.erase(refuges_.begin() + (again + 1 - poses_.begin()), refuges_.end());
     poses_.erase(again + 1, poses_.end());
   }
   poses_.push_back(pose);
-  tilts_.push_back(tilt);
   refuges_.push_back(false);
   double length = 0;
   for (size_t i = poses_.size() - 1; i > 0; --i) {
@@ -43,7 +35,6 @@ void RecentTrack::add(const StateVec& pose, double tilt) {
         if (refuge != refuges_.rend()) first = refuges_.rend() - refuge - 1;
       }
       poses_.erase(poses_.begin(), poses_.begin() + first);
-      tilts_.erase(tilts_.begin(), tilts_.begin() + first);
       refuges_.erase(refuges_.begin(), refuges_.begin() + first);
       break;
     }
@@ -51,35 +42,6 @@ void RecentTrack::add(const StateVec& pose, double tilt) {
 }
 void RecentTrack::markRefuge() {
   if (!refuges_.empty()) refuges_.back() = true;
-}
-std::optional<StateVec> RecentTrack::restedAt(const Eigen::Vector2d& at,
-                                              double max_tilt) const {
-  // Along the track between its poses, as backFrom samples it: the body
-  // rested on every point of a segment, at the heading turned in between,
-  // with the larger tilt of its two ends (NaN, unmeasured, never within).
-  std::optional<StateVec> rested;
-  double nearest = kRestedM;
-  const auto consider = [&](const StateVec& pose, double tilt) {
-    const double distance = (pose.head<2>() - at).norm();
-    if (distance <= nearest && tilt <= max_tilt) {
-      nearest = distance;
-      rested = pose;
-    }
-  };
-  if (poses_.size() == 1) consider(poses_.front(), tilts_.front());
-  for (size_t i = 1; i < poses_.size(); ++i) {
-    const StateVec& a = poses_[i - 1];
-    const StateVec& b = poses_[i];
-    const double tilt = std::isnan(tilts_[i - 1]) || std::isnan(tilts_[i])
-        ? std::nan("") : std::max(tilts_[i - 1], tilts_[i]);
-    const Eigen::Vector2d d = b.head<2>() - a.head<2>();
-    const double length2 = d.squaredNorm();
-    const double f = length2 > 0 ? std::clamp((at - a.head<2>()).dot(d) / length2, 0.0, 1.0) : 0.0;
-    StateVec point = a + (b - a) * f;
-    point[3] = a[3] + std::remainder(b[3] - a[3], 2 * M_PI) * f;
-    consider(point, tilt);
-  }
-  return rested;
 }
 std::vector<StateVec> RecentTrack::backFrom(const StateVec& pose,
                                             double max_m) const {

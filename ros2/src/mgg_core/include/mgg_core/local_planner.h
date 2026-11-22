@@ -16,6 +16,7 @@
 #include "mgg_core/no_go_zones.h"
 #include "mgg_core/path_turns.h"
 #include "mgg_core/plan_profile.h"
+#include "mgg_core/driven_poses.h"
 #include "mgg_core/recent_track.h"
 namespace mgg {
 inline constexpr double kLocalPlanningPeriodS = 0.5;
@@ -184,7 +185,8 @@ class LocalPlanner {
   // `tilt`, the body's measured tilt (radians from upright), NaN if unknown.
   void recordPose(const StateVec& pose,
                   double tilt = std::numeric_limits<double>::quiet_NaN()) {
-    track_.add(pose, tilt);
+    track_.add(pose);
+    driven_poses_.add(pose, footprintCentre(pose), tilt);
     // The direction of travel, low-pass filtered and updated every 0.75 m
     // driven (OmniPlanner's exploring direction): which way "onward" is,
     // whichever end of the body leads.
@@ -209,6 +211,7 @@ class LocalPlanner {
   void noteBlocked(const StateVec& pose, const LocalPathPlan* path = nullptr);
   void reset() {
     track_.clear();
+    driven_poses_.clear();
     travel_.setZero();
     travel_from_.reset();
     blocked_.reset();
@@ -235,15 +238,23 @@ class LocalPlanner {
                          std::chrono::steady_clock::time_point,
                          LocalPlanProfile&);
   bool certify(LocalPathPlan&, const NoGoZones&);
-  /// The segment lies on ground the robot has driven, nothing occupied
-  /// stands in the bare body's sweep along it, and nothing occupied stands
-  /// in the whole physical body's sweep but in cells where the body, when it
-  /// drove there, met what the map then held (GroundLayer::occupiedUnderBody).
-  /// On its own track (`own_track`: the poses are the track's, headings as it
-  /// drove) the whole body is swept at the heading it drove there, not turned
-  /// along the segment. Cells inside the robot's own body where it stands,
-  /// while it stands, are passed over (standing_pose_).
+  /// The segment lies on poses the robot's body has been in (bodyHasBeenAt,
+  /// every half cell), nothing occupied stands in the bare body's sweep along
+  /// it, and nothing occupied stands in the whole physical body's sweep but in
+  /// cells where the body, when it drove there, met what the map then held
+  /// (GroundLayer::occupiedUnderBody). On its own track (`own_track`: the
+  /// poses are the track's, headings as it drove) the body is at the poses'
+  /// headings, not turned along the segment. Cells inside the robot's own
+  /// body where it stands, while it stands, are passed over (standing_pose_).
   bool drivenEdgeClear(const StateVec& from, const StateVec& to, bool own_track = false) const;
+  /// The pose the robot's body has been in whose footprint lies within
+  /// DrivenPoses' tolerance of the body's at `position` facing `heading`,
+  /// its tilt then within max_footprint_tilt.
+  std::optional<DrivenPoses::Pose> bodyHasBeenAt(const Eigen::Vector2d& position,
+                                                 double heading) const;
+  Eigen::Vector2d footprintCentre(const StateVec& pose) const {
+    return pose.head<2>() + robot_.physicalOffsetForHeading(pose[3]).head<2>();
+  }
   /// The body less a map cell each side: a cell straddling the outline of a
   /// body that stands or drove there is not something in its way.
   Eigen::Vector3d bareBody() const;
@@ -251,21 +262,22 @@ class LocalPlanner {
   /// `heading`, stays off every column the ground layer exports as refused,
   /// and `drop_margin` clear of a drop, bar those under the footprint at
   /// `standing`, where the robot stands, while it comes no nearer them.
-  /// `rested`: the footprint is one the body rested on (GroundLayer::
-  /// refusedUnder).
+  /// With `there`, a pose the robot's body has been in: its physical
+  /// footprint, refused only where the ground changed since
+  /// (GroundLayer::refusedUnder).
   bool footprintOffRefusedTerrain(const Eigen::Vector3d& position,
                                   double heading, double drop_margin = 0,
                                   const StateVec* standing = nullptr,
-                                  bool rested = false) const;
+                                  const DrivenPoses::Pose* there = nullptr) const;
   /// No planning footprint along the path, at most a map cell apart and
   /// turning on the spot at its vertices included, overlaps a column the
   /// ground layer exports as refused, nor comes within kDropMarginM of a
   /// drop (nor nearer one than its first pose stands), bar the columns
-  /// under its first pose's footprint while it comes no nearer them. On a
-  /// reverse path (its own track), a point within RecentTrack::kRestedM of a
-  /// pose its body rested on with its tilt then at most max_footprint_tilt
-  /// is checked as the body stood there, at the heading it drove there, and
-  /// only for ground changed since.
+  /// under its first pose's footprint while it comes no nearer them. A
+  /// footprint the robot's body has been in (bodyHasBeenAt) is checked as
+  /// that pose, for ground changed since only. A reverse path's body is at
+  /// its poses' own headings (its track's), whichever end of it is nearer
+  /// the first pose's heading.
   bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
   Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
   /// Whether a root at `pose` departs as a hanging root: in the standing
@@ -282,6 +294,7 @@ class LocalPlanner {
   std::optional<StandingStart> standing_;
   DependencyHalos halos_;
   RecentTrack track_;
+  DrivenPoses driven_poses_;
   /// Where the robot stands, while it stands (plan(), below the stopped
   /// speed): what the map holds inside its body there is its own returns or
   /// the ground it rests on (drivenEdgeClear).

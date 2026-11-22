@@ -1229,26 +1229,25 @@ LocalPathPlan alongX(double from, double to) {
 }  // namespace
 
 TEST(LocalPlanner, DrivenGroundIsCertifiedForTheWholeBodyWhereItWouldStand) {
-  // The robot's centre drove to x 1.5, its nose 0.15 m short of a wall at
-  // x 2.15 across its way. Ground is driven a map cell round where the
-  // centre went, to x 1.7, but a centre there puts the nose 5 cm into the
-  // wall. A body two map cells shorter put the nose of a robot giving way
-  // 7 cm into the robot it gave way to (2026-11-20). The body never covered
-  // the wall's cells: the whole body is checked against them.
+  // The robot's centre drove to x 1.5, its nose 7 cm short of a wall at
+  // x 2.08 across its way. A centre at 1.6 is within a pose the body has
+  // been in, but puts the nose 3 cm into the wall. A body two map cells
+  // shorter put the nose of a robot giving way 7 cm into the robot it gave
+  // way to (2026-11-20). The body never covered the wall's cells: the whole
+  // body is checked against them.
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   const auto size = s.robot.getPlanningSize().head<2>();
   for (int k = 0; k <= 70; ++k) {
     const double x = -2 + 0.05 * k;
-    planner.recordPose({x, 0, .5, 0});
+    planner.recordPose({x, 0, .5, 0}, 0);
     s.layer.markDriven({x, 0, .5}, 0, size);
   }
-  s.map.solids.emplace_back(Eigen::Vector3d(2.15, -1, 0), Eigen::Vector3d(2.55, 1, 1));
+  s.map.solids.emplace_back(Eigen::Vector3d(2.08, -1, 0), Eigen::Vector3d(2.48, 1, 1));
   s.cache.flushAll();
-  ASSERT_TRUE(s.layer.drivenSegment({1.3, 0}, {1.7, 0}));
-  // Its nose 5 cm into the wall.
-  EXPECT_FALSE(planner.pathStillCertified(alongX(1.3, 1.7), 0));
-  // Its nose 0.2 m short of it.
+  // Its nose 3 cm into the wall.
+  EXPECT_FALSE(planner.pathStillCertified(alongX(1.3, 1.6), 0));
+  // Its nose 0.12 m short of it.
   EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.45), 0));
 }
 
@@ -1262,7 +1261,7 @@ TEST(LocalPlanner, ARobotParkedOnItsTrackSinceIsCheckedForTheWholeBody) {
   const auto drive = [](mgg_test::LocalScene& s, LocalPlanner& planner) {
     for (int k = 0; k <= 78; ++k) {
       const double x = -2 + 0.05 * k;
-      planner.recordPose({x, 0, .5, 0});
+      planner.recordPose({x, 0, .5, 0}, 0);
       s.layer.markDriven({x, 0, .5}, 0, s.robot.getPlanningSize().head<2>());
     }
     s.cache.flushAll();
@@ -1273,7 +1272,6 @@ TEST(LocalPlanner, ARobotParkedOnItsTrackSinceIsCheckedForTheWholeBody) {
     drive(s, planner);
     s.map.solids.push_back(other);
     s.cache.flushAll();
-    ASSERT_TRUE(s.layer.drivenSegment({1.3, 0}, {1.65, 0}));
     EXPECT_FALSE(planner.pathStillCertified(alongX(1.25, 1.65), 0));
     // Its nose 5 cm short of it.
     EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.45), 0));

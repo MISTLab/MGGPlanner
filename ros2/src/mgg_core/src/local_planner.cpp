@@ -172,8 +172,9 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
                       [&](const StateVec& a, const StateVec& b) {
                         return turnTransitionClear(map_, robot_, a, b);
                       });
-  // A path wholly over ground the robot has driven needs no terrain proof,
-  // and backing along it needs no turning room either: it is the way it came.
+  // A path wholly over poses the robot's body has been in needs no terrain
+  // proof, and backing along it needs no turning room either: it is the way
+  // it came.
   bool all_driven = path.poses.size() > 1;
   for (size_t i = 1; all_driven && i < path.poses.size(); ++i)
     all_driven = drivenEdgeClear(path.poses[i - 1], path.poses[i], reversing);
@@ -259,7 +260,20 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
 }
 bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to,
                                    bool own_track) const {
-  if (!layer_.drivenSegment(from.head<2>(), to.head<2>())) return false;
+  // Every pose of the body along it is one the body has been in. Driven
+  // ground taken by the map cell round the centre excused a body 0.2-0.4 m
+  // beside its track, over a 0.21 m stone no body had rested on; Bunkers
+  // came back over it to 39 degrees and high-centred (SubT (195.2, -39.3),
+  // fleet6-integ16; KNOWN_GAPS 44).
+  const Eigen::Vector2d d = (to - from).head<2>();
+  const double travel = std::atan2(d.y(), d.x());
+  const int samples = std::max(1, int(std::ceil(d.norm() / (map_.getResolution() / 2))));
+  for (int k = 0; k <= samples; ++k) {
+    const double f = double(k) / samples;
+    const double heading =
+        own_track ? from[3] + std::remainder(to[3] - from[3], 2 * M_PI) * f : travel;
+    if (!bodyHasBeenAt(from.head<2>() + d * f, heading)) return false;
+  }
   const Eigen::Vector3d step = to.head<3>() - from.head<3>();
   // Only what now stands where the body was: a map cell straddling the
   // outline of a body that drove through is not that. Rubble cells 0.2 m
@@ -319,13 +333,29 @@ Eigen::Vector3d LocalPlanner::bareBody() const {
 }
 bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
                                               double heading, double drop_margin,
-                                              const StateVec* standing, bool rested) const {
-  const Eigen::Vector3d body = position + robot_.offsetForHeading(heading);
+                                              const StateVec* standing,
+                                              const DrivenPoses::Pose* there) const {
   std::optional<StateVec> under = standing ? std::optional<StateVec>(*standing) : std::nullopt;
   if (under) under->head<3>() += robot_.offsetForHeading((*under)[3]);
+  if (there) {
+    // The ground under the body where it has been, not the planning
+    // margin beside it: it was there.
+    const GroundLayer::BodyThere body{there->pose.z() - planning_.max_ground_height, there->tilt,
+                                      footprintCentre(there->pose)};
+    return !layer_.refusedUnder(body.centre, there->pose[3], robot_.physicalSize().head<2>(),
+                                drop_margin, under ? &*under : nullptr,
+                                &footprint_refusal_.column, &body);
+  }
+  const Eigen::Vector3d body = position + robot_.offsetForHeading(heading);
   return !layer_.refusedUnder(body.head<2>(), heading,
                               robot_.getPlanningSize().head<2>(), drop_margin,
-                              under ? &*under : nullptr, &footprint_refusal_.column, rested);
+                              under ? &*under : nullptr, &footprint_refusal_.column);
+}
+std::optional<DrivenPoses::Pose> LocalPlanner::bodyHasBeenAt(const Eigen::Vector2d& position,
+                                                             double heading) const {
+  if (!(planning_.max_footprint_tilt > 0)) return std::nullopt;
+  return driven_poses_.near(footprintCentre(StateVec(position.x(), position.y(), 0, heading)),
+                            heading, planning_.max_footprint_tilt);
 }
 bool LocalPlanner::footprintsOffRefusedTerrain(
     const LocalPathPlan& path) const {
@@ -347,11 +377,15 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
          !footprintOffRefusedTerrain(start.head<3>(), heading, margin, &start))
     margin -= map_.getResolution() / 2;
   margin = std::max(0.0, margin);
-  // A path marked reverse sets off with whichever end of its body already
-  // points along it, as the turn check measures it (certify): facing back
-  // down a SubT tube, the half turn on the spot this swept for a path on up
-  // it caught the tube's wall foot (2026-10-26). A forward path sweeps the
-  // turn on the spot it will make.
+  // A path marked reverse is its own track: its body is at the poses' own
+  // headings, as it drove there, with whichever end already points along it
+  // (certify measures the turn so). Turned along the 0.13 m first segment of
+  // its way back, off the heading it stood at, the footprint met a step
+  // column of the raised side of SubT's V-floored tube 0.76 m off its track,
+  // and every way back out was refused (fleet6-integ11-r2 robot_1, 821 s;
+  // spot sp-i11-tube3, 460 cycles); facing back down a tube, the half turn
+  // on the spot swept for a path on up it caught the tube's wall foot
+  // (2026-10-26). A forward path sweeps the turn on the spot it will make.
   double flip = 0.0, along = 0.0;
   bool first = true;
   // Attribution only: where along the path a footprint was refused.
@@ -360,19 +394,12 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     footprint_refusal_.turning = turning;
     return false;
   };
-  // On its own track (a reverse path), where its body rested with its tilt
-  // then within the limit: the footprint as it stood there, at the heading
-  // it drove there, refused only for ground changed since. Turned along the
-  // 0.13 m first segment of its way back, off the heading it stood at, the
-  // planning footprint's corner met a step column of the raised side of
-  // SubT's V-floored tube 0.76 m off its track, and every way back out was
-  // refused (fleet6-integ11-r2 robot_1, 821 s; spot sp-i11-tube3, 460 cycles).
-  const bool own_track = !path.reverse.empty() && path.reverse.front() &&
-                         planning_.max_footprint_tilt > 0;
+  // A footprint the robot's body has been in is checked as that pose, for
+  // ground changed since; any other in full.
   const auto off = [&](const Eigen::Vector3d& at, double towards) {
-    if (own_track)
-      if (const auto rested = track_.restedAt(at.head<2>(), planning_.max_footprint_tilt))
-        return footprintOffRefusedTerrain(rested->head<3>(), (*rested)[3], margin, &start, true);
+    if (const auto there = bodyHasBeenAt(at.head<2>(), towards))
+      return footprintOffRefusedTerrain(there->pose.head<3>(), there->pose[3], margin, &start,
+                                        &*there);
     return footprintOffRefusedTerrain(at, towards, margin, &start);
   };
   for (size_t i = 1; i < path.poses.size(); ++i) {
@@ -381,13 +408,15 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     const double length = step.head<2>().norm();
     if (length < 1e-9) continue;
     const bool reversed = i - 1 < path.reverse.size() && path.reverse[i - 1];
-    double travel = std::atan2(step.y(), step.x()) + (reversed ? M_PI : 0.0);
-    if (first && reversed && planning_.departure_reverse_allowed &&
-        std::abs(std::remainder(travel + M_PI - heading, 2 * M_PI)) <
-            std::abs(std::remainder(travel - heading, 2 * M_PI)))
-      flip = M_PI;
+    double travel = std::atan2(step.y(), step.x());
+    if (reversed) {
+      if (first && planning_.departure_reverse_allowed &&
+          std::abs(std::remainder(path.poses[i][3] + M_PI - heading, 2 * M_PI)) <
+              std::abs(std::remainder(path.poses[i][3] - heading, 2 * M_PI)))
+        flip = M_PI;
+      travel = path.poses[i][3] + flip;
+    }
     first = false;
-    travel += flip;
     const double turn = std::remainder(travel - heading, 2 * M_PI);
     const int turns =
         static_cast<int>(std::ceil(std::abs(turn) / (M_PI / 12)));

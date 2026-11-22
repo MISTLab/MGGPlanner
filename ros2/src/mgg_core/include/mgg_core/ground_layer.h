@@ -68,23 +68,20 @@ class GroundLayer {
   int pendingCount() const;
   bool pending(const Eigen::AlignedBox3d& region) const;
   GroundVerdict verdict(const Eigen::Vector2d& position) const;
-  /// Ground the robot has driven over is traversable from then on, whatever
-  /// the map later says of its terrain: the cells round its centre `at`
-  /// (driving height). Under the rest of a footprint of `size`, facing
-  /// `heading`, refused terrain no longer refuses it (swept()). Where its
-  /// physical body meets returns the map holds, the map is wrong
+  /// The floor round the robot's centre `at` (driving height) is ground it
+  /// stood on: observed, and a place to stop (driven()). The columns under a
+  /// footprint of `size`, facing `heading`, are exported admitted to the
+  /// follower's costmap (occupancy()); they excuse nothing in certification.
+  /// Where its physical body meets returns the map holds, the map is wrong
   /// (occupiedUnderBody()).
   void markDriven(const Eigen::Vector3d& at, double heading, const Eigen::Vector2d& size);
   bool driven(const Eigen::Vector2d& position) const;
-  /// Under a footprint the robot has driven: its nose over a lip included,
-  /// so no floor, and a drop stays refused under it.
+  /// Under a footprint the robot has driven (the follower's costmap).
   bool swept(const Eigen::Vector2d& position) const;
   /// Whether the robot's physical body, at some pose it drove, met returns
   /// the map then held occupied in the cell holding `position` (the column
   /// over the body's height, the body's part of the cell): the map's error.
   bool occupiedUnderBody(const Eigen::Vector2d& position) const;
-  /// Every sample of the segment, a cell apart, lies on driven ground.
-  bool drivenSegment(const Eigen::Vector2d& from, const Eigen::Vector2d& to) const;
   /// Current-floor support for direct grid search. Pending, refused, unknown
   /// and synthetic standing-start columns never provide a search destination.
   /// Reads the same retained columns as the exported terrain layer.
@@ -99,8 +96,16 @@ class GroundLayer {
     bool margin = false;
     /// Under the footprint where the robot stands, and nearer.
     bool under_standing = false;
-    /// Under a footprint the robot has driven (a drop stays refused).
+    /// Under a footprint the robot has driven (attribution only).
     bool swept = false;
+  };
+  /// A footprint the robot's body has been in (DrivenPoses): the floor under
+  /// its centre then (driving height less max_ground_height), its tilt then
+  /// and its centre.
+  struct BodyThere {
+    double floor = 0;
+    double tilt = 0;
+    Eigen::Vector2d centre = Eigen::Vector2d::Zero();
   };
   /// Whether a footprint of `size` centred at `at`, facing `heading`,
   /// overlaps a column exported as refused (occupancy 100): Nav2's costmap
@@ -108,16 +113,16 @@ class GroundLayer {
   /// `drop_margin` of the footprint too. A column under the same footprint
   /// at `standing` (its centre, and heading in [3]), where the robot stands,
   /// counts only once the footprint's centre comes nearer it: the robot is
-  /// on it, and may leave it, but not go further onto it. With `rested`,
-  /// the footprint is one the robot's body rested on (its own track, at the
-  /// heading it drove there, its tilt then under the limit): a column under
-  /// the body then refuses it only if its ground has changed since by more
-  /// than max_footprint_step (restedUnchanged). `why`, if given, names the
-  /// column that refused.
+  /// on it, and may leave it, but not go further onto it. With `there`, the
+  /// footprint is one the robot's body has been in: a column under it
+  /// refuses it only if the ground there has changed since, a void now or
+  /// ground lower than the body's support was by more than
+  /// max_footprint_step (bodySupported). `why`, if given, names the column
+  /// that refused.
   bool refusedUnder(const Eigen::Vector2d& at, double heading,
                     const Eigen::Vector2d& size, double drop_margin = 0,
                     const StateVec* standing = nullptr,
-                    RefusedColumn* why = nullptr, bool rested = false) const;
+                    RefusedColumn* why = nullptr, const BodyThere* there = nullptr) const;
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
   Eigen::Vector2d origin() const { return origin_; }
@@ -199,10 +204,9 @@ class GroundLayer {
   std::map<std::pair<long, long>, double> driven_;
   std::set<std::pair<long, long>> swept_;
   std::set<std::pair<long, long>> occupied_under_body_;
-  // World cell -> its ground when the physical body first rested over it
-  // (NaN: none observed then); refusedUnder's `rested`.
-  std::map<std::pair<long, long>, double> rested_ground_;
-  bool restedUnchanged(int column) const;
+  // Column i's ground has not changed since the body was there: not a void
+  // now, and nowhere lower than the body's support by more than a step.
+  bool bodySupported(int column, const BodyThere& there) const;
   // The pose (x, y, z, heading) occupied_under_body_ was last read at.
   Eigen::Vector4d body_recorded_at_ = Eigen::Vector4d::Constant(std::nan(""));
   std::pair<long, long> drivenKey(const Eigen::Vector2d& p) const {

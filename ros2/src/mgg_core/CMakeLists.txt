@@ -50,6 +50,7 @@ add_library(${PROJECT_NAME}
   src/coverage_grid.cpp
   src/coverage_skeleton.cpp
   src/recent_track.cpp
+  src/driven_poses.cpp
   src/gain.cpp
   src/trajectory.cpp
   src/path_selection.cpp
@@ -100,6 +101,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_rolling_ground_search ${PROJECT_NAME})
   ament_add_gtest(test_recent_track test/test_recent_track.cpp)
   target_link_libraries(test_recent_track ${PROJECT_NAME})
+  ament_add_gtest(test_driven_poses test/test_driven_poses.cpp)
+  target_link_libraries(test_driven_poses ${PROJECT_NAME})
 
   ament_add_gtest(test_graph test/test_graph.cpp)
   target_link_libraries(test_graph ${PROJECT_NAME})
