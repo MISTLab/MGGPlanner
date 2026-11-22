@@ -564,7 +564,12 @@ std::vector<Eigen::Vector3d> PlannerNode::sharedFrontiers() const {
   const auto fleet = fleetRoutes(here);
   std::vector<std::pair<double, Eigen::Vector3d>> left;
   for (const auto& frontier : openFrontiers(here)) {
-    if (!frontier.band) continue;
+    // Nor one within the view range of a ground robot's trail: seen. Sent,
+    // they filled the list and drew the others to stubs and holes beside
+    // the trails, over 100 m of route, with nothing unseen round them: 699
+    // of the 1220 m the ground robots drove again toward targets in seen
+    // floor (fleet6-integ14-r1, -r2, 2026-11-21).
+    if (!frontier.band || frontier.trail_gap < kViewRangeM) continue;
     const auto [mine, theirs] = routesTo(fleet, frontier.surface);
     if (theirs < mine) left.emplace_back(theirs, frontier.surface);
   }
@@ -811,7 +816,7 @@ void PlannerNode::publishCoverageAttempts() {
         std::round(s.at.x()*10)/10,std::round(s.at.y()*10)/10,std::ceil((s.until_s-now_s)/10)*10}));
   }
   // The ways on a ground robot has left behind: the open frontiers of its
-  // map between kTrailSeenM and kFrontierReachM of a trail that another
+  // map between kViewRangeM and kFrontierReachM of a trail that another
   // ground robot is nearer to, the kFrontiersSent nearest to those robots.
   if(objectiveRouteIsGuidance()) {
     snapshot["frontiers"]=Json::array();

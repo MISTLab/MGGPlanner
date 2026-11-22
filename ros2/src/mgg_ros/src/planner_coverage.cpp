@@ -282,16 +282,16 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       if (done) coverage_spent_.push_back(*coverage_target_position_);
       // Its own frontier is gone once its map holds none there; one another
       // robot shared, once a ground robot's trail has come within
-      // kTrailSeenM of it: seen.
+      // kViewRangeM of it: seen.
       bool gone = held == coverage_evidence_->cells.end() || !held->second.frontier_voxels;
       if (coverage_target_shared_) {
         const auto driven = peerPoints(true);
         gone = std::any_of(driven.begin(), driven.end(), [&](const Eigen::Vector2d& point) {
-          return (point - coverage_target_position_->head<2>()).norm() < mgg::kTrailSeenM;
+          return (point - coverage_target_position_->head<2>()).norm() < kViewRangeM;
         });
         // Seen by a robot: not offered to this one again. Left unmarked, one
-        // exactly kTrailSeenM from a trail was taken and ended nine times
-        // running (t3h3-r1, 2026-11-15).
+        // exactly the seen distance from a trail was taken and ended nine
+        // times running (t3h3-r1, 2026-11-15).
         if (gone && !arrived) coverage_spent_.push_back(*coverage_target_position_);
       }
       // Another ground robot has come a cell nearer to it than this robot
@@ -402,7 +402,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       for (const auto& surface : peerFrontiers()) {
         const auto cell = coverage_->id(surface, layer);
         if (!cell) continue;
-        // Not within kTrailSeenM of a ground trail, this robot's or one that
+        // Not within kViewRangeM of a ground trail, this robot's or one that
         // has passed since it was shared: seen. Nor beside a spot a target
         // of this robot's ended at, nor off its floor.
         double own_gap = std::numeric_limits<double>::infinity();
@@ -410,7 +410,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
           own_gap = std::min(own_gap, (own - surface.head<2>()).norm());
         for (const auto& other : driven)
           own_gap = std::min(own_gap, (other - surface.head<2>()).norm());
-        if (own_gap < mgg::kTrailSeenM) continue;
+        if (own_gap < kViewRangeM) continue;
         const double rise = std::abs(surface.z() - current_deployment.z());
         if (rise > kTargetLevelM && rise > own_gap * grade) { ++refused.level; continue; }
         if (std::any_of(coverage_spent_.begin(), coverage_spent_.end(),
