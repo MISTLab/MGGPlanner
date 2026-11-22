@@ -1236,6 +1236,7 @@ TEST(LocalPlanner, DrivenGroundIsCertifiedForTheWholeBodyWhereItWouldStand) {
   // way to (2026-11-20). The body never covered the wall's cells: the whole
   // body is checked against them.
   mgg_test::LocalScene s;
+  s.planning.max_footprint_tilt = 0.35;  // the fleet's: poses it has been in count
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   const auto size = s.robot.getPlanningSize().head<2>();
   for (int k = 0; k <= 70; ++k) {
@@ -1268,6 +1269,7 @@ TEST(LocalPlanner, ARobotParkedOnItsTrackSinceIsCheckedForTheWholeBody) {
   };
   {
     mgg_test::LocalScene s;
+    s.planning.max_footprint_tilt = 0.35;
     LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     drive(s, planner);
     s.map.solids.push_back(other);
@@ -1280,10 +1282,11 @@ TEST(LocalPlanner, ARobotParkedOnItsTrackSinceIsCheckedForTheWholeBody) {
   // error, not something standing there), only the body two cells short is
   // checked against it.
   mgg_test::LocalScene s;
+  s.planning.max_footprint_tilt = 0.35;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   s.map.solids.push_back(other);
   drive(s, planner);
-  EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.65), 0));
+  EXPECT_TRUE(planner.pathStillCertified(alongX(1.25, 1.65), 0)) << planner.lastRefusal();
 }
 
 TEST(LocalPlanner, ItsWayBackIsCheckedAtTheHeadingItDroveThere) {
@@ -1293,13 +1296,14 @@ TEST(LocalPlanner, ItsWayBackIsCheckedAtTheHeadingItDroveThere) {
   // 2026-11-20). Here walls 0.21 m beside the 0.4 m body, a dead end 0.2 m
   // before its nose.
   mgg_test::LocalScene s;
+  s.planning.max_footprint_tilt = 0.35;  // the fleet's: poses it has been in count
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   s.map.solids.emplace_back(Eigen::Vector3d(-4, 0.41, 0), Eigen::Vector3d(1, 1, 1));
   s.map.solids.emplace_back(Eigen::Vector3d(-4, -1, 0), Eigen::Vector3d(1, -0.41, 1));
   s.map.solids.emplace_back(Eigen::Vector3d(0.7, -1, 0), Eigen::Vector3d(1, 1, 1));
   const auto size = s.robot.getPlanningSize().head<2>();
   const auto drive = [&](const StateVec& pose) {
-    planner.recordPose(pose);
+    planner.recordPose(pose, 0);
     s.layer.markDriven(pose.head<3>(), pose[3], size);
   };
   for (int k = 0; k <= 60; ++k) drive({-3 + 0.05 * k, 0, .5, 0});
@@ -1325,11 +1329,12 @@ TEST(LocalPlanner, WhatTheMapHoldsInsideItsStandingBodyDoesNotHoldItThere) {
   // the cell under its middle.
   const auto wayBack = [](bool parked_behind) {
     mgg_test::LocalScene s;
+    s.planning.max_footprint_tilt = 0.35;  // the fleet's: poses it has been in count
     LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
     const auto size = s.robot.getPlanningSize().head<2>();
     for (int k = 0; k <= 60; ++k) {
       const StateVec pose(-3 + 0.05 * k, 0, .5, 0);
-      planner.recordPose(pose);
+      planner.recordPose(pose, 0);
       s.layer.markDriven(pose.head<3>(), pose[3], size);
     }
     s.map.solids.emplace_back(Eigen::Vector3d(-0.14, 0.06, 0), Eigen::Vector3d(-0.06, 0.14, 1));
@@ -1403,6 +1408,7 @@ TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
   // something now standing where the body was: the rubble was in the map
   // as the body drove through.
   mgg_test::LocalScene s;
+  s.planning.max_footprint_tilt = 0.35;  // the fleet's: poses it has been in count
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.target = Eigen::Vector3d(-5, 0, .5);
@@ -1410,7 +1416,7 @@ TEST(LocalPlanner, RubbleAtTheOutlineOfItsTrackDoesNotCloseTheWayBack) {
                             Eigen::Vector3d(2.4, 0.35, 0.9));
   const auto size = s.robot.getPlanningSize().head<2>();
   for (double x = -5; x <= 4.0001; x += 0.05) {
-    planner.recordPose({x, 0, .5, 0});
+    planner.recordPose({x, 0, .5, 0}, 0);
     s.layer.markDriven({x, 0, .5}, 0, size);
   }
   in.pose = {4, 0, .5, 0};
@@ -2123,6 +2129,147 @@ TEST(LocalPlanner, GroundThatChangedOnItsTrackSinceItRestedThereIsStillRefused) 
   EXPECT_STREQ(planner.lastRefusal(), "footprint_on_refused_terrain");
 }
 
+// A pose the robot's body has been in, its tilt there within the limit,
+// needs no terrain check under the body unless the ground there is now a
+// void or lower than the body's support by more than a step; any other pose
+// is checked in full. Driven ground taken by the map cell round the centre
+// excused a body set off 0.3 m beside its track over a 0.21 m stone no body
+// had rested on, and Bunkers came back over it to 39 degrees (SubT (195.2,
+// -39.3), fleet6-integ16-r1; KNOWN_GAPS 44).
+namespace {
+struct TrackScene {
+  mgg_test::LocalScene s;
+  // The fleet Bunker's footprint limits (SwarmDeck fleet.launch.py).
+  TrackScene() {
+    s.planning.max_footprint_tilt = 0.35;
+    s.planning.max_footprint_step = 0.1;
+    s.planning.max_footprint_cell_rise = 0.152;
+  }
+  void judge() {
+    s.layer.reset({0, 0, 0.5}, 0);
+    s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  }
+  /// Driven east from x -3 to 3 along `y(x)`, tilted `tilt` all the way.
+  template <class Y>
+  void drive(LocalPlanner& planner, double tilt, Y y) {
+    for (double x = -3; x <= 3 + 1e-9; x += 0.05) {
+      planner.recordPose({x, y(x), .5, 0}, tilt);
+      s.layer.markDriven({x, y(x), .5}, 0, s.robot.getPlanningSize().head<2>());
+    }
+    s.cache.flushAll();
+  }
+  void drive(LocalPlanner& planner, double tilt) {
+    drive(planner, tilt, [](double) { return 0.0; });
+  }
+};
+/// Poses 0.1 m apart from (from, y) to (to, y), facing east.
+LocalPathPlan alongXAt(double y, double from, double to, bool reverse = false) {
+  LocalPathPlan p;
+  const double step = from < to ? 0.1 : -0.1;
+  for (double x = from; step > 0 ? x <= to + 1e-9 : x >= to - 1e-9; x += step)
+    p.poses.push_back(StateVec(x, y, .5, 0));
+  p.reverse.assign(p.poses.size(), reverse);
+  return p;
+}
+}  // namespace
+
+TEST(LocalPlanner, AStoneBesideItsTrackIsCheckedInFull) {
+  // A 0.21 m stone, x 0.8-1.4 m, y 0.4-0.8 m: 0.1 m inside a body set off
+  // 0.3 m beside the track, 0.2 m clear of the body on it.
+  auto tops = mgg_test::localFloor();
+  for (int x = 4; x < 7; ++x)
+    for (int y = 2; y < 4; ++y) tops[{x, y}] = 0.21;
+  struct StoneMap : mgg_test::TerrainFixture {
+    using TerrainFixture::TerrainFixture;
+    std::optional<Eigen::AlignedBox3d> windowBounds() const override {
+      return Eigen::AlignedBox3d(Eigen::Vector3d(-8, -8, -2), Eigen::Vector3d(8, 8, 4));
+    }
+  } map(0.2, tops);
+  const PlanningParams planning = TrackScene().s.planning;
+  const auto robot = mgg_test::localRobot();
+  GroundLayer layer(map, planning, robot);
+  layer.reset({0, 0, 0.5}, 0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  CertificationCache cache{dependencyHalos(robot, planning, 0.2, 5)};
+  LocalPlanner planner(map, layer, cache, planning, robot);
+  for (double x = -3; x <= 3 + 1e-9; x += 0.05) {
+    planner.recordPose({x, 0, .5, 0}, 0);
+    layer.markDriven({x, 0, .5}, 0, robot.getPlanningSize().head<2>());
+  }
+  EXPECT_TRUE(planner.pathStillCertified(alongXAt(0, -1, 2), 0)) << planner.lastRefusal();
+  // Its centre on ground it drove, its edge over the stone.
+  ASSERT_TRUE(layer.driven({1.1, 0.3}));
+  EXPECT_FALSE(planner.pathStillCertified(alongXAt(0.3, -1, 2), 0));
+  // As if it had never driven there.
+  LocalPlanner fresh(map, layer, cache, planning, robot);
+  EXPECT_FALSE(fresh.pathStillCertified(alongXAt(0.3, -1, 2), 0));
+}
+
+TEST(LocalPlanner, ItsWayBackBesideAWallAndOverAVTubesSideIsAdmitted) {
+  // It drove along a 0.18 m kerb (a V-floored tube's raised side) and then
+  // a wall, its outline 2 cm off them, and stopped 0.15 m further off: the
+  // way back comes nearer them than where it stands, over the refused
+  // columns its body's edge met as it drove.
+  for (const bool wall : {false, true}) {
+    TrackScene t;
+    t.s.planning.departure_reverse_allowed = true;
+    const double top = wall ? 2.0 : 0.18, side = wall ? 1.0 : -1.0;
+    t.s.map.solids.emplace_back(Eigen::Vector3d(-4, side > 0 ? 0.25 : -1.0, -0.1),
+                                Eigen::Vector3d(4, side > 0 ? 1.0 : -0.25, top));
+    t.judge();
+    LocalPlanner planner(t.s.map, t.s.layer, t.s.cache, t.s.planning, t.s.robot);
+    const auto y = [&](double x) {
+      return side * (x < 1 ? 0.03 : 0.03 - 0.18 * std::min(1.0, x - 1));
+    };
+    t.drive(planner, 0.2, y);
+    LocalPathPlan back;
+    for (double x = 3; x >= -2 - 1e-9; x -= 0.1) back.poses.push_back(StateVec(x, y(x), .5, 0));
+    back.reverse.assign(back.poses.size(), true);
+    EXPECT_TRUE(planner.pathStillCertified(back, 0)) << wall << " " << planner.lastRefusal();
+    // Its body never in those poses (tilt unmeasured), the way is checked
+    // in full, and refused.
+    LocalPlanner unmeasured(t.s.map, t.s.layer, t.s.cache, t.s.planning, t.s.robot);
+    for (double x = -3; x <= 3 + 1e-9; x += 0.05) unmeasured.recordPose({x, y(x), .5, 0});
+    EXPECT_FALSE(unmeasured.pathStillCertified(back, 0)) << wall;
+  }
+}
+
+TEST(LocalPlanner, APitOpenedOnItsTrackIsRefused) {
+  TrackScene t;
+  t.judge();
+  LocalPlanner planner(t.s.map, t.s.layer, t.s.cache, t.s.planning, t.s.robot);
+  t.drive(planner, 0);
+  ASSERT_TRUE(planner.pathStillCertified(alongXAt(0, -2, 2), 0)) << planner.lastRefusal();
+  ASSERT_TRUE(planner.pathStillCertified(alongXAt(0, 2, -2, true), 0)) << planner.lastRefusal();
+  // A pit has opened under the track's middle since, its floor 1 m down.
+  t.s.map.pit = Eigen::AlignedBox2d(Eigen::Vector2d(-0.2, -0.2), Eigen::Vector2d(0.2, 0.2));
+  t.s.layer.withdraw(MapChange{2, {Eigen::AlignedBox3d(Eigen::Vector3d(-1, -1, -2),
+                                                       Eigen::Vector3d(1, 1, 2))}, false});
+  t.s.cache.flushAll();
+  t.s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  ASSERT_TRUE(t.s.layer.driven({0, 0}));
+  EXPECT_FALSE(planner.pathStillCertified(alongXAt(0, -2, 2), 0));
+  EXPECT_STREQ(planner.lastRefusal(), "footprint_on_refused_terrain");
+  EXPECT_FALSE(planner.pathStillCertified(alongXAt(0, 2, -2, true), 0));
+}
+
+TEST(LocalPlanner, APoseItDroveTiltedPastTheLimitIsCheckedInFull) {
+  // A 0.18 m kerb under its body's edge: tilted 0.2 rad over it, the pose
+  // is one it has been in; tilted 0.4 rad (the limit 0.35), or unmeasured,
+  // it is not.
+  for (const double tilt : {0.2, 0.4, std::nan("")}) {
+    TrackScene t;
+    t.s.map.solids.emplace_back(Eigen::Vector3d(-4, 0.1, -0.1), Eigen::Vector3d(4, 1.0, 0.18));
+    t.judge();
+    const Eigen::Vector2d body = t.s.robot.getPlanningSize().head<2>();
+    ASSERT_TRUE(t.s.layer.refusedUnder({0, 0}, 0, body));
+    LocalPlanner planner(t.s.map, t.s.layer, t.s.cache, t.s.planning, t.s.robot);
+    t.drive(planner, tilt);
+    EXPECT_EQ(planner.pathStillCertified(alongXAt(0, -2, 2), 0), tilt < 0.35)
+        << tilt << " " << planner.lastRefusal();
+  }
+}
+
 // Its tilt retreat left a Bunker 0.5 m from where it tripped, in the no-go
 // zone (2.2 m reach) round it: every root edge ended inside the zone, and
 // it stood there to the end (SubT, 2026-11-05). It leaves outward.
@@ -2222,6 +2369,7 @@ TEST(LocalPlanner, TurnsToLookAtUnseenGroundThatBlocksIt) {
 TEST(LocalPlanner, BacksOutBesideAWallWhicheverWayTheMapIsTurned) {
   for (bool along_y : {false, true}) {
     mgg_test::LocalScene s;
+    s.planning.max_footprint_tilt = 0.35;  // the fleet's: poses it has been in count
     s.planning.departure_reverse_allowed = true;
     const double heading = along_y ? M_PI / 2 : 0;
     // (along, across) the passage, in the map.
@@ -2241,7 +2389,7 @@ TEST(LocalPlanner, BacksOutBesideAWallWhicheverWayTheMapIsTurned) {
     constexpr double kOff = 0.41;
     for (double along = -3; along <= 1e-9; along += 0.05) {
       const Eigen::Vector2d p = at(along, kOff * std::clamp((along + 2) / 1.5, 0.0, 1.0));
-      planner.recordPose({p.x(), p.y(), .5, heading});
+      planner.recordPose({p.x(), p.y(), .5, heading}, 0);
       s.layer.markDriven({p.x(), p.y(), .5}, heading, s.robot.getPlanningSize().head<2>());
     }
     auto in = s.inputs();

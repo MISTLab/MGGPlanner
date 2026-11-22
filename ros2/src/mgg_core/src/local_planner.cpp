@@ -265,13 +265,18 @@ bool LocalPlanner::drivenEdgeClear(const StateVec& from, const StateVec& to,
   // beside its track, over a 0.21 m stone no body had rested on; Bunkers
   // came back over it to 39 degrees and high-centred (SubT (195.2, -39.3),
   // fleet6-integ16; KNOWN_GAPS 44).
+  // On its own track the body is at the poses' headings, their axis
+  // interpolated mod pi: a way back sets off from the robot's heading
+  // toward a track driven facing the other way, and the same footprint
+  // either way round is no turn (turned mod 2 pi, its middle lay crosswise
+  // in SubT's x = 62 tube and every way back read as off the track; fs62d).
   const Eigen::Vector2d d = (to - from).head<2>();
   const double travel = std::atan2(d.y(), d.x());
   const int samples = std::max(1, int(std::ceil(d.norm() / (map_.getResolution() / 2))));
   for (int k = 0; k <= samples; ++k) {
     const double f = double(k) / samples;
     const double heading =
-        own_track ? from[3] + std::remainder(to[3] - from[3], 2 * M_PI) * f : travel;
+        own_track ? from[3] + std::remainder(to[3] - from[3], M_PI) * f : travel;
     if (!bodyHasBeenAt(from.head<2>() + d * f, heading)) return false;
   }
   const Eigen::Vector3d step = to.head<3>() - from.head<3>();
@@ -377,15 +382,17 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
          !footprintOffRefusedTerrain(start.head<3>(), heading, margin, &start))
     margin -= map_.getResolution() / 2;
   margin = std::max(0.0, margin);
-  // A path marked reverse is its own track: its body is at the poses' own
-  // headings, as it drove there, with whichever end already points along it
-  // (certify measures the turn so). Turned along the 0.13 m first segment of
-  // its way back, off the heading it stood at, the footprint met a step
-  // column of the raised side of SubT's V-floored tube 0.76 m off its track,
-  // and every way back out was refused (fleet6-integ11-r2 robot_1, 821 s;
-  // spot sp-i11-tube3, 460 cycles); facing back down a tube, the half turn
-  // on the spot swept for a path on up it caught the tube's wall foot
-  // (2026-10-26). A forward path sweeps the turn on the spot it will make.
+  // Backing along its own track the body is at the heading it drove each
+  // pose with (a pose it has been in, bodyHasBeenAt); anywhere else backing
+  // it faces away from its travel. Either way round, whichever end already
+  // points along it (certify measures the turn so). Turned along the 0.13 m
+  // first segment of its way back, off the heading it stood at, the
+  // footprint met a step column of the raised side of SubT's V-floored tube
+  // 0.76 m off its track, and every way back out was refused
+  // (fleet6-integ11-r2 robot_1, 821 s; spot sp-i11-tube3, 460 cycles);
+  // facing back down a tube, the half turn on the spot swept for a path on
+  // up it caught the tube's wall foot (2026-10-26). A forward path sweeps
+  // the turn on the spot it will make.
   double flip = 0.0, along = 0.0;
   bool first = true;
   // Attribution only: where along the path a footprint was refused.
@@ -410,11 +417,13 @@ bool LocalPlanner::footprintsOffRefusedTerrain(
     const bool reversed = i - 1 < path.reverse.size() && path.reverse[i - 1];
     double travel = std::atan2(step.y(), step.x());
     if (reversed) {
+      const StateVec& to = path.poses[i];
+      travel = bodyHasBeenAt(to.head<2>(), to[3]) ? to[3] : travel + M_PI;
       if (first && planning_.departure_reverse_allowed &&
-          std::abs(std::remainder(path.poses[i][3] + M_PI - heading, 2 * M_PI)) <
-              std::abs(std::remainder(path.poses[i][3] - heading, 2 * M_PI)))
+          std::abs(std::remainder(travel + M_PI - heading, 2 * M_PI)) <
+              std::abs(std::remainder(travel - heading, 2 * M_PI)))
         flip = M_PI;
-      travel = path.poses[i][3] + flip;
+      travel += flip;
     }
     first = false;
     const double turn = std::remainder(travel - heading, 2 * M_PI);

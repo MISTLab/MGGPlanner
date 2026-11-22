@@ -29,7 +29,7 @@ std::chrono::steady_clock::time_point soon(double s = 1.0) {
 /// Scans until the ground under the corridor ahead is certified.
 void observe(LocalPlanningCore& core, const mgg_test::Corridor& corridor,
              const StateVec& base, int scans = 12) {
-  core.onOdometry(base);
+  core.onOdometry(base, 0);  // The corridor is level: its tilt measured upright.
   for (int i = 0; i < scans; ++i) core.onScan(corridor.odomScan(base), base);
 }
 
@@ -110,6 +110,14 @@ void observeBlind(LocalPlanningCore& core, const mgg_test::Corridor& corridor,
 LocalPlanningParams standingParams(double radius = 2.0) {
   auto params = mgg_test::sceneParams();
   params.hanging_root_edge_length_max = radius;
+  return params;
+}
+
+/// The scene's parameters with the fleet's tilt limit (20 degrees): poses
+/// its body has been in, level, need no terrain check.
+LocalPlanningParams trackParams() {
+  auto params = mgg_test::sceneParams();
+  params.planning.max_footprint_tilt = 0.35;
   return params;
 }
 
@@ -499,7 +507,7 @@ TEST(LocalPlanningCore, StandingOnRefusedTerrainIsABlockedReport) {
       Eigen::Vector3d(3.1, 10, mgg_test::kFloorTop));
   corridor.solids.emplace_back(Eigen::Vector3d(-30, -10, mgg_test::kFloorTop - 6.2),
                                Eigen::Vector3d(40, 10, mgg_test::kFloorTop - 6.0));
-  LocalPlanningCore core(mgg_test::sceneParams());
+  LocalPlanningCore core(trackParams());
   core.setGroundRecheckBudget(5);
   Executor robot{core, corridor, "s1", basePose(1.0, 0.1)};
   observe(core, corridor, robot.at);
@@ -765,24 +773,27 @@ TEST(LocalPlanningCore, ItsWayBackThroughAPassageItDroveOutOfSightOfStaysOpen) {
   // A passage 2 cm narrower than the body, which its map has it driving
   // through with its outline 1 cm into each wall (the map's error: drift,
   // rounding). The robot drives on 10 m, out of its map's window, and is
-  // sent back: the walls, seen again, are the same walls its body met.
+  // sent back along its track: the walls, seen again, are the same walls
+  // its body met. (A way back more than 0.1 m off the track is not a pose
+  // its body has been in, and is checked in full: driven 0.12 m off the
+  // lattice's line, the way back the lattice offered is.)
   mgg_test::Corridor corridor;
-  corridor.solids.emplace_back(Eigen::Vector3d(2, 0.41, mgg_test::kFloorTop),
+  corridor.solids.emplace_back(Eigen::Vector3d(2, 0.29, mgg_test::kFloorTop),
                                Eigen::Vector3d(4, mgg_test::kWallY, 2.1));
   corridor.solids.emplace_back(Eigen::Vector3d(2, -mgg_test::kWallY, mgg_test::kFloorTop),
-                               Eigen::Vector3d(4, -0.17, 2.1));
-  LocalPlanningCore core(mgg_test::sceneParams());
+                               Eigen::Vector3d(4, -0.29, 2.1));
+  LocalPlanningCore core(trackParams());
   core.setGroundRecheckBudget(5);
-  Executor robot{core, corridor, "s1", basePose(0.1, 0.12)};
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.0)};
   observe(core, corridor, robot.at);
   for (double x = 0.1; x <= 14.1 + 1e-9; x += 0.1) {
-    robot.at = basePose(x, 0.12);
+    robot.at = basePose(x, 0.0);
     robot.track.push_back(robot.at.head<2>());
     observe(core, corridor, robot.at, 1);
   }
   observe(core, corridor, robot.at);
   ASSERT_TRUE(
-      core.setMode(follow("s1", "r1", drivingPoint(-3.9, 0.12))).accepted);
+      core.setMode(follow("s1", "r1", drivingPoint(-3.9, 0.0))).accepted);
   std::string why;
   for (int cycle = 0; cycle < 16 && robot.at.x() > 1.5; ++cycle) {
     const auto result = core.plan(soon(5));

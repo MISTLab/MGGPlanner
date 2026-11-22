@@ -275,9 +275,10 @@ class LocalPlanner {
   /// drop (nor nearer one than its first pose stands), bar the columns
   /// under its first pose's footprint while it comes no nearer them. A
   /// footprint the robot's body has been in (bodyHasBeenAt) is checked as
-  /// that pose, for ground changed since only. A reverse path's body is at
-  /// its poses' own headings (its track's), whichever end of it is nearer
-  /// the first pose's heading.
+  /// that pose, for ground changed since only. Backing, the body is at a
+  /// pose's own heading where it has been in that pose (its track), else
+  /// facing away from its travel, whichever end of it is nearer the first
+  /// pose's heading.
   bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
   Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
   /// Whether a root at `pose` departs as a hanging root: in the standing
