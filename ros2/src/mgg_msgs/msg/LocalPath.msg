@@ -22,7 +22,9 @@ geometry_msgs/Pose[] poses
 # One flag per pose: travel leaving that pose is in reverse; the last repeats.
 bool[] reverse
 bool reaches_goal
-# The highest speed, m/s, the executor may drive this path at; 0: no cap (its
-# braking fence holds it to commit_length_m either way). Before a crest the
-# speed from which it brakes to 0.4 m/s by the crest.
+# The highest speed, m/s, the executor may drive this path at from
+# speed_cap_from_m (arc length along the poses, as commit_length_m) on,
+# braking to it before as it brakes for commit_length_m; 0: no cap. Over a
+# crest 0.4 m/s, from where the robot's front reaches its face.
 float64 speed_cap_mps
+float64 speed_cap_from_m

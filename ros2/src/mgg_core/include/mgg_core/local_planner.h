@@ -32,17 +32,20 @@ inline constexpr double kTrailSeenM = 6.0;
 /// A crest (KNOWN_GAPS 7, 41): where the footprint plane's grade along the
 /// travel falls by more than kCrestFallRad from kCrestReachM behind to
 /// kCrestReachM ahead (a body length). Bunkers stopped there with the front
-/// over the face at 1.0-1.5 m/s tipped (30-43 degrees on the bench); from
-/// kCrestSpeedMps no stop anywhere over it passed 24 (CrestSpeed 2026-11-23).
+/// over the face at 1.0-1.5 m/s tipped (30-43 degrees on the bench); at
+/// kCrestSpeedMps no stop from 0.8 m before their tip pose to 0.2 m past it
+/// passed 24 (CrestSpeed 2026-11-23). The first point that reads the fall is
+/// where the front reaches the face (0.7-0.8 m before the tip pose on dome1).
 inline constexpr double kCrestFallRad = 8 * M_PI / 180;
 inline constexpr double kCrestReachM = 0.5;
 inline constexpr double kCrestSpeedMps = 0.4;
-/// The speed cap of `path` driven from `robot`: the speed from which the
-/// robot brakes (bounds) to kCrestSpeedMps by the first crest from where it
-/// is to the end of the path's commitment; 0 (no cap) where there is none.
-double crestSpeedCap(const LocalPathPlan& path, const Eigen::Vector3d& robot,
-                     const GroundProjection& ground,
-                     const Eigen::Vector3d& box, const BrakingBounds& bounds);
+/// Where on `path` driven from `robot` the robot is to be at kCrestSpeedMps
+/// (the executor brakes to it before, as for the commitment's end): the arc
+/// length of the first crest from a body length behind the robot to the end
+/// of the path's commitment, 0 if that is behind the path's start (its first
+/// segment extended back); none where there is none.
+std::optional<double> crestStart(const LocalPathPlan& path, const Eigen::Vector3d& robot,
+                                 const GroundProjection& ground, const Eigen::Vector3d& box);
 /// Why the routed candidates of one search were not published. Telemetry,
 /// not policy.
 struct CandidateRefusals {
@@ -124,7 +127,7 @@ struct LocalPlanProfile {
   PlanProfile grid_work;
   ProfileCounter grid_build_total, grid_goal_link_total;
   ProfileCounter edge_admissibility, edge_pending_queries, edge_refused_footprints;
-  /// crestSpeedCap on the published path; part of other_ms.
+  /// crestStart on the published path; part of other_ms.
   ProfileCounter crest_cap;
   /// Attribution only: why edges leaving the search root were refused.
   /// `status` is indexed by ProjectedEdgeStatus (0 counts admitted sweeps);

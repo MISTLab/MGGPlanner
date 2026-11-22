@@ -333,14 +333,12 @@ std::function<double(double, double)> dome(double cx) {
   };
 }
 const double kRamp = std::tan(16 * M_PI / 180);
-// The fleet's braking bounds (SwarmDeck's fence: 1.5 m/s^2, 0.2 s) and a
-// Bunker's planning box.
-const BrakingBounds kFleetBraking{1.5, 0.2, 0.3, 0.05};
+// A Bunker's planning box.
 const Eigen::Vector3d kBunkerBox{1.073, 0.828, 0.45};
-// crestSpeedCap of a straight drive along +x from x0 to x1 at driving
-// height over `height`, committed to its end, from its start.
-double crestCap(const std::function<double(double, double)>& height, double x0,
-                double x1) {
+// crestStart of a straight drive along +x from x0 to x1 at driving height
+// over `height`, committed to its end, driven from x = robot (default x0).
+std::optional<double> crestAt(const std::function<double(double, double)>& height,
+                              double x0, double x1, std::optional<double> robot = {}) {
   const mgg_test::TerrainFixture map(0.2, surface(height));
   const PlanningParams planning = mgg_test::localPlanning();
   LocalPathPlan path;
@@ -349,43 +347,54 @@ double crestCap(const std::function<double(double, double)>& height, double x0,
     path.reverse.push_back(false);
   }
   path.commit_length_m = pathLength(path);
-  return crestSpeedCap(path, path.poses.front().head<3>(),
-                       GroundProjection(map, planning, true), kBunkerBox, kFleetBraking);
+  const double r = robot.value_or(x0);
+  return crestStart(path, Eigen::Vector3d(r, 0, height(r, 0) + planning.max_ground_height),
+                    GroundProjection(map, planning, true), kBunkerBox);
 }
 }  // namespace
 
-// A Bunker stopped with its front over a crest's face from 1.0-1.5 m/s
-// tipped (CrestSpeed 2026-11-23): the approach is capped to brake to 0.4 m/s
-// by the crest, the nearer the lower; under the fleet's 1.5 m/s from about
-// 1.5 m out.
-TEST(CrestSpeedCap, ADomeCapsTheApproach) {
-  const double far = crestCap(dome(4), 0, 7);
-  const double near = crestCap(dome(4), 2.5, 7);
-  EXPECT_GT(far, near);
-  EXPECT_LT(near, 1.5);
-  EXPECT_GT(near, kCrestSpeedMps);
-  EXPECT_DOUBLE_EQ(crestCap(dome(4), 3.6, 7), kCrestSpeedMps) << "on the crest";
-  EXPECT_EQ(crestCap(dome(4), 4.8, 7), 0) << "past it";
+// A Bunker stopped with its front over a crest's face from 0.5-1.5 m/s tipped
+// (CrestSpeed 2026-11-23): it is to be at 0.4 m/s from where its front
+// reaches the face, about a half body short of the 0.16 m dome's top (x 4).
+TEST(CrestStart, ADomesCrestIsWhereTheFrontReachesItsFace) {
+  const auto far = crestAt(dome(4), 0, 7);
+  ASSERT_TRUE(far);
+  EXPECT_GT(*far, 3.2);
+  EXPECT_LT(*far, 3.8);
+  EXPECT_EQ(crestAt(dome(4), 0, 7, 2.5), far) << "the same point from nearer";
 }
 
-TEST(CrestSpeedCap, AUniformRampAndAFlatFloorAreNotCapped) {
-  EXPECT_EQ(crestCap([](double, double) { return 0.0; }, 0, 7), 0);
-  EXPECT_EQ(crestCap([](double x, double) { return kRamp * x; }, 0, 7), 0) << "up";
-  EXPECT_EQ(crestCap([](double x, double) { return -kRamp * x; }, 0, 7), 0) << "down";
+// The bench's window runs to 0.2 m past the tip pose: a robot is held until
+// it is a body length past the crest (cs2-after-dome1-r2 stopped from 0.87
+// m/s 0.57 m past the top on a path that had no cap: 29.0 degrees).
+TEST(CrestStart, ItHoldsUntilABodyLengthPastTheCrest) {
+  const auto crest = crestAt(dome(4), 0, 7);
+  ASSERT_TRUE(crest);
+  EXPECT_EQ(crestAt(dome(4), 0, 7, 4.4), crest) << "past it on a path from before it";
+  EXPECT_EQ(crestAt(dome(4), 4.4, 7), 0.0) << "a path from past it: from its start";
+  EXPECT_FALSE(crestAt(dome(4), 5.6, 7)) << "a body length past the dome";
+}
+
+TEST(CrestStart, AUniformRampAndAFlatFloorHaveNone) {
+  EXPECT_FALSE(crestAt([](double, double) { return 0.0; }, 0, 7));
+  EXPECT_FALSE(crestAt([](double x, double) { return kRamp * x; }, 0, 7)) << "up";
+  EXPECT_FALSE(crestAt([](double x, double) { return -kRamp * x; }, 0, 7)) << "down";
   // Onto the ramp from the floor and off it onto the floor: the ground
   // rises ahead, no crest.
-  EXPECT_EQ(crestCap([](double x, double) { return kRamp * std::max(0.0, x - 3); }, 0, 7), 0);
-  EXPECT_EQ(crestCap([](double x, double) { return -kRamp * std::min(3.0, x); }, 0, 7), 0);
+  EXPECT_FALSE(crestAt([](double x, double) { return kRamp * std::max(0.0, x - 3); }, 0, 7));
+  EXPECT_FALSE(crestAt([](double x, double) { return -kRamp * std::min(3.0, x); }, 0, 7));
 }
 
-TEST(CrestSpeedCap, TheRampLipIsCapped) {
+TEST(CrestStart, TheRampLipHasOne) {
   // From its flat top down the 16 degree ramp, and up the ramp onto its top.
-  const double lip = crestCap([](double x, double) { return -kRamp * std::max(0.0, x - 3); }, 1.5, 7);
-  EXPECT_GT(lip, kCrestSpeedMps);
-  EXPECT_LT(lip, 1.5);
-  const double top = crestCap([](double x, double) { return kRamp * std::min(3.0, x); }, 1.5, 7);
-  EXPECT_GT(top, kCrestSpeedMps);
-  EXPECT_LT(top, 1.5);
+  const auto lip = crestAt([](double x, double) { return -kRamp * std::max(0.0, x - 3); }, 1.5, 7);
+  ASSERT_TRUE(lip);
+  EXPECT_GT(*lip, 0.5);
+  EXPECT_LT(*lip, 1.5);
+  const auto top = crestAt([](double x, double) { return kRamp * std::min(3.0, x); }, 1.5, 7);
+  ASSERT_TRUE(top);
+  EXPECT_GT(*top, 0.5);
+  EXPECT_LT(*top, 1.6);
   // Commitment ends before the lip: the fence stops it there anyway.
   const mgg_test::TerrainFixture map(0.2, surface([](double x, double) {
     return -kRamp * std::max(0.0, x - 3);
@@ -397,18 +406,17 @@ TEST(CrestSpeedCap, TheRampLipIsCapped) {
     path.reverse.push_back(false);
   }
   path.commit_length_m = 1.0;
-  EXPECT_EQ(crestSpeedCap(path, path.poses.front().head<3>(),
-                          GroundProjection(map, planning, true), kBunkerBox, kFleetBraking),
-            0);
+  EXPECT_FALSE(crestStart(path, path.poses.front().head<3>(),
+                          GroundProjection(map, planning, true), kBunkerBox));
 }
 
 // robot_0's map of the 16 degree SubT ramp (2026-09-24, MOLA's 0.2 m grid
-// with its noise): no cap along its steady climb, one over its top.
-TEST(CrestSpeedCap, TheSubTRampsMapCapsOnlyItsTop) {
+// with its noise): no crest along its steady climb, one over its top.
+TEST(CrestStart, TheSubTRampsMapHasOneOnlyOverItsTop) {
   const mgg_test::TerrainFixture map(std::string(MGG_TEST_DATA_DIR) + "/subt_ramp.txt");
   const PlanningParams planning = mgg_test::localPlanning();
   const GroundProjection ground(map, planning, true);
-  const auto cap = [&](std::size_t from, std::size_t to) {
+  const auto start = [&](std::size_t from, std::size_t to) {
     LocalPathPlan path;
     for (std::size_t i = from; i <= to; ++i) {
       Eigen::Vector3d p = map.poses()[i] + Eigen::Vector3d(0, 0, 0.3);
@@ -418,30 +426,53 @@ TEST(CrestSpeedCap, TheSubTRampsMapCapsOnlyItsTop) {
       path.reverse.push_back(false);
     }
     path.commit_length_m = pathLength(path);
-    return crestSpeedCap(path, path.poses.front().head<3>(), ground, kBunkerBox,
-                         kFleetBraking);
+    return crestStart(path, path.poses.front().head<3>(), ground, kBunkerBox);
   };
-  EXPECT_EQ(cap(0, 13), 0) << "its first 4.5 m";
-  EXPECT_EQ(cap(19, 28), 0) << "8 to 12.4 m";
-  EXPECT_GT(cap(36, 43), kCrestSpeedMps) << "over its top";
+  EXPECT_FALSE(start(0, 13)) << "its first 4.5 m";
+  EXPECT_FALSE(start(19, 28)) << "8 to 12.4 m";
+  EXPECT_TRUE(start(36, 43)) << "over its top";
 }
 
-// The planner publishes the cap on its path, for the executor.
-TEST(CrestSpeedCap, ThePlannerCapsItsPathOverADome) {
+// The planner's path over a dome carries the crest speed, not a speed it
+// could brake from: one number held for the path crossed dome1 at 0.77-1.03
+// m/s (cs2-after-dome1).
+TEST(CrestSpeed, ThePlannerCapsItsPathOverADomeToTheCrestSpeed) {
   mgg_test::LocalScene s(surface(dome(1.6)));
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
   in.speed_mps = 1.5;
-  in.braking = kFleetBraking;
   const auto over = planner.plan(in, {});
   ASSERT_TRUE(over.path) << over.reason;
-  EXPECT_GT(over.path->speed_cap_mps, kCrestSpeedMps);
-  EXPECT_LT(over.path->speed_cap_mps, in.speed_mps);
+  EXPECT_DOUBLE_EQ(over.path->speed_cap_mps, kCrestSpeedMps);
   mgg_test::LocalScene flat;
   LocalPlanner on_flat(flat.map, flat.layer, flat.cache, flat.planning, flat.robot);
   const auto level = on_flat.plan(in, {});
   ASSERT_TRUE(level.path) << level.reason;
   EXPECT_EQ(level.path->speed_cap_mps, 0);
+}
+
+// A robot standing on a dome's face just past its top is held there.
+TEST(CrestSpeed, ThePlannerHoldsARobotStandingPastTheTop) {
+  mgg_test::LocalScene s(surface(dome(-0.4)));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  const auto past = planner.plan(s.inputs(), {});
+  ASSERT_TRUE(past.path) << past.reason;
+  EXPECT_DOUBLE_EQ(past.path->speed_cap_mps, kCrestSpeedMps);
+}
+
+// Where the crest speed holds, for the executor's braking.
+TEST(CrestStart, ThePlannerPublishesWhereItHolds) {
+  mgg_test::LocalScene ahead(surface(dome(1.6)));
+  LocalPlanner over(ahead.map, ahead.layer, ahead.cache, ahead.planning, ahead.robot);
+  const auto approach = over.plan(ahead.inputs(), {});
+  ASSERT_TRUE(approach.path) << approach.reason;
+  EXPECT_GT(approach.path->speed_cap_from_m, 0.8);
+  EXPECT_LT(approach.path->speed_cap_from_m, 1.4);
+  mgg_test::LocalScene behind(surface(dome(-0.4)));
+  LocalPlanner past(behind.map, behind.layer, behind.cache, behind.planning, behind.robot);
+  const auto held = past.plan(behind.inputs(), {});
+  ASSERT_TRUE(held.path) << held.reason;
+  EXPECT_EQ(held.path->speed_cap_from_m, 0);
 }
 
 TEST(LocalPlanner, ExpiredBudgetPublishesNothing) {
