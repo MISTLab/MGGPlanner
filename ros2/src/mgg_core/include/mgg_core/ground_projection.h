@@ -58,6 +58,8 @@ struct FootprintPlane {
   double max_residual = 0.0;
   /// Distinct ground cells the plane was fitted to.
   int cells = 0;
+  /// The plane's rise per metre along x and y (its tilt is atan of the norm).
+  Eigen::Vector2d gradient = Eigen::Vector2d::Zero();
 };
 
 /// The farthest apart, metres, that getProjectedEdgeStatus measures the

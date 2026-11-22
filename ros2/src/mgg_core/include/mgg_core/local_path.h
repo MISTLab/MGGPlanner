@@ -22,6 +22,9 @@ struct LocalPathPlan {
   // One flag per pose, describing travel leaving that pose; last repeats.
   std::vector<bool> reverse;
   bool reaches_goal = false;
+  // The highest speed the planner admits along the path, m/s; 0: no cap
+  // (the executor's braking fence still holds it to the commitment).
+  double speed_cap_mps = 0;
   std::vector<Eigen::AlignedBox3d> edge_dependencies;
 };
 struct BrakingBounds {
@@ -32,7 +35,12 @@ struct BrakingBounds {
 };
 double pathLength(const LocalPathPlan& path);
 double commitmentLength(double speed_mps, const BrakingBounds& bounds);
-double commitmentSpeedCap(double available_m, const BrakingBounds& bounds);
+// The speed from which the robot, after the bounds' latencies and braking at
+// their deceleration, is at `end_speed_mps` or slower `available_m` ahead
+// (less the margin); never below end_speed_mps. With 0, the speed that stops
+// it there.
+double commitmentSpeedCap(double available_m, const BrakingBounds& bounds,
+                          double end_speed_mps = 0);
 // Keep original vertices (including the vertex just before progress), rounding
 // the end outward. No interpolation may alter an already certified prefix.
 LocalPathPlan committedPrefix(const LocalPathPlan&, double progress_m,

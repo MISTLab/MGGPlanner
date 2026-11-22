@@ -27,13 +27,17 @@ double commitmentLength(double speed, const BrakingBounds& b) {
                              v * (b.latency_s + b.planning_latency_s) +
                              b.margin_m);
 }
-double commitmentSpeedCap(double available, const BrakingBounds& b) {
+double commitmentSpeedCap(double available, const BrakingBounds& b,
+                          double end_speed) {
   validate(b);
   const double t = b.latency_s + b.planning_latency_s;
   const double at = b.deceleration_mps2 * t;
+  const double end = std::max(0.0, end_speed);
+  // v t + (v^2 - end^2) / (2 a) = available - margin, solved for v.
   return std::max(
-      0.0, std::sqrt(at * at + 2 * b.deceleration_mps2 *
-                                   std::max(0.0, available - b.margin_m)) -
+      end, std::sqrt(at * at + end * end +
+                     2 * b.deceleration_mps2 *
+                         std::max(0.0, available - b.margin_m)) -
                at);
 }
 LocalPathPlan committedPrefix(const LocalPathPlan& p, double progress,

@@ -1115,7 +1115,8 @@ FootprintPlane GroundProjection::measureFootprintPlane(
   if (lu.rank() < 3) return plane;  // the points lie on a line
   const Eigen::Vector3d coefficients = lu.solve(moment);
   plane.measured = true;
-  plane.tilt = std::atan(coefficients.tail<2>().norm());
+  plane.gradient = coefficients.tail<2>();
+  plane.tilt = std::atan(plane.gradient.norm());
   for (const Eigen::Vector3d& g : ground_points) {
     checkpoint_.check();
     plane.max_residual = std::max(
