@@ -216,11 +216,6 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       return false;
     }
     path.commit_length_m = std::min(length, commit);
-    if (stationary_terminal)
-      result.speed_cap_mps = 0;
-    else if (speed > 0 && stopping > 2 * speed)
-      result.speed_cap_mps =
-          commitmentSpeedCap(std::min(length, 2 * speed), in.braking);
     if (!stationary_terminal && !prefix.poses.empty())
       path.commit_length_m = std::max(path.commit_length_m, pathLength(prefix));
     if (path.prefix_length == 0)

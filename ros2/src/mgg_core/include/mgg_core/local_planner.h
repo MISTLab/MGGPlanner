@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -28,6 +29,20 @@ inline constexpr double kTurnRateRadps = 0.6;
 /// Unknown ground this near a robot's trail is not new: its lidar covered it.
 /// The local planner's gain ignores it, and global ground targets begin past it.
 inline constexpr double kTrailSeenM = 6.0;
+/// A crest (KNOWN_GAPS 7, 41): where the footprint plane's grade along the
+/// travel falls by more than kCrestFallRad from kCrestReachM behind to
+/// kCrestReachM ahead (a body length). Bunkers stopped there with the front
+/// over the face at 1.0-1.5 m/s tipped (30-43 degrees on the bench); from
+/// kCrestSpeedMps no stop anywhere over it passed 24 (CrestSpeed 2026-11-23).
+inline constexpr double kCrestFallRad = 8 * M_PI / 180;
+inline constexpr double kCrestReachM = 0.5;
+inline constexpr double kCrestSpeedMps = 0.4;
+/// The speed cap of `path` driven from `robot`: the speed from which the
+/// robot brakes (bounds) to kCrestSpeedMps by the first crest from where it
+/// is to the end of the path's commitment; 0 (no cap) where there is none.
+double crestSpeedCap(const LocalPathPlan& path, const Eigen::Vector3d& robot,
+                     const GroundProjection& ground,
+                     const Eigen::Vector3d& box, const BrakingBounds& bounds);
 /// Why the routed candidates of one search were not published. Telemetry,
 /// not policy.
 struct CandidateRefusals {
@@ -109,6 +124,8 @@ struct LocalPlanProfile {
   PlanProfile grid_work;
   ProfileCounter grid_build_total, grid_goal_link_total;
   ProfileCounter edge_admissibility, edge_pending_queries, edge_refused_footprints;
+  /// crestSpeedCap on the published path; part of other_ms.
+  ProfileCounter crest_cap;
   /// Attribution only: why edges leaving the search root were refused.
   /// `status` is indexed by ProjectedEdgeStatus (0 counts admitted sweeps);
   /// `other` is a strict endpoint or an over-long hanging edge.
@@ -160,9 +177,6 @@ struct LocalPlanResult {
   std::optional<std::array<double, 4>> explore_choice;
   double cycle_ms = 0;
   LocalPlanProfile profile;
-  // Driver exposes this cap through its feedback/control boundary. It does
-  // not replace the executor's instantaneous remaining-distance fence.
-  std::optional<double> speed_cap_mps;
   // Reachable grid destinations making progress toward the global aim.
   std::optional<std::size_t> candidate_count;
   // Set when the search reached candidate routing.

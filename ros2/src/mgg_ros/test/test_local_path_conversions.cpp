@@ -39,6 +39,7 @@ TEST(LocalPathConversions, RoundTripAndStatus) {
               StateVec(0.5, 0.2, 0.5, -0.2)};
   in.reverse = {false, false, true};
   in.reaches_goal = true;
+  in.speed_cap_mps = 0.85;
   const auto msg = toLocalPathMsg(in);
   EXPECT_EQ(msg.kind, mgg_msgs::msg::LocalPath::EXTEND);
   EXPECT_EQ(msg.header.frame_id, in.frame_id);
@@ -60,6 +61,7 @@ TEST(LocalPathConversions, RoundTripAndStatus) {
     EXPECT_TRUE(decoded.poses[i].isApprox(in.poses[i], 1e-12));
   EXPECT_EQ(decoded.reverse, in.reverse);
   EXPECT_TRUE(decoded.reaches_goal);
+  EXPECT_DOUBLE_EQ(decoded.speed_cap_mps, in.speed_cap_mps);
 
   auto bad = msg;
   bad.kind = 7;

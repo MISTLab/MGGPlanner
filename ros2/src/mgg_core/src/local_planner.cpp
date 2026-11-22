@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 
@@ -83,6 +84,83 @@ bool turnOnSpot(const LocalPathPlan& path) {
          path.poses[0].head<3>() == path.poses[1].head<3>();
 }
 }  // namespace
+double crestSpeedCap(const LocalPathPlan& path, const Eigen::Vector3d& robot,
+                     const GroundProjection& ground, const Eigen::Vector3d& box,
+                     const BrakingBounds& bounds) {
+  if (path.poses.size() < 2) return 0;
+  // Arc length at each pose (as pathLength), and the robot's along the path.
+  std::vector<double> arc{0};
+  double at = 0, nearest = std::numeric_limits<double>::infinity();
+  for (std::size_t i = 1; i < path.poses.size(); ++i) {
+    const Eigen::Vector3d a = path.poses[i - 1].head<3>();
+    const Eigen::Vector3d d = path.poses[i].head<3>() - a;
+    const double planar = d.head<2>().squaredNorm();
+    const double f = planar > 1e-12
+        ? std::clamp((robot - a).head<2>().dot(d.head<2>()) / planar, 0.0, 1.0)
+        : 0.0;
+    const double off = (a + f * d - robot).head<2>().norm();
+    if (off < nearest - 1e-9) {
+      nearest = off;
+      at = arc.back() + f * d.norm();
+    }
+    arc.push_back(arc.back() + d.norm());
+  }
+  // Past its commitment the executor's fence stops it anyway.
+  const double end = std::min(arc.back(), path.commit_length_m);
+  if (!(end > at)) return 0;
+  // The footprint plane every 0.1 m at the heading of travel, from a body
+  // reach behind the robot to one past the commitment.
+  constexpr double kStepM = 0.1;
+  struct Sample {
+    double s;
+    Eigen::Vector2d travel;
+  };
+  std::vector<Sample> samples;
+  std::vector<double> measured_s;
+  std::vector<Eigen::Vector2d> gradients;
+  const double from = std::max(0.0, at - kCrestReachM);
+  const double to = std::min(arc.back(), end + kCrestReachM);
+  std::size_t i = 1;
+  for (double s = from; s <= to + 1e-9; s += kStepM) {
+    while (i + 1 < arc.size() && arc[i] < s) ++i;
+    const StateVec& a = path.poses[i - 1];
+    const StateVec& b = path.poses[i];
+    const double len = arc[i] - arc[i - 1];
+    const double f = len > 1e-9 ? std::clamp((s - arc[i - 1]) / len, 0.0, 1.0) : 0.0;
+    const Eigen::Vector2d d = (b - a).head<2>();
+    Eigen::Vector2d travel(std::cos(a[3]), std::sin(a[3]));
+    if (d.norm() > 1e-6)
+      travel = d.normalized();
+    else if (i - 1 < path.reverse.size() && path.reverse[i - 1])
+      travel = -travel;
+    const Eigen::Vector3d p = (a + f * (b - a)).head<3>();
+    samples.push_back({s, travel});
+    const FootprintPlane plane = ground.footprintPlane(p, travel, box);
+    if (!plane.measured) continue;
+    measured_s.push_back(s);
+    gradients.push_back(plane.gradient);
+  }
+  if (measured_s.empty()) return 0;
+  // The plane's gradient at s, interpolated between measured samples and
+  // held beyond the first and last.
+  const auto gradientAt = [&](double s) -> Eigen::Vector2d {
+    const auto hi = std::upper_bound(measured_s.begin(), measured_s.end(), s);
+    if (hi == measured_s.begin()) return gradients.front();
+    if (hi == measured_s.end()) return gradients.back();
+    const std::size_t k = hi - measured_s.begin();
+    const double f = (s - measured_s[k - 1]) / (measured_s[k] - measured_s[k - 1]);
+    return gradients[k - 1] + f * (gradients[k] - gradients[k - 1]);
+  };
+  for (const Sample& sample : samples) {
+    if (sample.s < at - 1e-9 || sample.s > end + 1e-9) continue;
+    const double behind = std::atan(gradientAt(sample.s - kCrestReachM).dot(sample.travel));
+    const double ahead = std::atan(gradientAt(sample.s + kCrestReachM).dot(sample.travel));
+    // The first crest is the nearest, so the lowest cap.
+    if (behind - ahead > kCrestFallRad)
+      return commitmentSpeedCap(sample.s - at, bounds, kCrestSpeedMps);
+  }
+  return 0;
+}
 LocalPlanner::LocalPlanner(const MapInterface& map, const GroundLayer& layer,
                            CertificationCache& cache,
                            const PlanningParams& planning,
@@ -647,15 +725,15 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     const bool stationary_terminal =
         path.reaches_goal && path.poses.size() == 1;
     path.commit_length_m = std::min(length, commit);
-    // Preserve the envelope, never silently shorten it to two seconds.
-    // A cap lets subsequent cycles return to the nominal two-second horizon.
-    if (stationary_terminal || turnOnSpot(path))
-      result.speed_cap_mps = 0;
-    else if (speed > 0 && stopping > 2 * speed)
-      result.speed_cap_mps =
-          commitmentSpeedCap(std::min(length, 2 * speed), in.braking);
     if (!stationary_terminal && !prefix.poses.empty())
       path.commit_length_m = std::max(path.commit_length_m, pathLength(prefix));
+    // A turn on the spot and a stop drive nothing over a crest.
+    if (!stationary_terminal && !turnOnSpot(path)) {
+      ProfileScope timed(&profile.crest_cap);
+      path.speed_cap_mps =
+          crestSpeedCap(path, in.pose.head<3>(), GroundProjection(map_, planning_, true),
+                        robot_.getPlanningSize(), in.braking);
+    }
     if (path.prefix_length == 0) {
       path.prefix_length =
           committedPrefix(path, 0, path.commit_length_m).poses.size();

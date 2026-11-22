@@ -223,7 +223,7 @@ TEST(LocalPlanner, FinalNotIntermediateGoal) {
   EXPECT_FALSE(exit.path->reaches_goal);
 }
 
-TEST(LocalPlanner, BrakingCapAndTooShortCandidate) {
+TEST(LocalPlanner, StoppingCommitmentAndTooShortCandidate) {
   mgg_test::LocalScene s;
   LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
   auto in = s.inputs();
@@ -232,8 +232,6 @@ TEST(LocalPlanner, BrakingCapAndTooShortCandidate) {
   in.target = Eigen::Vector3d(2.5, 0, 0.5);
   auto capped = planner.plan(in, {});
   ASSERT_TRUE(capped.path) << capped.reason;
-  ASSERT_TRUE(capped.speed_cap_mps);
-  EXPECT_LT(*capped.speed_cap_mps, in.speed_mps);
   EXPECT_GE(capped.path->commit_length_m,
             commitmentLength(in.speed_mps, in.braking));
   in.target = Eigen::Vector3d(1, 0, 0.5);
@@ -241,7 +239,6 @@ TEST(LocalPlanner, BrakingCapAndTooShortCandidate) {
   in.speed_mps = 0;
   auto stopped = planner.plan(in, {});
   ASSERT_TRUE(stopped.path) << stopped.reason;
-  EXPECT_FALSE(stopped.speed_cap_mps);
   EXPECT_GT(stopped.path->commit_length_m, in.braking.margin_m);
 }
 
@@ -316,9 +313,135 @@ TEST(LocalPlanner, StationaryTerminalWhileSlowingDown) {
     EXPECT_EQ(terminal.path->kind, LocalPathKind::kBreak);
     EXPECT_EQ(terminal.path->commit_length_m, 0);
     EXPECT_EQ(terminal.path->prefix_length, 1u);
-    ASSERT_TRUE(terminal.speed_cap_mps);
-    EXPECT_EQ(*terminal.speed_cap_mps, 0);
   }
+}
+
+namespace {
+using Tops = std::map<std::pair<std::int64_t, std::int64_t>, double>;
+Tops surface(const std::function<double(double, double)>& height) {
+  Tops tops;
+  for (int x = -50; x <= 50; ++x)
+    for (int y = -50; y <= 50; ++y)
+      tops[{x, y}] = height(0.2 * (x + 0.5), 0.2 * (y + 0.5));
+  return tops;
+}
+// A 0.16 m dome 2 m across centred on (cx, 0), as SubT's (dome1).
+std::function<double(double, double)> dome(double cx) {
+  return [cx](double x, double y) {
+    const double r = std::hypot(x - cx, y);
+    return r < 1.0 ? 0.16 * std::pow(std::cos(M_PI_2 * r), 2) : 0.0;
+  };
+}
+const double kRamp = std::tan(16 * M_PI / 180);
+// The fleet's braking bounds (SwarmDeck's fence: 1.5 m/s^2, 0.2 s) and a
+// Bunker's planning box.
+const BrakingBounds kFleetBraking{1.5, 0.2, 0.3, 0.05};
+const Eigen::Vector3d kBunkerBox{1.073, 0.828, 0.45};
+// crestSpeedCap of a straight drive along +x from x0 to x1 at driving
+// height over `height`, committed to its end, from its start.
+double crestCap(const std::function<double(double, double)>& height, double x0,
+                double x1) {
+  const mgg_test::TerrainFixture map(0.2, surface(height));
+  const PlanningParams planning = mgg_test::localPlanning();
+  LocalPathPlan path;
+  for (double x = x0; x <= x1 + 1e-9; x += 0.2) {
+    path.poses.push_back(StateVec(x, 0, height(x, 0) + planning.max_ground_height, 0));
+    path.reverse.push_back(false);
+  }
+  path.commit_length_m = pathLength(path);
+  return crestSpeedCap(path, path.poses.front().head<3>(),
+                       GroundProjection(map, planning, true), kBunkerBox, kFleetBraking);
+}
+}  // namespace
+
+// A Bunker stopped with its front over a crest's face from 1.0-1.5 m/s
+// tipped (CrestSpeed 2026-11-23): the approach is capped to brake to 0.4 m/s
+// by the crest, the nearer the lower; under the fleet's 1.5 m/s from about
+// 1.5 m out.
+TEST(CrestSpeedCap, ADomeCapsTheApproach) {
+  const double far = crestCap(dome(4), 0, 7);
+  const double near = crestCap(dome(4), 2.5, 7);
+  EXPECT_GT(far, near);
+  EXPECT_LT(near, 1.5);
+  EXPECT_GT(near, kCrestSpeedMps);
+  EXPECT_DOUBLE_EQ(crestCap(dome(4), 3.6, 7), kCrestSpeedMps) << "on the crest";
+  EXPECT_EQ(crestCap(dome(4), 4.8, 7), 0) << "past it";
+}
+
+TEST(CrestSpeedCap, AUniformRampAndAFlatFloorAreNotCapped) {
+  EXPECT_EQ(crestCap([](double, double) { return 0.0; }, 0, 7), 0);
+  EXPECT_EQ(crestCap([](double x, double) { return kRamp * x; }, 0, 7), 0) << "up";
+  EXPECT_EQ(crestCap([](double x, double) { return -kRamp * x; }, 0, 7), 0) << "down";
+  // Onto the ramp from the floor and off it onto the floor: the ground
+  // rises ahead, no crest.
+  EXPECT_EQ(crestCap([](double x, double) { return kRamp * std::max(0.0, x - 3); }, 0, 7), 0);
+  EXPECT_EQ(crestCap([](double x, double) { return -kRamp * std::min(3.0, x); }, 0, 7), 0);
+}
+
+TEST(CrestSpeedCap, TheRampLipIsCapped) {
+  // From its flat top down the 16 degree ramp, and up the ramp onto its top.
+  const double lip = crestCap([](double x, double) { return -kRamp * std::max(0.0, x - 3); }, 1.5, 7);
+  EXPECT_GT(lip, kCrestSpeedMps);
+  EXPECT_LT(lip, 1.5);
+  const double top = crestCap([](double x, double) { return kRamp * std::min(3.0, x); }, 1.5, 7);
+  EXPECT_GT(top, kCrestSpeedMps);
+  EXPECT_LT(top, 1.5);
+  // Commitment ends before the lip: the fence stops it there anyway.
+  const mgg_test::TerrainFixture map(0.2, surface([](double x, double) {
+    return -kRamp * std::max(0.0, x - 3);
+  }));
+  const PlanningParams planning = mgg_test::localPlanning();
+  LocalPathPlan path;
+  for (double x = 0; x <= 7; x += 0.2) {
+    path.poses.push_back(StateVec(x, 0, planning.max_ground_height - kRamp * std::max(0.0, x - 3), 0));
+    path.reverse.push_back(false);
+  }
+  path.commit_length_m = 1.0;
+  EXPECT_EQ(crestSpeedCap(path, path.poses.front().head<3>(),
+                          GroundProjection(map, planning, true), kBunkerBox, kFleetBraking),
+            0);
+}
+
+// robot_0's map of the 16 degree SubT ramp (2026-09-24, MOLA's 0.2 m grid
+// with its noise): no cap along its steady climb, one over its top.
+TEST(CrestSpeedCap, TheSubTRampsMapCapsOnlyItsTop) {
+  const mgg_test::TerrainFixture map(std::string(MGG_TEST_DATA_DIR) + "/subt_ramp.txt");
+  const PlanningParams planning = mgg_test::localPlanning();
+  const GroundProjection ground(map, planning, true);
+  const auto cap = [&](std::size_t from, std::size_t to) {
+    LocalPathPlan path;
+    for (std::size_t i = from; i <= to; ++i) {
+      Eigen::Vector3d p = map.poses()[i] + Eigen::Vector3d(0, 0, 0.3);
+      VoxelStatus status;
+      p.z() -= ground.projectSample(p, status) - planning.max_ground_height;
+      path.poses.push_back(StateVec(p.x(), p.y(), p.z(), 0));
+      path.reverse.push_back(false);
+    }
+    path.commit_length_m = pathLength(path);
+    return crestSpeedCap(path, path.poses.front().head<3>(), ground, kBunkerBox,
+                         kFleetBraking);
+  };
+  EXPECT_EQ(cap(0, 13), 0) << "its first 4.5 m";
+  EXPECT_EQ(cap(19, 28), 0) << "8 to 12.4 m";
+  EXPECT_GT(cap(36, 43), kCrestSpeedMps) << "over its top";
+}
+
+// The planner publishes the cap on its path, for the executor.
+TEST(CrestSpeedCap, ThePlannerCapsItsPathOverADome) {
+  mgg_test::LocalScene s(surface(dome(1.6)));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 1.5;
+  in.braking = kFleetBraking;
+  const auto over = planner.plan(in, {});
+  ASSERT_TRUE(over.path) << over.reason;
+  EXPECT_GT(over.path->speed_cap_mps, kCrestSpeedMps);
+  EXPECT_LT(over.path->speed_cap_mps, in.speed_mps);
+  mgg_test::LocalScene flat;
+  LocalPlanner on_flat(flat.map, flat.layer, flat.cache, flat.planning, flat.robot);
+  const auto level = on_flat.plan(in, {});
+  ASSERT_TRUE(level.path) << level.reason;
+  EXPECT_EQ(level.path->speed_cap_mps, 0);
 }
 
 TEST(LocalPlanner, ExpiredBudgetPublishesNothing) {

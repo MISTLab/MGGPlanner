@@ -54,6 +54,7 @@ mgg_msgs::msg::LocalPath toLocalPathMsg(const LocalPathPlan& plan) {
     msg.poses.push_back(mgg_ros::toPoseMsg(pose));
   msg.reverse.assign(plan.reverse.begin(), plan.reverse.end());
   msg.reaches_goal = plan.reaches_goal;
+  msg.speed_cap_mps = plan.speed_cap_mps;
   return msg;
 }
 
@@ -90,6 +91,7 @@ LocalPathPlan fromLocalPathMsg(const mgg_msgs::msg::LocalPath& msg) {
     plan.poses.push_back(mgg_ros::fromPoseMsg(pose));
   plan.reverse.assign(msg.reverse.begin(), msg.reverse.end());
   plan.reaches_goal = msg.reaches_goal;
+  plan.speed_cap_mps = msg.speed_cap_mps;
   return plan;
 }
 

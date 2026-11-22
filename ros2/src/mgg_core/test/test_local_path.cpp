@@ -15,6 +15,21 @@ TEST(LocalPath, BrakingCouplesCommitment) {
   EXPECT_LT(commitmentSpeedCap(2 * v, b), v);
   EXPECT_GE(commitmentSpeedCap(2 * v, b), 0);
 }
+// Braking to an end speed rather than to a stop: v t + (v^2 - end^2) / (2 a)
+// = available - margin, never below the end speed.
+TEST(LocalPath, BrakingToAnEndSpeed) {
+  BrakingBounds b;
+  b.deceleration_mps2 = 1.5;
+  b.latency_s = 0.2;
+  const double t = b.latency_s + b.planning_latency_s;
+  const double available = 2.0, end = 0.4;
+  const double v = commitmentSpeedCap(available, b, end);
+  EXPECT_NEAR(v * t + (v * v - end * end) / (2 * b.deceleration_mps2) + b.margin_m,
+              available, 1e-9);
+  EXPECT_GT(v, commitmentSpeedCap(available, b));
+  EXPECT_DOUBLE_EQ(commitmentSpeedCap(0, b, end), end);
+  EXPECT_DOUBLE_EQ(commitmentSpeedCap(available, b, 0), commitmentSpeedCap(available, b));
+}
 TEST(LocalPath, ExactPrefixAndSplice) {
   LocalPathPlan path;
   path.sequence_id = 7;

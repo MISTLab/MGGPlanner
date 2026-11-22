@@ -313,7 +313,8 @@ json pathOutput(const std::optional<LocalPathPlan>& plan) {
   for (const auto& q : p.poses) poses.push_back({q.x(), q.y(), q.z(), q.w()});
   return {{"poses", poses}, {"reverse", p.reverse}, {"kind", static_cast<int>(p.kind)},
           {"prefix_length", p.prefix_length}, {"commit_length_m", p.commit_length_m},
-          {"reaches_goal", p.reaches_goal}, {"sequence_id", p.sequence_id},
+          {"reaches_goal", p.reaches_goal}, {"speed_cap_mps", p.speed_cap_mps},
+          {"sequence_id", p.sequence_id},
           {"extends_sequence_id", p.extends_sequence_id},
           {"splice_point", poses.at(p.prefix_length ? p.prefix_length - 1 : 0)}};
 }
