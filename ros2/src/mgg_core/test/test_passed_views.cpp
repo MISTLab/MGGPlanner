@@ -167,4 +167,17 @@ TEST(PassedViews, WayBackPrefersUncoveredViewsAndFallsBackToCoveredOnes) {
   ASSERT_FALSE(fallback.empty());
   EXPECT_EQ(fallback.back(), near_covered);
 }
+
+TEST(PassedViews, WayBackDoesNotFlyAcrossTheMapForFarPreferredView) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {250, 0, 1.5});
+  PassedViews passed;
+  const Vector3d near_covered(235, 10, 1.5), far_uncovered(5, 10, 1.5);
+  passed.update({near_covered, far_uncovered}, kNowhere, kNowhere);
+  const auto prefer = [&](const Vector3d& p) { return p.x() < 30.0; };
+  // Near view (25 m + 50 m penalty = 75 m) beats far preferred view (255 m).
+  const auto way = passed.wayBack(flown, {245, 0, 1.5}, 0.0, kNowhere, prefer);
+  ASSERT_FALSE(way.empty());
+  EXPECT_EQ(way.back(), near_covered);
+}
 }  // namespace
