@@ -203,22 +203,18 @@ bool PlannerNode::answerDronePlanRequest(
     }, [&](const Eigen::Vector3d& position) {
       return !open(navigation_from_deployment * position);
     });
-    // Offer open frontiers shared by ground robots only when the drone has
-    // exhausted its own passed views, so hangar frontiers never hijack it away
-    // from deeper branches.
-    if (!answer.goal && drone_passed_.size() == 0 && aerial_home_height_m_ > 0) {
-      std::vector<Eigen::Vector3d> shared;
-      for (const auto& frontier : peerFrontiers()) {
-        if (ground_covered(frontier)) continue;
-        const Eigen::Vector3d lifted = frontier + Eigen::Vector3d(0, 0, aerial_home_height_m_);
-        if (open(navigation_from_deployment * lifted)) shared.push_back(lifted);
-      }
-      drone_passed_.offerShared(shared);
-    }
+    const Eigen::Vector3d dep_here = deployment_from_navigation * current_state_.head<3>();
+    const Eigen::Vector3d dep_start = drone_flown_.empty()
+        ? dep_here : drone_flown_.nodes().front();
+    const double here_depth = (dep_here - dep_start).norm();
     const auto uncovered = [&](const Eigen::Vector3d& p) { return !ground_covered(p); };
+    const auto deep_uncovered = [&](const Eigen::Vector3d& p) {
+      return !ground_covered(p) &&
+             (p - dep_start).norm() >= std::min(35.0, here_depth);
+    };
     const bool goal_peer_seen = answer.goal && peer_seen(answer.goal->state.head<3>());
     prefer_uncovered_way_back =
-        goal_peer_seen && drone_passed_.hasPreferred(in_window, uncovered);
+        goal_peer_seen && drone_passed_.hasPreferred(in_window, deep_uncovered);
     if (!answer.goal || prefer_uncovered_way_back) {
       mgg::FlownGraph route_graph = drone_flown_;
       if (aerial_home_height_m_ > 0) {
@@ -232,10 +228,31 @@ bool PlannerNode::answerDronePlanRequest(
           if (!lifted_trail.empty()) route_graph.addTrail(lifted_trail);
         }
       }
-      const auto dep_way = drone_passed_.wayBack(
-          route_graph, deployment_from_navigation * current_state_.head<3>(),
-          stamp.seconds(), in_window, uncovered);
-      if (!dep_way.empty()) way_back_uncovered = uncovered(dep_way.back());
+      auto dep_way = drone_passed_.wayBack(
+          route_graph, dep_here, stamp.seconds(), in_window, uncovered);
+      // Offer open frontiers shared by ground robots whenever wayBack has no
+      // out-of-window target (even if stale in-window views remain in
+      // drone_passed_), or when the only remaining passed view would pull the
+      // drone back to a shallow start-hangar shadow (< 30 m from start) while
+      // deep peer frontiers (>= 40 m from start) exist.
+      const bool shallow_hangar =
+          !dep_way.empty() && (dep_way.back() - dep_start).norm() < 30.0;
+      if (!answer.goal && aerial_home_height_m_ > 0 &&
+          (dep_way.empty() || shallow_hangar)) {
+        std::vector<Eigen::Vector3d> shared;
+        for (const auto& frontier : peerFrontiers()) {
+          if (ground_covered(frontier)) continue;
+          const Eigen::Vector3d lifted = frontier + Eigen::Vector3d(0, 0, aerial_home_height_m_);
+          if (shallow_hangar && (lifted - dep_start).norm() < 40.0) continue;
+          if (open(navigation_from_deployment * lifted)) shared.push_back(lifted);
+        }
+        if (!shared.empty()) {
+          drone_passed_.offerShared(shared);
+          dep_way = drone_passed_.wayBack(
+              route_graph, dep_here, stamp.seconds(), in_window, uncovered);
+        }
+      }
+      if (!dep_way.empty()) way_back_uncovered = deep_uncovered(dep_way.back());
       for (const auto& point : dep_way)
         way_back.push_back(navigation_from_deployment * point);
     }
