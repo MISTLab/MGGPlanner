@@ -610,6 +610,7 @@ std::vector<Eigen::Vector3d> PlannerNode::sharedFrontiers() const {
 std::vector<Eigen::Vector2d> PlannerNode::peerLive() const {
   std::vector<Eigen::Vector2d> points;
   for (const auto& peer : peerIntents()) {
+    if (!peer.ground) continue;
     points.push_back(peer.at);
     // The line between too, a point every kVisitedStepM, so that no robot
     // slips in between: only to a heading point within the lidar's reach
@@ -649,10 +650,12 @@ std::vector<geometry_msgs::msg::Point> PlannerNode::coverageVisited() const {
       visited.push_back(point);
     }
   };
-  // The other robots' trails on this level (within 3 m Z), the drone's too,
-  // and where each is and is heading: count as seen in the local planner's gain.
+  // The other ground robots' trails on this level (within 3 m Z) and where
+  // each is and is heading count as seen in the local planner's gain. Exclude
+  // the drone's flown trail so fast aerial passes down shared trunks do not
+  // blind ground local progression (global openFrontiers still prefers unflown
+  // branches).
   add3d(peerPoints3D(true));
-  add3d(peerPoints3D(false));
   add(peerLive());
   return visited;
 }

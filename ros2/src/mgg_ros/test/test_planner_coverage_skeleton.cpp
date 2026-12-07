@@ -1724,11 +1724,12 @@ TEST_F(PlannerCoverageSkeleton, ADronesTrailIsSeenNotDriven) {
   const auto within = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(within);
   EXPECT_NEAR((within->position - reached).head<2>().norm(), 0, .5);
-  // It reaches the local planner with the ground robots' trails.
+  // The drone's trail and intent do not blind ground local progression through
+  // shared trunks (global openFrontiers still prefers unflown branches below).
   const auto others = CoverageSkeletonTestPeer::others(*rig.node);
-  EXPECT_TRUE(among(others, 12, 14));
-  EXPECT_TRUE(among(others, 20, 12));
-  EXPECT_TRUE(among(others, 6, -20));
+  EXPECT_FALSE(among(others, 12, 14));
+  EXPECT_FALSE(among(others, 20, 12));
+  EXPECT_FALSE(among(others, 6, -20));
   // Of two frontiers the nearer lies 5 m from the drone's trail: seen. The
   // other is this robot's.
   const Eigen::Vector3d flown(12, 9, .4), left(2, 9, .4);
