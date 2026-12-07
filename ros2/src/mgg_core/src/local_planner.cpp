@@ -1167,12 +1167,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         if (floor && map_.getBoxStatus(Eigen::Vector3d(at.x(), at.y(), *floor - 0.1),
                                        Eigen::Vector3d(step, step, 0.4), true) ==
                          VoxelStatus::kFree) break;
-        const auto near = [&](const Eigen::Vector3d& seen) {
+        constexpr double kPeerTrailSeenM = 8.0;
+        const auto near_own = [&](const Eigen::Vector3d& seen) {
           return (seen.head<2>() - at).norm() < kTrailSeenM;
         };
+        const auto near_peer = [&](const Eigen::Vector3d& seen) {
+          return (seen.head<2>() - at).norm() < kPeerTrailSeenM;
+        };
         open = true;
-        if (std::any_of(in.visited.begin(), in.visited.end(), near)) continue;
-        if (std::any_of(in.visited_by_others.begin(), in.visited_by_others.end(), near)) {
+        if (std::any_of(in.visited.begin(), in.visited.end(), near_own)) continue;
+        if (std::any_of(in.visited_by_others.begin(), in.visited_by_others.end(), near_peer)) {
           followed = true;
           continue;
         }

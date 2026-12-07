@@ -25,6 +25,13 @@ struct DroneViewpointParams {
   // Spinning lidar is yaw-independent. A directional sensor uses +/- half
   // this angle around StateVec's yaw; vertical FOV is always +/- half.
   double horizontal_fov_rad = 6.283185307179586;
+  // Optional narrow-opening transit viewpoints when a frontier cluster has no
+  // standard dwell_clearance_m viewpoint (e.g. 1.4-1.6 m x 1.64 m slots).
+  // The aerial local planner still enforces full body + under-body clearance.
+  bool allow_transit_viewpoints = false;
+  double transit_lateral_clearance_m = 0.55;
+  double transit_overhead_clearance_m = 0.40;
+  double transit_band_low_m = 0.90;
 };
 
 struct DroneViewpoint {

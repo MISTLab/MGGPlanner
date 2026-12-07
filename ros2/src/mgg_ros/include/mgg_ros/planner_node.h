@@ -266,7 +266,8 @@ class PlannerNode : public rclcpp::Node {
   // spent, and not offered to it again until it has moved kTrailSeenM from
   // there. Bounded: the newest 32.
   static constexpr double kPeerNearM = 3.0;
-  struct HeldBack { Eigen::Vector3d target; Eigen::Vector2d stalled_at; };
+  static constexpr double kHeldBackS = 90.0;
+  struct HeldBack { Eigen::Vector3d target; Eigen::Vector2d stalled_at; double until_s = 0; };
   std::vector<HeldBack> coverage_held_back_;
   /// Trouble spots. A place where a robot was reported blocked (it did not
   /// move as commanded) is shared, and a robot at least as wide as the
@@ -352,6 +353,8 @@ class PlannerNode : public rclcpp::Node {
   // no frontier within kSpentM of one is offered again.
   std::vector<Eigen::Vector3d> coverage_spent_;
   static constexpr double kSpentM = 4.0;
+  static constexpr std::size_t kSpentSent = 64;
+  std::vector<Eigen::Vector2d> peerSpent() const;
   std::map<mgg::CoverageCellId, mgg::ClusterId> coverage_cluster_ids_;
   mgg::ClusterId next_coverage_cluster_id_ = 1;
   std::uint64_t coverage_tour_revision_ = 0;

@@ -291,6 +291,12 @@ void DroneSelectorDriver::setOpen(
   selector_.setOpen(std::move(open));
 }
 
+void DroneSelectorDriver::setPeerSeen(
+    std::function<bool(const Eigen::Vector3d&)> peer_seen) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  selector_.setPeerSeen(std::move(peer_seen));
+}
+
 void DroneSelectorDriver::clearCoverageTarget() {
   const std::lock_guard<std::mutex> lock(mutex_);
   if (!coverage_restricted_) return;

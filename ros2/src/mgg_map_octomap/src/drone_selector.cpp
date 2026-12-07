@@ -149,6 +149,7 @@ void DroneSelector::resetSession() {
   // retired cluster's neighbours kept proposing the same viewpoint).
   if (commitment_) unreached_.push_back(commitment_->view.state.head<3>());
   commitment_.reset();
+  travel_.setZero();
   if (retired_.empty()) return;
   retired_.clear();
   for (auto& [id, entry] : entries_) recount(entry);
@@ -158,10 +159,17 @@ bool DroneSelector::poseJumped(const StateVec& pose, double now_s) {
   bool jumped = false;
   if (last_pose_) {
     const double dt = now_s - last_time_s_;
-    const double moved = (pose.head<3>() - last_pose_->head<3>()).norm();
+    const Eigen::Vector3d delta = pose.head<3>() - last_pose_->head<3>();
+    const double moved = delta.norm();
     jumped = dt < 0 ||
              moved > kPoseJumpSpeedFactor * params_.v_max_mps * dt +
                          kPoseJumpSlackM;
+    if (jumped) {
+      travel_.setZero();
+    } else if (delta.head<2>().norm() > 0.2 && moved < 4.0) {
+      const Eigen::Vector2d dir = delta.head<2>().normalized();
+      travel_ = travel_.norm() < 1e-6 ? dir : (0.6 * travel_ + 0.4 * dir).normalized();
+    }
   }
   last_pose_ = pose;
   last_time_s_ = now_s;
@@ -522,9 +530,19 @@ const DroneSelector::Candidate* DroneSelector::best(
         if (distance < nearest) continue;
         const double yaw =
             std::abs(std::remainder(c.view.state[3] - from[3], 2 * kPi));
-        const double score =
+        double score =
             c.gain.visible() / std::max(0.1, distance / params_.v_max_mps +
                                                  yaw / params_.yaw_rate_max_rps);
+        // Forward-momentum bias: prefer continuing along the current travel
+        // direction instead of darting back/sideways into small niches.
+        const Eigen::Vector2d to_xy = (position - from.head<3>()).head<2>();
+        if (travel_.norm() > 1e-6 && to_xy.norm() > 1.0) {
+          const double along = to_xy.normalized().dot(travel_.normalized());
+          score *= std::exp(-0.6 * (1.0 - along));
+          if (along < -0.5) score *= 0.25;
+        }
+        // Softly penalize viewpoints over ground already covered by ground peers.
+        if (peer_seen_ && peer_seen_(position)) score *= 0.15;
         if (!top || score > top_score) {
           top = &c;
           top_score = score;

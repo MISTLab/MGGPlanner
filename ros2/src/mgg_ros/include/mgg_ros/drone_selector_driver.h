@@ -113,6 +113,8 @@ class DroneSelectorDriver {
   void clearCoverageTarget();
   /// DroneSelector::setOpen, under the driver's lock.
   void setOpen(std::function<bool(const Eigen::Vector3d&)> open);
+  /// DroneSelector::setPeerSeen, under the driver's lock.
+  void setPeerSeen(std::function<bool(const Eigen::Vector3d&)> peer_seen);
   /// Current rolling observations must certify every segment, including any
   /// connector from the physical pose. A skeleton alone is not a certificate.
   std::vector<mgg::StateVec> certifiedGuidance(

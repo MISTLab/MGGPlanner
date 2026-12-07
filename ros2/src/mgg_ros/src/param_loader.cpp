@@ -17,6 +17,8 @@ SelectorParams loadSelectorParams(rclcpp::Node& node) {
       declareOrGet<double>(&node, p + "band_high_m", view.band_high_m);
   view.dwell_clearance_m = declareOrGet<double>(
       &node, p + "dwell_clearance_m", view.dwell_clearance_m);
+  view.allow_transit_viewpoints = declareOrGet<bool>(
+      &node, p + "allow_transit_viewpoints", view.allow_transit_viewpoints);
   view.vertical_fov_rad = declareOrGet<double>(
       &node, p + "vertical_fov_rad", view.vertical_fov_rad);
   view.horizontal_fov_rad = declareOrGet<double>(

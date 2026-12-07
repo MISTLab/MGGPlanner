@@ -867,5 +867,23 @@ TEST(DroneSelector, CoverageEligibilityChangesCommitmentWithoutDiscardingCachedW
   EXPECT_TRUE(selector.answer(map, kStart, false, clock.advance(.1)).goal);
 }
 
+TEST(DroneSelector, PeerSeenSoftPenaltyPrefersUncoveredSide) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const auto initial = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(initial.goal);
+  const bool initially_east = initial.goal->state.x() > 0;
+  selector.resetSession();
+  selector.setPeerSeen([=](const Eigen::Vector3d& p) {
+    return initially_east ? (p.x() > 0) : (p.x() < 0);
+  });
+  const auto shifted = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(shifted.goal);
+  EXPECT_NE(shifted.goal->state.x() > 0, initially_east);
+}
+
 }  // namespace
 }  // namespace mgg

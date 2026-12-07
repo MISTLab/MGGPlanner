@@ -169,11 +169,11 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     result.reason = "map is unavailable";
     return result;
   }
-  // The ground planner's horizons: a creeping one at rest, else braking.
-  constexpr double kRestHorizonSpeedMps = 0.6;
+  // Give the follower enough certified commitment to accelerate to cruise
+  // speed; stopping still uses actual speed so departure works on short paths.
   const double speed = std::abs(in.speed_mps);
   const double commit = commitmentLength(
-      std::max(speed, std::min(planning_.v_max, kRestHorizonSpeedMps)),
+      std::max(speed, std::min(planning_.v_max, 3.0)),
       in.braking);
   const double stopping =
       speed * speed / (2 * in.braking.deceleration_mps2) +
@@ -284,16 +284,18 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     return result;
   }
 
-  // A* over a grid anchored on the root, two voxels a step, within the
-  // window less half the body.
-  const double step = 2 * map_.getResolution();
-  const bool straight_covered = step < body_.minCoeff();
+  // A* over a grid anchored on the root, two voxels in XY and one voxel in Z
+  // so low-roof openings (e.g. 1.64 m slots) are never straddled vertically.
+  const double step_xy = 2 * map_.getResolution();
+  const double step_z = map_.getResolution();
+  const Eigen::Vector3d step_vec(step_xy, step_xy, step_z);
+  const bool straight_covered = step_xy < body_.minCoeff();
   const Eigen::Vector3d origin = root.head<3>();
   Eigen::Array3i low, size;
   for (int a = 0; a < 3; ++a) {
-    low[a] = -static_cast<int>(std::floor((origin[a] - room.min()[a]) / step));
+    low[a] = -static_cast<int>(std::floor((origin[a] - room.min()[a]) / step_vec[a]));
     size[a] =
-        std::max(1, static_cast<int>(std::floor((room.max()[a] - origin[a]) / step)) -
+        std::max(1, static_cast<int>(std::floor((room.max()[a] - origin[a]) / step_vec[a])) -
                         low[a] + 1);
   }
   if (!inside(room, origin)) low.setZero(), size.setOnes();
@@ -303,7 +305,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     return static_cast<size_t>((u.z() * size.y() + u.y()) * size.x() + u.x());
   };
   const auto centre = [&](const Eigen::Array3i& c) -> Eigen::Vector3d {
-    return origin + step * c.cast<double>().matrix();
+    return origin + c.cast<double>().matrix().cwiseProduct(step_vec);
   };
   const auto cellOf = [&](size_t i) -> Eigen::Array3i {
     const int x = static_cast<int>(i % size.x());
@@ -336,7 +338,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     const double distance = (centre(c) - *aim).norm();
     if (f > cost[i] + distance + 1e-4) continue;  // stale entry
     if (distance < best_distance - 1e-9) best = i, best_distance = distance;
-    if (distance <= step / 2) break;
+    if (distance <= step_xy / 2) break;
     for (int dz = -1; dz <= 1; ++dz)
       for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
@@ -351,8 +353,11 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
           // corner); a straight one shorter than the body stays inside them.
           if ((std::abs(dx) + std::abs(dy) + std::abs(dz) > 1 || !straight_covered) &&
               !sweepClear(centre(c), centre(n), first)) continue;
-          const float g = cost[i] + static_cast<float>(
-              step * std::sqrt(double(dx * dx + dy * dy + dz * dz)));
+          const double edge_len = std::sqrt(
+              double(dx * dx) * step_xy * step_xy +
+              double(dy * dy) * step_xy * step_xy +
+              double(dz * dz) * step_z * step_z);
+          const float g = cost[i] + static_cast<float>(edge_len);
           if (g >= cost[j]) continue;
           cost[j] = g;
           parent[j] = static_cast<std::int32_t>(i);

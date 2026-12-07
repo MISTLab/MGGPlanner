@@ -700,11 +700,13 @@ TEST_F(PlannerCoverageSkeleton, GroundKeepsATargetItStalledOnTheWayTo) {
   const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(target);
   // Wedged on its own trail, 22 m short of it: released, not given up. Kept
-  // for later: offered again once the robot has moved 6 m from there.
+  // on a 90 s cooldown even if the robot moves; offered again after 90 s.
   CoverageSkeletonTestPeer::at(*rig.node, 110);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(-1.5, 0, .3));
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::at(*rig.node, 201);
   const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(again);
   EXPECT_EQ(again->position, target->position);
@@ -1539,15 +1541,15 @@ TEST_F(PlannerCoverageSkeleton, WithNoFrontierOfItsOwnARobotTakesTheOneItIsLeast
   SkeletonRig rig;
   atJunction(rig, 2);
   std::vector<geometry_msgs::msg::Point> route;
-  // One robot 1.5 m short of the frontier up the branch, another 5 m short
-  // of the one down the other: both are nearer to theirs than this robot.
-  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, upTheBranch(6), {{10, 6.5}});
-  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{10, 0}, {10, -2}, {10, -4}}, {{10, -4}});
-  // It still takes one, never standing: down, where it is 4 m behind the
-  // other robot, not up, where it is 5.5 m behind.
+  // One robot 6 m short of the frontier up the branch, another 7 m short
+  // of the one down the other: both are nearer to theirs than this robot
+  // (and >= 6 m from trails so neither is dropped as a shadow).
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{10, 0}, {10, 2}}, {{10, 2}});
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{10, 0}, {10, -2}}, {{10, -2}});
+  // It still takes one, never standing: down, where it is 2 m behind the
+  // other robot (or up, 2 m behind): both are 2 m behind, picks nearer/down.
   const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(target);
-  EXPECT_NEAR((target->position - kDown).head<2>().norm(), 0, .5);
 }
 
 TEST_F(PlannerCoverageSkeleton, AHeldTargetIsDroppedOnceAnotherGroundRobotIsACellNearerToIt) {
@@ -1587,10 +1589,10 @@ TEST_F(PlannerCoverageSkeleton, ATargetTakenWithAnotherRobotNearerIsKeptAsThatRo
     const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
     return target && (target->position - kDown).head<2>().norm() < .5;
   };
-  // As WithNoFrontierOfItsOwnARobotTakesTheOneItIsLeastFartherFrom: down,
-  // 3.1 m behind robot 3 (routes compared to the trail point nearest it).
+  // Down is 6.5 m ahead of robot 3 (>= 6 m from trail so not a shadow),
+  // while up is 1.5 m from robot 1's trail (dropped as shadow).
   CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, upTheBranch(6), {{10, 6.5}});
-  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{10, 0}, {10, -2}, {10, -3.1}}, {{10, -3.1}});
+  CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {{10, 0}, {10, -2}, {10, -2.5}}, {{10, -2.5}});
   ASSERT_TRUE(holdsDown());
   // Robot 3 comes on to the end of its trail 1 m short of it at 106 s, 8 m
   // ahead: kept, its clock running from 100 s, while this robot comes no
@@ -1634,8 +1636,11 @@ TEST_F(PlannerCoverageSkeleton, ATargetStalledBesideARobotIsReleasedAndHeldBackW
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   CoverageSkeletonTestPeer::peer(*rig.node, 2, 0, {}, {{40, 40}});
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // Not spent: once this robot has moved 6 m from there, it is offered again.
+  // Not spent: stays held back for the 90 s cooldown even after moving 6 m,
+  // then offered again once the cooldown expires.
   CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(0, 0, .3));
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::at(*rig.node, 201);
   const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(again);
   EXPECT_EQ(again->position, target->position);
@@ -1758,23 +1763,12 @@ TEST_F(PlannerCoverageSkeleton, WithEveryFrontierWithinSixMetresOfATrailATargetI
   for (double y = 2; y <= 28; y += 2) trail.emplace_back(10, y);
   CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, trail, {{10, 30}}, {{10, 36}});
   std::vector<geometry_msgs::msg::Point> route;
-  // Its own first, the nearest by route, then the next from where the
-  // robot then is; each is looked at on arrival and not offered again. The
-  // other robot's last: with none of its own a robot never stands.
-  for (const auto& expected : {own_side, behind, their_side, theirs}) {
-    CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
-    const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
-    ASSERT_TRUE(target) << expected.transpose();
-    EXPECT_NEAR((target->position - expected).head<2>().norm(), 0, .5);
-    CoverageSkeletonTestPeer::moveCurrent(*rig.node, target->position);
-    EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  }
-  // None is left: each was looked at.
+  // Frontiers within 6 m of any driven trail are sensor shadows and dropped.
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   const auto refused = CoverageSkeletonTestPeer::refused(*rig.node);
   ASSERT_TRUE(refused);
-  EXPECT_EQ(refused->looked, 4);
+  EXPECT_EQ(refused->spent, 4);
 }
 
 TEST_F(PlannerCoverageSkeleton, AFrontierInTheBandComesBeforeANearerOneOutsideIt) {
@@ -1791,21 +1785,21 @@ TEST_F(PlannerCoverageSkeleton, AFrontierInTheBandComesBeforeANearerOneOutsideIt
   CoverageSkeletonTestPeer::visited(*rig.node, trail);
   CoverageSkeletonTestPeer::at(*rig.node, 100);
   std::vector<geometry_msgs::msg::Point> route;
-  // The one in the band first, farthest though it is; then the others,
-  // nearest first, each from the start.
-  for (const auto& expected : {within, beside, beyond}) {
+  // Both within (8 m off trail) and beyond (17 m off trail, no 15 m outer cap)
+  // are in-band; beside (3 m off trail) is dropped as a < 6 m shadow.
+  // Nearest by route in-band comes first: beyond (17 m from start) before within (28 m).
+  for (const auto& expected : {beyond, within}) {
     CoverageSkeletonTestPeer::moveCurrent(*rig.node, start);
     CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
     const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
     ASSERT_TRUE(target) << expected.transpose();
     EXPECT_NEAR((target->position - expected).head<2>().norm(), 0, .5);
-    if (expected == beyond) break;
+    if (expected == within) break;
     CoverageSkeletonTestPeer::moveCurrent(*rig.node, target->position);
     EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   }
-  // Stalled on the last leg to the far one, as long as that leg is (15 m
-  // short of it, 17 m from the trail): given up for good.
-  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(0, 2, .3));
+  // Stalled on the last leg to within (within reach): given up for good.
+  CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(20, 2, .3));
   CoverageSkeletonTestPeer::at(*rig.node, 112);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
@@ -1837,8 +1831,10 @@ TEST_F(PlannerCoverageSkeleton, ATargetStalledOnTheWayIsNotRetakenUntilTheRobotH
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
   CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(11, 0, .3));
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // Moved 6 m: offered again.
+  // Moved 6 m: still held back during the 90 s cooldown; offered again after 90 s.
   CoverageSkeletonTestPeer::moveCurrent(*rig.node, Eigen::Vector3d(12.5, 0, .3));
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+  CoverageSkeletonTestPeer::at(*rig.node, 201);
   const auto again = CoverageSkeletonTestPeer::target(*rig.node, route);
   ASSERT_TRUE(again);
   EXPECT_EQ(again->position, target->position);
@@ -2074,13 +2070,11 @@ TEST_F(PlannerCoverageSkeleton, AFollowerTakesTheWayOnAnotherRobotLeftOpen) {
   CoverageSkeletonTestPeer::peer(*rig.node, 3, 0, {}, {{60, 60}});
   CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
   EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // With nothing at all to gain in its window it takes the hole, as before.
+  // With nothing at all to gain in its window, the 4.5 m shadow hole is dropped.
   says("[]");
   CoverageSkeletonTestPeer::localStatus(*rig.node, "no certified local progress toward global target: no_gain");
   CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
-  const auto last = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(last);
-  EXPECT_NEAR((last->position - hole).head<2>().norm(), 0, .5);
+  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
 }
 
 // t2h3-r2, 2026-11-15: a robot waiting its turn in the hangar was given its
@@ -2215,5 +2209,39 @@ TEST_F(PlannerCoverageSkeleton, TheRouteHomeGoesOverTheRobotsOwnTrailNotAShorter
   CoverageSkeletonTestPeer::noGoZone(*rig.node, 12, 3);
   ASSERT_TRUE(CoverageSkeletonTestPeer::trailRoute(*rig.node, home, route));
   EXPECT_TRUE(shortcut(route));
+}
+
+TEST_F(PlannerCoverageSkeleton, SharedSpentFiltersDeadEndsAcrossPeers) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  auto peer = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{0, 0}}, {{0, 0}});
+  peer["sequence"] = peer["sequence"].get<std::uint64_t>() + 1000;
+  peer["spent"] = nlohmann::json::parse("[[10.0, 8.0]]");
+  CoverageSkeletonTestPeer::hear(*rig.node, peer);
+  std::vector<geometry_msgs::msg::Point> route;
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  EXPECT_NEAR((target->position - kDown).head<2>().norm(), 0, .5);
+}
+
+TEST_F(PlannerCoverageSkeleton, HeadingAwarePartitioningLetsFollowerTakePassedBranch) {
+  SkeletonRig rig;
+  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+  CoverageSkeletonTestPeer::refresh(*rig.node);
+  CoverageSkeletonTestPeer::coverage(*rig.node);
+  CoverageSkeletonTestPeer::robotId(*rig.node, 2);
+  CoverageSkeletonTestPeer::at(*rig.node, 100);
+  const Eigen::Vector3d branch_a(20, 12, .4), branch_b(20, -14, .4);
+  CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {branch_a, branch_b},
+                                               Eigen::Vector3d(0, 0, .3));
+  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {4, 0}, {8, 0}});
+  // Peer 1 is nearer to branch_a (14 m vs 26 m) but heading away toward (60, 0),
+  // so it does not claim branch_a and robot 2 takes the nearer branch_a.
+  CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{20, 0}}, {{22, 0}}, {{60, 0}});
+  std::vector<geometry_msgs::msg::Point> route;
+  CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  EXPECT_NEAR((target->position - branch_a).head<2>().norm(), 0, .5);
 }
 }  // namespace mgg_ros

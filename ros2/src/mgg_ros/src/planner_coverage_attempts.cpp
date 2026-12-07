@@ -525,14 +525,27 @@ void PlannerNode::publishSharedBlocked() {
   shared_blocked_pub_->publish(message);
 }
 
+std::vector<Eigen::Vector2d> PlannerNode::peerSpent() const {
+  std::vector<Eigen::Vector2d> spent;
+  if (!coverage_attempts_ || !coverage_) return spent;
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+        coverage_->revision().deployment_frame) continue;
+    const auto sent = peer.snapshot.find("spent");
+    if (sent == peer.snapshot.end() || !sent->is_array() || sent->size() > kSpentSent) continue;
+    for (const auto& value : *sent)
+      if (const auto point = pointFrom(value)) spent.push_back(*point);
+  }
+  return spent;
+}
+
 std::vector<Eigen::Vector3d> PlannerNode::peerFrontiers() const {
   std::vector<Eigen::Vector3d> frontiers;
   if (!coverage_attempts_ || !coverage_) return frontiers;
   for (const auto& [source, peer] : coverage_attempts_->peers) {
-    // Peer input: same deployment, ground robots, bounded, well-formed triples.
+    // Peer input: same deployment, ground robots and drone, bounded, well-formed triples.
     if (peer.snapshot.value("deployment_frame", std::string{}) !=
-            coverage_->revision().deployment_frame ||
-        peer.snapshot.value("robot_type", 0) == 3) continue;
+            coverage_->revision().deployment_frame) continue;
     const auto sent = peer.snapshot.find("frontiers");
     if (sent == peer.snapshot.end() || !sent->is_array() || sent->size() > kFrontiersSent) continue;
     for (const auto& value : *sent) {
@@ -552,26 +565,16 @@ std::vector<Eigen::Vector3d> PlannerNode::sharedFrontiers() const {
   if (!active) return shared;
   const Eigen::Vector3d here = active->deployment_from_component *
       active->component_from_navigation * current_state_.head<3>();
-  // Only the ways on that are another ground robot's (Ownership): what this
-  // one has left behind. The ways on that are its own it is about to take
-  // itself; sent, they drew the other robots to where it was, 75 m of route
-  // away, to find them taken or seen, and the branches it had passed were
-  // never sent (t3h3-r1 and -r2, 2026-11-15: 30 of the two followers' 55
-  // targets, 2 reached).
   const auto peers = peerIntents();
   if (std::none_of(peers.begin(), peers.end(), [](const auto& peer) { return peer.ground; }))
     return shared;
   const auto fleet = fleetRoutes(here);
+  const bool is_ground = objectiveRouteIsGuidance();
   std::vector<std::pair<double, Eigen::Vector3d>> left;
   for (const auto& frontier : openFrontiers(here)) {
-    // Nor one within the view range of a ground robot's trail: seen. Sent,
-    // they filled the list and drew the others to stubs and holes beside
-    // the trails, over 100 m of route, with nothing unseen round them: 699
-    // of the 1220 m the ground robots drove again toward targets in seen
-    // floor (fleet6-integ14-r1, -r2, 2026-11-21).
     if (!frontier.band || frontier.trail_gap < kViewRangeM) continue;
     const auto [mine, theirs] = routesTo(fleet, frontier.surface);
-    if (theirs < mine) left.emplace_back(theirs, frontier.surface);
+    if (!is_ground || theirs < mine) left.emplace_back(theirs, frontier.surface);
   }
   // Those nearest to the robots that may take them first.
   std::stable_sort(left.begin(), left.end(),
@@ -815,14 +818,18 @@ void PlannerNode::publishCoverageAttempts() {
     for(const auto& s:spots) snapshot["blocked"].push_back(Json::array({
         std::round(s.at.x()*10)/10,std::round(s.at.y()*10)/10,std::ceil((s.until_s-now_s)/10)*10}));
   }
-  // The ways on a ground robot has left behind: the open frontiers of its
-  // map between kViewRangeM and kFrontierReachM of a trail that another
-  // ground robot is nearer to, the kFrontiersSent nearest to those robots.
-  if(objectiveRouteIsGuidance()) {
-    snapshot["frontiers"]=Json::array();
-    for(const auto& f:sharedFrontiers()) snapshot["frontiers"].push_back(Json::array({
-        std::round(f.x()*10)/10,std::round(f.y()*10)/10,std::round(f.z()*10)/10}));
+  // Share spent ground target spots so peers do not revisit dead-end pockets.
+  if(objectiveRouteIsGuidance() && !coverage_spent_.empty()) {
+    snapshot["spent"]=Json::array();
+    const std::size_t start=coverage_spent_.size()>kSpentSent
+        ? coverage_spent_.size()-kSpentSent : 0;
+    for(std::size_t i=start;i<coverage_spent_.size();++i)
+      snapshot["spent"].push_back(wire(coverage_spent_[i].head<2>()));
   }
+  // Open ground frontiers shared with peers (ground robots and drone scout).
+  snapshot["frontiers"]=Json::array();
+  for(const auto& f:sharedFrontiers()) snapshot["frontiers"].push_back(Json::array({
+      std::round(f.x()*10)/10,std::round(f.y()*10)/10,std::round(f.z()*10)/10}));
   operator_snapshot["offers"]=Json::array();
   operator_snapshot["results"]=Json::array();
   const auto operator_content=operator_snapshot.dump();

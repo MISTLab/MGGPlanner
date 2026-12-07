@@ -1835,7 +1835,9 @@ TEST(LocalPlanningCoreAerial, HeadsForAGoalBeyondTheWindowAlongItsGuidance) {
   const auto& poses = result.path->poses;
   for (size_t i = 1; i < poses.size(); ++i)
     EXPECT_LE((poses[i] - poses[i - 1]).head<3>().norm(), 1.0 + 1e-9);
-  EXPECT_LT(result.path->commit_length_m, 2.5);
+  // Cruise-speed commitment extends beyond hover so the drone accelerates cleanly.
+  EXPECT_GT(result.path->commit_length_m, 2.5);
+  EXPECT_LE(result.path->commit_length_m, 6.0);
 }
 
 TEST(LocalPlanningCoreAerial, AimsWhereItsRouteFirstLeavesTheWindowNotAtALaterPassOfIt) {

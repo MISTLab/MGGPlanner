@@ -122,6 +122,11 @@ class DroneSelector {
   void setOpen(std::function<bool(const Eigen::Vector3d&)> open) {
     open_ = std::move(open);
   }
+  /// Soft penalty for viewpoints over ground already seen by peers (never
+  /// blocks departure from the hangar, but steers the drone ahead of peers).
+  void setPeerSeen(std::function<bool(const Eigen::Vector3d&)> peer_seen) {
+    peer_seen_ = std::move(peer_seen);
+  }
   /// A skipped/incomplete driver cycle breaks consecutive completion evidence.
   void withholdCompletion() { empty_cycles_ = 0; }
 
@@ -183,6 +188,8 @@ class DroneSelector {
 
   std::function<bool(const Eigen::Vector3d&)> eligible_;
   std::function<bool(const Eigen::Vector3d&)> open_;
+  std::function<bool(const Eigen::Vector3d&)> peer_seen_;
+  Eigen::Vector2d travel_ = Eigen::Vector2d::Zero();
   DroneSelectorParams params_;
   DroneFrontiers frontiers_;
   NoGoZones scouting_;
