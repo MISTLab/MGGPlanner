@@ -180,4 +180,17 @@ TEST(PassedViews, WayBackDoesNotFlyAcrossTheMapForFarPreferredView) {
   ASSERT_FALSE(way.empty());
   EXPECT_EQ(way.back(), near_covered);
 }
+
+TEST(PassedViews, WayBackPrefersDeeperFrontierOverStartShadow) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {120, 0, 1.5});
+  PassedViews passed;
+  const Vector3d start_shadow(15, 10, 1.5), deep_branch(110, 10, 1.5);
+  passed.update({start_shadow, deep_branch}, kNowhere, kNowhere);
+  // From x = 60, start_shadow is 45 m away (depth 18 m) while deep_branch is
+  // 50 m away (depth 110 m): depth bias sends the drone deeper, not back to start.
+  const auto way = passed.wayBack(flown, {60, 0, 1.5}, 0.0, kNowhere);
+  ASSERT_FALSE(way.empty());
+  EXPECT_EQ(way.back(), deep_branch);
+}
 }  // namespace

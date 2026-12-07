@@ -201,10 +201,10 @@ bool PlannerNode::answerDronePlanRequest(
     }, [&](const Eigen::Vector3d& position) {
       return !open(navigation_from_deployment * position);
     });
-    // Offer open frontiers shared by ground robots (not already covered by
-    // ground or drone trails) whenever the selector has no local viewpoint,
-    // and route over drone_flown_ unioned with lifted ground-peer trails.
-    if (!answer.goal && aerial_home_height_m_ > 0) {
+    // Offer open frontiers shared by ground robots only when the drone has
+    // exhausted its own passed views, so hangar frontiers never hijack it away
+    // from deeper branches.
+    if (!answer.goal && drone_passed_.size() == 0 && aerial_home_height_m_ > 0) {
       std::vector<Eigen::Vector3d> shared;
       for (const auto& frontier : peerFrontiers()) {
         if (ground_covered(frontier)) continue;

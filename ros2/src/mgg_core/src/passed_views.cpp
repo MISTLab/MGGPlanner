@@ -75,14 +75,18 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
     }
   }
   if (!target_) {
-    constexpr double kCoveredPenaltyM = 50.0;
+    constexpr double kCoveredPenaltyM = 60.0;
+    constexpr double kDepthBias = 0.35;
+    const Eigen::Vector3d start = flown.nodes().front();
     double best_score = std::numeric_limits<double>::infinity();
     double best_way = std::numeric_limits<double>::infinity();
     for (const auto& [id, view] : views_) {
       if (in_window(view)) continue;
       const double way = wayTo(view);
       if (!std::isfinite(way)) continue;
-      const double score = way + (prefer && !prefer(view) ? kCoveredPenaltyM : 0.0);
+      const double depth = (view - start).norm();
+      const double score =
+          way - kDepthBias * depth + (prefer && !prefer(view) ? kCoveredPenaltyM : 0.0);
       if (score < best_score) {
         best_score = score;
         best_way = way;
