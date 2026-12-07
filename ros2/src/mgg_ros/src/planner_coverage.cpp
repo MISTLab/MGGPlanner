@@ -201,7 +201,8 @@ std::vector<PlannerNode::OpenFrontier> PlannerNode::openFrontiers(
       const auto spent_peer = [&](const Eigen::Vector3d& spot) {
         return sameLevel(spot.z(), fz) && (spot.head<2>() - at).norm() < kSpentM;
       };
-      if (rise > kTargetLevelM && rise > gap * grade) { if (refused) ++refused->level; }
+      const double horiz = std::max(gap, (at - current_deployment.head<2>()).norm());
+      if (rise > kTargetLevelM && rise > horiz * grade) { if (refused) ++refused->level; }
       else if (std::any_of(coverage_spent_.begin(), coverage_spent_.end(), spent) ||
                std::any_of(shared_spent.begin(), shared_spent.end(), spent_peer)) {
         if (refused) ++refused->spent;
@@ -449,7 +450,9 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
             own_gap = std::min(own_gap, (over.head<2>() - surface.head<2>()).norm());
         if (own_gap < kViewRangeM) continue;
         const double rise = std::abs(surface.z() - current_deployment.z());
-        if (rise > kTargetLevelM && rise > own_gap * grade) { ++refused.level; continue; }
+        const double horiz =
+            std::max(own_gap, (surface.head<2>() - current_deployment.head<2>()).norm());
+        if (rise > kTargetLevelM && rise > horiz * grade) { ++refused.level; continue; }
         if (std::any_of(coverage_spent_.begin(), coverage_spent_.end(),
                 [&](const Eigen::Vector3d& spot) {
                   return sameLevel(spot.z(), sz) && (spot - surface).head<2>().norm() < kSpentM;
