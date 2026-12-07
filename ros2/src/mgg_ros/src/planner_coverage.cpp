@@ -174,15 +174,28 @@ std::vector<PlannerNode::OpenFrontier> PlannerNode::openFrontiers(
     for (const auto& frontier : entry.second.ground_frontiers) {
       const Eigen::Vector2d at = frontier.surface.head<2>();
       const double fz = frontier.surface.z();
+      constexpr double kNoZ = std::numeric_limits<double>::quiet_NaN();
       double own_gap = std::numeric_limits<double>::infinity();
+      double own_same_z = kNoZ;
+      double any_ground_gap = std::numeric_limits<double>::infinity();
+      double any_ground_z = kNoZ;
       for (std::size_t i = 0; i < coverage_visited_.size(); ++i) {
-        if (own_heights && !sameLevel(coverage_visited_z_[i], fz)) continue;
-        own_gap = std::min(own_gap, (coverage_visited_[i] - at).norm());
+        const double d = (coverage_visited_[i] - at).norm();
+        const double tz = own_heights ? coverage_visited_z_[i] : kNoZ;
+        if (d < any_ground_gap) { any_ground_gap = d; any_ground_z = tz; }
+        if (own_heights && !sameLevel(tz, fz)) continue;
+        if (d < own_gap) { own_gap = d; own_same_z = tz; }
       }
       double driven_gap = std::numeric_limits<double>::infinity();
-      for (const auto& other : driven)
-        if (sameLevel(other.z(), fz))
-          driven_gap = std::min(driven_gap, (other.head<2>() - at).norm());
+      double driven_same_z = kNoZ;
+      for (const auto& other : driven) {
+        const double d = (other.head<2>() - at).norm();
+        if (d < any_ground_gap) { any_ground_gap = d; any_ground_z = other.z(); }
+        if (sameLevel(other.z(), fz) && d < driven_gap) {
+          driven_gap = d;
+          driven_same_z = other.z();
+        }
+      }
       double flown_gap = std::numeric_limits<double>::infinity();
       for (const auto& over : flown)
         if (sameLevel(over.z(), fz))
@@ -194,14 +207,23 @@ std::vector<PlannerNode::OpenFrontier> PlannerNode::openFrontiers(
       const bool band = ground_gap >= mgg::kTrailSeenM &&
           ground_gap <= kFrontierReachM &&
           flown_gap >= mgg::kTrailSeenM;
-      const double rise = std::abs(frontier.surface.z() - current_deployment.z());
+      double ref_z = current_deployment.z();
+      double level_gap = ground_gap;
+      if (std::isfinite(ground_gap)) {
+        const double tz = own_gap <= driven_gap ? own_same_z : driven_same_z;
+        if (std::isfinite(tz)) ref_z = tz;
+      } else if (std::isfinite(any_ground_gap)) {
+        level_gap = any_ground_gap;
+        if (std::isfinite(any_ground_z)) ref_z = any_ground_z;
+      }
+      const double rise = std::abs(fz - ref_z);
       const auto spent = [&](const Eigen::Vector3d& spot) {
         return sameLevel(spot.z(), fz) && (spot - frontier.surface).head<2>().norm() < kSpentM;
       };
       const auto spent_peer = [&](const Eigen::Vector3d& spot) {
         return sameLevel(spot.z(), fz) && (spot.head<2>() - at).norm() < kSpentM;
       };
-      if (rise > kTargetLevelM && rise > ground_gap * grade) { if (refused) ++refused->level; }
+      if (rise > kTargetLevelM && rise > level_gap * grade) { if (refused) ++refused->level; }
       else if (std::any_of(coverage_spent_.begin(), coverage_spent_.end(), spent) ||
                std::any_of(shared_spent.begin(), shared_spent.end(), spent_peer)) {
         if (refused) ++refused->spent;
@@ -426,7 +448,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
       };
       for (const auto& frontier : openFrontiers(current_deployment, &refused))
         take(frontier.cell, frontier.surface, frontier.band, frontier.trail_gap, false);
-      const double grade = std::tan(std::clamp(planning_params_.max_inclination, 0.0, M_PI / 4));
       const auto driven = peerPoints3D(true), flown = peerPoints3D(false);
       const auto shared_spent = peerSpent();
       const bool own_heights = coverage_visited_z_.size() == coverage_visited_.size();
@@ -449,8 +470,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         for (const auto& over : flown)
           if (sameLevel(over.z(), sz))
             flown_gap = std::min(flown_gap, (over.head<2>() - surface.head<2>()).norm());
-        const double rise = std::abs(surface.z() - current_deployment.z());
-        if (rise > kTargetLevelM && rise > own_gap * grade) { ++refused.level; continue; }
         if (std::any_of(coverage_spent_.begin(), coverage_spent_.end(),
                 [&](const Eigen::Vector3d& spot) {
                   return sameLevel(spot.z(), sz) && (spot - surface).head<2>().norm() < kSpentM;

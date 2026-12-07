@@ -213,6 +213,17 @@ bool PlannerNode::answerDronePlanRequest(
              (p - dep_start).norm() >= std::min(35.0, here_depth);
     };
     const bool goal_peer_seen = answer.goal && peer_seen(answer.goal->state.head<3>());
+    if ((!answer.goal || goal_peer_seen) && aerial_home_height_m_ > 0 &&
+        !drone_passed_.hasPreferred(in_window, deep_uncovered)) {
+      std::vector<Eigen::Vector3d> deep_shared;
+      for (const auto& frontier : peerFrontiers()) {
+        if (ground_covered(frontier)) continue;
+        const Eigen::Vector3d lifted = frontier + Eigen::Vector3d(0, 0, aerial_home_height_m_);
+        if ((lifted - dep_start).norm() < 40.0) continue;
+        if (open(navigation_from_deployment * lifted)) deep_shared.push_back(lifted);
+      }
+      if (!deep_shared.empty()) drone_passed_.offerShared(deep_shared);
+    }
     prefer_uncovered_way_back =
         goal_peer_seen && drone_passed_.hasPreferred(in_window, deep_uncovered);
     if (!answer.goal || prefer_uncovered_way_back) {
@@ -230,20 +241,13 @@ bool PlannerNode::answerDronePlanRequest(
       }
       auto dep_way = drone_passed_.wayBack(
           route_graph, dep_here, stamp.seconds(), in_window, uncovered);
-      // Offer open frontiers shared by ground robots whenever wayBack has no
-      // out-of-window target (even if stale in-window views remain in
-      // drone_passed_), or when the only remaining passed view would pull the
-      // drone back to a shallow start-hangar shadow (< 30 m from start) while
-      // deep peer frontiers (>= 40 m from start) exist.
-      const bool shallow_hangar =
-          !dep_way.empty() && (dep_way.back() - dep_start).norm() < 30.0;
-      if (!answer.goal && aerial_home_height_m_ > 0 &&
-          (dep_way.empty() || shallow_hangar)) {
+      // Last-resort fallback: if wayBack is still empty (e.g. only shallow
+      // uncovered peer frontiers remain), offer any uncovered peer frontier.
+      if (!answer.goal && aerial_home_height_m_ > 0 && dep_way.empty()) {
         std::vector<Eigen::Vector3d> shared;
         for (const auto& frontier : peerFrontiers()) {
           if (ground_covered(frontier)) continue;
           const Eigen::Vector3d lifted = frontier + Eigen::Vector3d(0, 0, aerial_home_height_m_);
-          if (shallow_hangar && (lifted - dep_start).norm() < 40.0) continue;
           if (open(navigation_from_deployment * lifted)) shared.push_back(lifted);
         }
         if (!shared.empty()) {

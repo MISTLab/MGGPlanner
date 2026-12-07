@@ -2316,4 +2316,69 @@ TEST_F(PlannerCoverageSkeleton, DroneFlownTrailDemotesButDoesNotDropPeerGroundFr
   ASSERT_TRUE(fallback);
   EXPECT_NEAR((fallback->position - Eigen::Vector3d(20, 12, .4)).head<2>().norm(), 0, .5);
 }
+
+TEST_F(PlannerCoverageSkeleton, GroundRobotOnLowerLevelTakesUpperLevelTrailFrontierAndPeerFrontier) {
+  // 1. A robot at z = -4.8 with a z = 0.2 peer trail and an upper-level frontier
+  //    (20, 8, 0.2) beside that trail takes (20, 8, 0.2) rather than refusing it as level.
+  {
+    SkeletonRig rig;
+    CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, -4.8);
+    CoverageSkeletonTestPeer::refresh(*rig.node);
+    CoverageSkeletonTestPeer::coverage(*rig.node);
+    CoverageSkeletonTestPeer::robotId(*rig.node, 2);
+    CoverageSkeletonTestPeer::at(*rig.node, 100);
+    const Eigen::Vector3d upper(20, 8, .2);
+    CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {upper}, Eigen::Vector3d(0, 0, -4.8));
+    CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}});
+    auto peer1 = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{10, 0}, {20, 0}}, {{60, 0}});
+    peer1["sequence"] = peer1["sequence"].get<std::uint64_t>() + 1000;
+    peer1["trail_z"] = nlohmann::json::parse("[0.2, 0.2]");
+    CoverageSkeletonTestPeer::hear(*rig.node, peer1);
+    std::vector<geometry_msgs::msg::Point> route;
+    CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+    const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+    ASSERT_TRUE(target);
+    EXPECT_NEAR((target->position - upper).head<2>().norm(), 0, .5);
+  }
+  // 2. A robot at z = -4.8 takes a z = 0.2 peer frontier (40, 12, 0.2).
+  {
+    SkeletonRig rig;
+    CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, -4.8);
+    CoverageSkeletonTestPeer::refresh(*rig.node);
+    CoverageSkeletonTestPeer::coverage(*rig.node);
+    CoverageSkeletonTestPeer::robotId(*rig.node, 2);
+    CoverageSkeletonTestPeer::at(*rig.node, 100);
+    CoverageSkeletonTestPeer::equalGainFrontiers(*rig.node, {}, Eigen::Vector3d(0, 0, -4.8));
+    CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}});
+    auto peer1 = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, {{20, 0}, {40, 0}}, {{60, 0}});
+    peer1["sequence"] = peer1["sequence"].get<std::uint64_t>() + 1000;
+    peer1["trail_z"] = nlohmann::json::parse("[0.2, 0.2]");
+    peer1["frontiers"] = nlohmann::json::parse("[[40.0, 12.0, 0.2]]");
+    CoverageSkeletonTestPeer::hear(*rig.node, peer1);
+    std::vector<geometry_msgs::msg::Point> route;
+    CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+    const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+    ASSERT_TRUE(target);
+    EXPECT_NEAR((target->position - Eigen::Vector3d(40, 12, .2)).head<2>().norm(), 0, .5);
+  }
+  // 3. A robot at z = 0.3 with a 5 m deep pit frontier (2, 1.5, -4.8) and NO
+  //    trail on z = -4.8 still refuses the pit frontier as level.
+  {
+    SkeletonRig rig;
+    CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
+    CoverageSkeletonTestPeer::refresh(*rig.node);
+    CoverageSkeletonTestPeer::coverage(*rig.node);
+    CoverageSkeletonTestPeer::robotId(*rig.node, 2);
+    CoverageSkeletonTestPeer::at(*rig.node, 100);
+    CoverageSkeletonTestPeer::equalGainFrontiers(
+        *rig.node, {Eigen::Vector3d(2, 1.5, -4.8)}, Eigen::Vector3d(0, 0, .3));
+    CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {2, 0}, {4, 0}});
+    std::vector<geometry_msgs::msg::Point> route;
+    CoverageSkeletonTestPeer::localExhausted(*rig.node, true);
+    EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
+    const auto refused = CoverageSkeletonTestPeer::refused(*rig.node);
+    ASSERT_TRUE(refused);
+    EXPECT_GE(refused->level, 1);
+  }
+}
 }  // namespace mgg_ros
