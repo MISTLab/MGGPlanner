@@ -41,13 +41,14 @@ class AerialLocalPlanner {
  private:
   LocalPlanResult search(const LocalPlanInputs&,
                          std::chrono::steady_clock::time_point deadline);
-  bool certify(LocalPathPlan&, const NoGoZones&);
+  bool certify(LocalPathPlan&, const NoGoZones&, bool check_under = true);
   /// The body at `p` touches no unknown voxel farther than kBlindRadiusM
   /// from `first`, and nothing occupied but what the body at `first`
   /// touches, no nearer.
-  bool bodyClear(const Eigen::Vector3d& p, const Eigen::Vector3d& first) const;
+  bool bodyClear(const Eigen::Vector3d& p, const Eigen::Vector3d& first,
+                 bool check_under = true) const;
   bool sweepClear(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
-                  const Eigen::Vector3d& first) const;
+                  const Eigen::Vector3d& first, bool check_under = true) const;
 
   const MapInterface& map_;
   PlanningParams planning_;

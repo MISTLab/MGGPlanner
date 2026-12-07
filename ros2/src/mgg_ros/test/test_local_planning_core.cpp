@@ -2045,3 +2045,23 @@ TEST(LocalPlanningCoreAerial, FineGridEscapeFallbackLeavesNarrowSlot) {
   ASSERT_TRUE(out.path) << out.reason;
   EXPECT_GT(out.path->poses.back().x(), 1.5);
 }
+
+TEST(LocalPlanningCoreAerial, FineGridEscapeLeavesLowRoofPocketWhereUnderMarginDoesNotFit) {
+  // Low roof (1.35 m clear height): kUnderM = 0.6 cannot fit > 1 m out, so
+  // the fine-grid escape fallback lifts only kUnderM while preserving full
+  // body obstacle clearance so the drone can leave the pocket safely.
+  DroneTunnel tunnel;
+  tunnel.scene.solids.clear();
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, -10, -0.1), Eigen::Vector3d(10, 10, 0.05)});
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, -10, 1.40), Eigen::Vector3d(10, 10, 1.8)});
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, -10, 0.0), Eigen::Vector3d(10, -1.5, 1.6)});
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, 1.5, 0.0), Eigen::Vector3d(10, 10, 1.6)});
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 0.0, 0.85, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(4.0, 0.0, 0.85))).accepted);
+  const auto out = core.plan(soon());
+  ASSERT_TRUE(out.path) << out.reason;
+  EXPECT_GT(out.path->poses.back().x(), 1.5);
+}

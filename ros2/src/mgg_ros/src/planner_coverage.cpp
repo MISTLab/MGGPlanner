@@ -404,8 +404,6 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
               return (back.target - spot).head<2>().norm() < kSpentM;
             });
       };
-      const bool long_no_gain =
-          coverage_no_gain_since_ && now_s - *coverage_no_gain_since_ >= 15.0;
       double best = std::numeric_limits<double>::infinity();
       TargetRefusals refused;
       const auto take = [&](const mgg::CoverageCellId& cell, const Eigen::Vector3d& surface,
@@ -414,7 +412,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::selectCoverageTarget(
         if (inTroubleSpot(surface)) { ++refused.closed; return; }
         const auto [mine, nearest_other] = routes(surface);
         const bool claimed = peerClaims(surface, mine, 0.0);
-        if (coverage_following_ && !long_no_gain && (!band || claimed)) return;
+        if (coverage_following_ && (!band || claimed)) return;
         const double cost = (band ? 0 : kOutOfBand) +
             (claimed ? kOthers + std::max(0.0, mine - nearest_other) : mine);
         if (cost >= best) return;

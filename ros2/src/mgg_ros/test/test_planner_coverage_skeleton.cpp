@@ -2264,31 +2264,4 @@ TEST_F(PlannerCoverageSkeleton, DroneFrontiersIgnoredAndDifferentLevelTrailsDoNo
   // and not suppressed by the z = -5.0 trail/spent spot.
   EXPECT_NEAR((target->position - kUp).head<2>().norm(), 0, .5);
 }
-
-TEST_F(PlannerCoverageSkeleton, FollowerBreaksOutOfTrailLoopAfterFifteenSecondsNoGain) {
-  SkeletonRig rig;
-  CoverageSkeletonTestPeer::sample(*rig.node, 0, 0, .1, .3);
-  CoverageSkeletonTestPeer::refresh(*rig.node);
-  CoverageSkeletonTestPeer::coverage(*rig.node);
-  CoverageSkeletonTestPeer::robotId(*rig.node, 2);
-  CoverageSkeletonTestPeer::at(*rig.node, 100);
-  CoverageSkeletonTestPeer::visited(*rig.node, {{0, 0}, {4, 0}, {8, 0}, {10, 0}});
-  std::vector<Eigen::Vector2d> trail;
-  for (double x = 0; x <= 40; x += 2) trail.emplace_back(x, 0);
-  auto leader = CoverageSkeletonTestPeer::peer(*rig.node, 1, 0, trail, {{40, 0}}, {{42, 6}});
-  leader["sequence"] = leader["sequence"].get<std::uint64_t>() + 1000;
-  leader["frontiers"] = nlohmann::json::parse("[[41.0, 12.0, 0.4]]");
-  CoverageSkeletonTestPeer::hear(*rig.node, leader);
-  std::vector<geometry_msgs::msg::Point> route;
-  CoverageSkeletonTestPeer::localExhausted(*rig.node, false);
-  CoverageSkeletonTestPeer::localStatus(*rig.node, "following another robot's trail: no_gain");
-  // At 1.1 s of no_gain, follower still respects the leader's claimed frontier.
-  CoverageSkeletonTestPeer::ageNoGain(*rig.node, 1.1);
-  EXPECT_FALSE(CoverageSkeletonTestPeer::target(*rig.node, route));
-  // After 16 s of continuous no_gain, follower breaks out of the trail loop.
-  CoverageSkeletonTestPeer::ageNoGain(*rig.node, 16.0);
-  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
-  ASSERT_TRUE(target);
-  EXPECT_NEAR((target->position - Eigen::Vector3d(41, 12, .4)).head<2>().norm(), 0, .5);
-}
 }  // namespace mgg_ros

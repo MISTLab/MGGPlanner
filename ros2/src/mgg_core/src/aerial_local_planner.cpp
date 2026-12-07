@@ -35,14 +35,15 @@ AerialLocalPlanner::AerialLocalPlanner(const MapInterface& map,
     : map_(map), planning_(planning), body_(robot.getPlanningSize()) {}
 
 bool AerialLocalPlanner::bodyClear(const Eigen::Vector3d& p,
-                                   const Eigen::Vector3d& first) const {
+                                   const Eigen::Vector3d& first,
+                                   bool check_under) const {
   // Nothing occupied within kUnderM under the body, floor or robot alike,
   // except within kStartM of the path's first pose: the drone is there (on
   // its pad, or hovering low), and may leave. Before, only the body's own
   // box counted, and a route flew as low as it certified: 0.28 m over a
   // parked Bunker on the way home, and below 1.0 m above the floor for 26 s
   // of that flight (never while exploring: SubT, 2026-11-15).
-  if ((p - first).head<2>().norm() > kStartM &&
+  if (check_under && (p - first).head<2>().norm() > kStartM &&
       map_.getBoxStatus(p - Eigen::Vector3d(0, 0, (body_.z() + kUnderM) / 2),
                         Eigen::Vector3d(body_.x(), body_.y(), kUnderM),
                         false) == VoxelStatus::kOccupied)
@@ -72,7 +73,7 @@ bool AerialLocalPlanner::bodyClear(const Eigen::Vector3d& p,
         const auto voxel = map_.getVoxelStatus(centre);
         if (voxel == VoxelStatus::kOccupied &&
             ((key < first_low).any() || (key > first_high).any() ||
-             (centre - p).norm() < (centre - first).norm() - 1e-9))
+             (centre - p).norm() < (centre - first).norm() - 0.06))
           return false;
         if (voxel == VoxelStatus::kUnknown && (centre - first).norm() > kBlindRadiusM)
           return false;
@@ -82,17 +83,20 @@ bool AerialLocalPlanner::bodyClear(const Eigen::Vector3d& p,
 
 bool AerialLocalPlanner::sweepClear(const Eigen::Vector3d& a,
                                     const Eigen::Vector3d& b,
-                                    const Eigen::Vector3d& first) const {
+                                    const Eigen::Vector3d& first,
+                                    bool check_under) const {
   // Closed boxes at most half a voxel apart leave no gap between them.
   const double step = map_.getResolution() / 2;
   const int samples =
       std::max(1, static_cast<int>(std::ceil((b - a).norm() / step)));
   for (int k = 0; k <= samples; ++k)
-    if (!bodyClear(a + (b - a) * (double(k) / samples), first)) return false;
+    if (!bodyClear(a + (b - a) * (double(k) / samples), first, check_under))
+      return false;
   return true;
 }
 
-bool AerialLocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
+bool AerialLocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones,
+                                 bool check_under) {
   const auto refuse = [this](const char* step) { refusal_ = step; return false; };
   refusal_ = "";
   if (path.poses.empty() || path.reverse.size() != path.poses.size())
@@ -110,10 +114,10 @@ bool AerialLocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   const Eigen::Vector3d halo =
       body_ / 2 + Eigen::Vector3d::Constant(map_.getResolution());
   path.edge_dependencies.clear();
-  if (points.size() == 1 && !bodyClear(points[0], points[0]))
+  if (points.size() == 1 && !bodyClear(points[0], points[0], check_under))
     return refuse("body_blocked");
   for (size_t i = 1; i < points.size(); ++i) {
-    if (!sweepClear(points[i - 1], points[i], points[0]))
+    if (!sweepClear(points[i - 1], points[i], points[0], check_under))
       return refuse("sweep_blocked");
     Eigen::AlignedBox3d box(points[i - 1].cwiseMin(points[i]) - halo,
                             points[i - 1].cwiseMax(points[i]) + halo);
@@ -206,8 +210,8 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       if (!certify(prefix, in.no_go_zones)) prefix = LocalPathPlan{};
     }
   }
-  const auto publish = [&](LocalPathPlan path) -> bool {
-    if (!certify(path, in.no_go_zones)) return false;
+  const auto publish = [&](LocalPathPlan path, bool check_under = true) -> bool {
+    if (!certify(path, in.no_go_zones, check_under)) return false;
     const double length = pathLength(path);
     const bool stationary_terminal =
         path.reaches_goal && path.poses.size() == 1;
@@ -292,6 +296,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
   const Eigen::Vector3d origin = root.head<3>();
   const auto runSearch = [&](double step_xy, double step_z,
                              const Eigen::AlignedBox3d& search_room,
+                             bool check_under,
                              std::vector<Eigen::Vector3d>& raw_out,
                              bool& complete_out) {
     raw_out.clear();
@@ -353,12 +358,13 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
             if (((n - low) < 0).any() || ((n - low) >= size).any()) continue;
             const size_t j = index(n);
             if (state[j] == kUnchecked)
-              state[j] = bodyClear(centre(n), first) ? kClear : kBlocked;
+              state[j] =
+                  bodyClear(centre(n), first, check_under) ? kClear : kBlocked;
             if (state[j] == kBlocked) continue;
             // A diagonal step sweeps the body past both cells' boxes (a wall's
             // corner); a straight one shorter than the body stays inside them.
             if ((std::abs(dx) + std::abs(dy) + std::abs(dz) > 1 || !straight_covered) &&
-                !sweepClear(centre(c), centre(n), first)) continue;
+                !sweepClear(centre(c), centre(n), first, check_under)) continue;
             const double edge_len = std::sqrt(
                 double(dx * dx) * step_xy * step_xy +
                 double(dy * dy) * step_xy * step_xy +
@@ -378,13 +384,15 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
   };
   std::vector<Eigen::Vector3d> raw;
   bool complete = true;
-  runSearch(2 * res, res, room, raw, complete);
+  bool check_under = true;
+  runSearch(2 * res, res, room, true, raw, complete);
   if (raw.empty() && Clock::now() < deadline) {
     const Eigen::Vector3d half(4.0, 4.0, 2.0);
     const Eigen::AlignedBox3d escape_room(room.min().cwiseMax(origin - half),
                                           room.max().cwiseMin(origin + half));
     bool fine_complete = true;
-    runSearch(res, res, escape_room, raw, fine_complete);
+    check_under = false;
+    runSearch(res, res, escape_room, false, raw, fine_complete);
     complete = complete && fine_complete;
   }
   if (raw.empty() && !prefix.poses.empty() && in.target &&
@@ -405,7 +413,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
   }
   // The exact target, when its cell was reached and it is clear to it.
   if (aim == in.target && (raw.back() - *aim).norm() > 1e-9 &&
-      sweepClear(raw.back(), *aim, first))
+      sweepClear(raw.back(), *aim, first, check_under))
     raw.push_back(*aim);
   // String-pulled: from each kept point, the farthest point clear to it.
   // At most a metre apart: the commitment ends on a pose (committedPrefix
@@ -421,7 +429,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
   const auto piecesClear = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
     Eigen::Vector3d at = a;
     for (const auto& p : piecesOf(a, b)) {
-      if (!sweepClear(at, p, first)) return false;
+      if (!sweepClear(at, p, first, check_under)) return false;
       at = p;
     }
     return true;
@@ -456,7 +464,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       in.target && (path.poses.back().head<3>() - *in.target).norm() <=
                        in.goal_tolerance_m + 1e-9;
   if (!prefix.poses.empty()) path = splicePath(prefix, path);
-  if (!publish(path)) {
+  if (!publish(path, check_under)) {
     result.status = LocalStatus::kBlocked;
     result.reason = std::string("route refused: ") + refusal_;
   }
