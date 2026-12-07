@@ -1814,7 +1814,11 @@ TEST(LocalPlanningCoreAerial, ClimbsOverAWallThroughKnownFreeSpaceOnly) {
 
 TEST(LocalPlanningCoreAerial, HeadsForAGoalBeyondTheWindowAlongItsGuidance) {
   DroneTunnel tunnel;
-  tunnel.scene.solids.pop_back();  // no wall, but an end 17 m on
+  tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-5.5, -10, -0.1), Eigen::Vector3d(-5.1, 10, 3.1)});
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(18.1, -10, -0.1), Eigen::Vector3d(18.5, 10, 3.1)});  // no wall, but an end 17 m on
   tunnel.scene.solids.push_back(
       {Eigen::Vector3d(17.1, -10, -0.1), Eigen::Vector3d(17.5, 10, 3.1)});
   // An OS1-32's fan: the column over and under the hovering drone is never
@@ -1849,6 +1853,10 @@ TEST(LocalPlanningCoreAerial, AimsWhereItsRouteFirstLeavesTheWindowNotAtALaterPa
   DroneTunnel tunnel;
   tunnel.scene.solids.pop_back();
   tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-5.5, -10, -0.1), Eigen::Vector3d(-5.1, 10, 3.1)});
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(18.1, -10, -0.1), Eigen::Vector3d(18.5, 10, 3.1)});
+  tunnel.scene.solids.push_back(
       {Eigen::Vector3d(-30, -0.2, -0.1), Eigen::Vector3d(12, 0.2, 3.1)});
   LocalPlanningCore core(droneParams());
   const StateVec pose(0, 1.3, 1.5, 0);
@@ -1869,6 +1877,10 @@ TEST(LocalPlanningCoreAerial, AimsWhereItsRouteFirstLeavesTheWindowNotAtALaterPa
 TEST(LocalPlanningCoreAerial, ACommitmentEndingAtTheGoalIsTheFinalPath) {
   DroneTunnel tunnel;
   tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-5.5, -10, -0.1), Eigen::Vector3d(-5.1, 10, 3.1)});
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(18.1, -10, -0.1), Eigen::Vector3d(18.5, 10, 3.1)});
   tunnel.scene.solids.push_back(
       {Eigen::Vector3d(17.1, -10, -0.1), Eigen::Vector3d(17.5, 10, 3.1)});
   LocalPlanningCore core(droneParams());
@@ -1924,6 +1936,10 @@ TEST(LocalPlanningCoreAerial, KeepsItsFreeSpaceUnderItOverARobot) {
   // (0.28 m over a parked Bunker on the way home: SubT, 2026-11-15).
   DroneTunnel tunnel;
   tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-5.5, -10, -0.1), Eigen::Vector3d(-5.1, 10, 3.1)});
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(18.1, -10, -0.1), Eigen::Vector3d(18.5, 10, 3.1)});
   const Eigen::AlignedBox3d robot(Eigen::Vector3d(1.7, -2.5, -0.1),
                                   Eigen::Vector3d(2.3, 2.5, 0.5));
   tunnel.scene.solids.push_back({robot.min(), robot.max()});
@@ -1954,6 +1970,10 @@ TEST(LocalPlanningCoreAerial, FliesOntoAnExplorationViewpoint) {
   // within 1 m, so a ground robot's 2 m arrival would hold the drone short.
   DroneTunnel tunnel;
   tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-5.5, -10, -0.1), Eigen::Vector3d(-5.1, 10, 3.1)});
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(18.1, -10, -0.1), Eigen::Vector3d(18.5, 10, 3.1)});
   LocalPlanningCore core(droneParams());
   const StateVec pose(0, 0, 1.5, 0);
   core.onOdometry(pose);
@@ -2011,6 +2031,10 @@ TEST(LocalPlanningCoreAerial, LeavesAWallItsBodyTouchesAndGoesNoNearerToIt) {
   // run, 2026-11-14).
   DroneTunnel tunnel;
   tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-5.5, -10, -0.1), Eigen::Vector3d(-5.1, 10, 3.1)});
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(18.1, -10, -0.1), Eigen::Vector3d(18.5, 10, 3.1)});
   LocalPlanningCore core(droneParams());
   const StateVec pose(0, 2.15, 1.5, 0);
   core.onOdometry(pose);
@@ -2064,4 +2088,51 @@ TEST(LocalPlanningCoreAerial, FineGridEscapeLeavesLowRoofPocketWhereUnderMarginD
   const auto out = core.plan(soon());
   ASSERT_TRUE(out.path) << out.reason;
   EXPECT_GT(out.path->poses.back().x(), 1.5);
+}
+
+TEST(LocalPlanningCoreAerial, CommitExtendsAheadOfDroneWhenAtPrefixEnd) {
+  DroneTunnel tunnel;
+  tunnel.scene.solids.pop_back();
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(-5.5, -10, -0.1), Eigen::Vector3d(-5.1, 10, 3.1)});
+  tunnel.scene.solids.push_back(
+      {Eigen::Vector3d(18.1, -10, -0.1), Eigen::Vector3d(18.5, 10, 3.1)});
+  const auto p = droneParams();
+  mgg::RollingVoxelMap map(p.window);
+  for (double x : {3.0, 6.5}) {
+    const StateVec at(x, 0, 1.5, 0);
+    for (int i = 0; i < 3; ++i)
+      map.insertScan(tunnel.scan(at).points, at.head<3>(), at.head<3>());
+  }
+  mgg::AerialLocalPlanner planner(map, p.planning, p.robot);
+  mgg::LocalPathPlan executing;
+  executing.session_id = "s";
+  executing.request_id = "r";
+  executing.epoch = 1;
+  executing.sequence_id = 1;
+  for (int i = 3; i <= 6; ++i) {
+    executing.poses.emplace_back(double(i), 0.0, 1.5, 0.0);
+    executing.reverse.push_back(false);
+  }
+  executing.poses.emplace_back(6.5, 0.0, 1.5, 0.0);
+  executing.reverse.push_back(false);
+  executing.commit_length_m = 3.5;
+  executing.prefix_length = executing.poses.size();
+
+  mgg::LocalPlanInputs in;
+  in.session_id = "s";
+  in.request_id = "r";
+  in.epoch = 1;
+  in.sequence_id = 2;
+  in.pose = StateVec(6.5, 0.0, 1.5, 0.0);
+  in.target = Eigen::Vector3d(20.0, 0.0, 1.5);
+  in.executing_path = executing;
+  in.progress_m = 0.0;
+  in.speed_mps = 0.0;
+  in.braking.deceleration_mps2 = 1.5;
+  in.deadline = soon();
+  const auto result = planner.plan(in);
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_EQ(result.path->kind, mgg::LocalPathKind::kExtend);
+  EXPECT_GT(result.path->commit_length_m, 5.5);
 }

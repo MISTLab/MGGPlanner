@@ -42,6 +42,10 @@ class PassedViews {
       const FlownGraph& flown, const Eigen::Vector3d& here, double now_s,
       const std::function<bool(const Eigen::Vector3d&)>& in_window,
       const std::function<bool(const Eigen::Vector3d&)>& prefer = {});
+  /// Whether any remembered viewpoint outside `in_window` satisfies `prefer`.
+  bool hasPreferred(
+      const std::function<bool(const Eigen::Vector3d&)>& in_window,
+      const std::function<bool(const Eigen::Vector3d&)>& prefer) const;
   /// With nothing remembered: places others shared (the ground robots'
   /// frontiers, at the drone's flight height), remembered as passed views
   /// but for one already forgotten as stalled on the way to it.

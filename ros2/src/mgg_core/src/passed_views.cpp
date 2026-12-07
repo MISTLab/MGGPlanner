@@ -49,6 +49,16 @@ void PassedViews::offerShared(const std::vector<Eigen::Vector3d>& shared) {
   }
 }
 
+bool PassedViews::hasPreferred(
+    const std::function<bool(const Eigen::Vector3d&)>& in_window,
+    const std::function<bool(const Eigen::Vector3d&)>& prefer) const {
+  for (const auto& [id, view] : views_) {
+    if (in_window(view)) continue;
+    if (!prefer || prefer(view)) return true;
+  }
+  return false;
+}
+
 std::vector<Eigen::Vector3d> PassedViews::wayBack(
     const FlownGraph& flown, const Eigen::Vector3d& here, double now_s,
     const std::function<bool(const Eigen::Vector3d&)>& in_window,
@@ -58,6 +68,14 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
   const auto wayTo = [&](const Eigen::Vector3d& view) {
     const std::size_t node = flown.nearest(view);
     return reach[node] + (flown.nodes()[node] - view).norm();
+  };
+  constexpr double kCoveredPenaltyM = 80.0;
+  constexpr double kDepthBias = 0.35;
+  constexpr double kSwitchMarginM = 35.0;
+  const Eigen::Vector3d start = flown.nodes().front();
+  const auto scoreOf = [&](const Eigen::Vector3d& view, double way) {
+    const double depth = (view - start).norm();
+    return way - kDepthBias * depth + (prefer && !prefer(view) ? kCoveredPenaltyM : 0.0);
   };
   // Time spent on the selector's goals is not time stalled on this one, and
   // where they took the drone is where its progress is judged from again.
@@ -74,28 +92,33 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
       target_.reset();
     }
   }
-  if (!target_) {
-    constexpr double kCoveredPenaltyM = 60.0;
-    constexpr double kDepthBias = 0.35;
-    const Eigen::Vector3d start = flown.nodes().front();
-    double best_score = std::numeric_limits<double>::infinity();
-    double best_way = std::numeric_limits<double>::infinity();
-    for (const auto& [id, view] : views_) {
-      if (in_window(view)) continue;
-      const double way = wayTo(view);
-      if (!std::isfinite(way)) continue;
-      const double depth = (view - start).norm();
-      const double score =
-          way - kDepthBias * depth + (prefer && !prefer(view) ? kCoveredPenaltyM : 0.0);
-      if (score < best_score) {
-        best_score = score;
-        best_way = way;
-        target_ = id;
-      }
+  std::optional<Key> best_id;
+  double best_score = std::numeric_limits<double>::infinity();
+  double best_way = std::numeric_limits<double>::infinity();
+  for (const auto& [id, view] : views_) {
+    if (in_window(view)) continue;
+    const double way = wayTo(view);
+    if (!std::isfinite(way)) continue;
+    const double score = scoreOf(view, way);
+    if (score < best_score) {
+      best_score = score;
+      best_way = way;
+      best_id = id;
     }
-    if (!target_) return {};
+  }
+  if (!target_) {
+    if (!best_id) return {};
+    target_ = best_id;
     target_way_m_ = best_way;
     target_since_s_ = now_s;
+  } else if (best_id && *best_id != *target_) {
+    const Eigen::Vector3d& cur_view = views_.at(*target_);
+    const double cur_score = scoreOf(cur_view, wayTo(cur_view));
+    if (best_score + kSwitchMarginM < cur_score) {
+      target_ = best_id;
+      target_way_m_ = best_way;
+      target_since_s_ = now_s;
+    }
   }
   const Eigen::Vector3d& view = views_.at(*target_);
   auto way = flown.route(here, view);

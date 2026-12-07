@@ -219,7 +219,20 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       refusal_ = "stopping_distance";
       return false;
     }
-    path.commit_length_m = std::min(length, commit);
+    double drone_arc = 0.0;
+    if (!stationary_terminal && !prefix.poses.empty()) {
+      double best_d2 = std::numeric_limits<double>::infinity();
+      double arc = 0.0;
+      for (size_t i = 0; i < prefix.poses.size(); ++i) {
+        if (i > 0) arc += (prefix.poses[i] - prefix.poses[i - 1]).head<3>().norm();
+        const double d2 = (prefix.poses[i] - in.pose).head<3>().squaredNorm();
+        if (d2 < best_d2) {
+          best_d2 = d2;
+          drone_arc = arc;
+        }
+      }
+    }
+    path.commit_length_m = std::min(length, drone_arc + commit);
     if (!stationary_terminal && !prefix.poses.empty())
       path.commit_length_m = std::max(path.commit_length_m, pathLength(prefix));
     if (path.prefix_length == 0)

@@ -193,4 +193,31 @@ TEST(PassedViews, WayBackPrefersDeeperFrontierOverStartShadow) {
   ASSERT_FALSE(way.empty());
   EXPECT_EQ(way.back(), deep_branch);
 }
+
+TEST(PassedViews, WayBackSwitchesToMuchCloserUncoveredBranch) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {130, 0, 1.5});
+  PassedViews passed;
+  const Vector3d far_covered(20, 10, 1.5), near_uncovered(135, 5, 1.5);
+  const auto prefer = [&](const Vector3d& p) { return p.x() > 100.0; };
+  passed.update({far_covered}, kNowhere, kNowhere);
+  const auto first = passed.wayBack(flown, {125, 0, 1.5}, 0.0, kNowhere, prefer);
+  ASSERT_FALSE(first.empty());
+  EXPECT_EQ(first.back(), far_covered);
+  // A much closer uncovered branch appears: switch instead of flying 105 m back.
+  passed.update({near_uncovered}, kNowhere, kNowhere);
+  const auto switched = passed.wayBack(flown, {128, 0, 1.5}, 2.0, kNowhere, prefer);
+  ASSERT_FALSE(switched.empty());
+  EXPECT_EQ(switched.back(), near_uncovered);
+}
+
+TEST(PassedViews, HasPreferredIgnoresViewsInsideWindow) {
+  PassedViews passed;
+  const Vector3d in_win(5, 2, 1.5), covered_out(40, 2, 1.5), uncovered_out(60, 2, 1.5);
+  const auto prefer = [&](const Vector3d& p) { return p.x() != 40.0; };
+  passed.update({in_win, covered_out}, kNowhere, kNowhere);
+  EXPECT_FALSE(passed.hasPreferred(windowAt({5, 0, 1.5}), prefer));
+  passed.update({uncovered_out}, kNowhere, kNowhere);
+  EXPECT_TRUE(passed.hasPreferred(windowAt({5, 0, 1.5}), prefer));
+}
 }  // namespace

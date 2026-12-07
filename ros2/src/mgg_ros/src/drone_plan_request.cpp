@@ -183,6 +183,8 @@ bool PlannerNode::answerDronePlanRequest(
   const auto snapshot = selector_driver_->frontierSnapshot();
   std::size_t open_views = 0;
   std::vector<Eigen::Vector3d> way_back;
+  bool prefer_uncovered_way_back = false;
+  bool way_back_uncovered = false;
   if (active && refreshDroneFlown()) {
     const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
     std::vector<Eigen::Vector3d> offered;
@@ -213,7 +215,11 @@ bool PlannerNode::answerDronePlanRequest(
       }
       drone_passed_.offerShared(shared);
     }
-    if (!answer.goal) {
+    const auto uncovered = [&](const Eigen::Vector3d& p) { return !ground_covered(p); };
+    const bool goal_peer_seen = answer.goal && peer_seen(answer.goal->state.head<3>());
+    prefer_uncovered_way_back =
+        goal_peer_seen && drone_passed_.hasPreferred(in_window, uncovered);
+    if (!answer.goal || prefer_uncovered_way_back) {
       mgg::FlownGraph route_graph = drone_flown_;
       if (aerial_home_height_m_ > 0) {
         for (std::size_t i = 1; i < all_ground_trails.size(); ++i) {
@@ -226,16 +232,21 @@ bool PlannerNode::answerDronePlanRequest(
           if (!lifted_trail.empty()) route_graph.addTrail(lifted_trail);
         }
       }
-      for (const auto& point : drone_passed_.wayBack(
-               route_graph, deployment_from_navigation * current_state_.head<3>(),
-               stamp.seconds(), in_window,
-               [&](const Eigen::Vector3d& p) { return !ground_covered(p); }))
+      const auto dep_way = drone_passed_.wayBack(
+          route_graph, deployment_from_navigation * current_state_.head<3>(),
+          stamp.seconds(), in_window, uncovered);
+      if (!dep_way.empty()) way_back_uncovered = uncovered(dep_way.back());
+      for (const auto& point : dep_way)
         way_back.push_back(navigation_from_deployment * point);
     }
   }
-  if (answer.goal) {
+  bool used_viewpoint = false;
+  if (answer.goal &&
+      !(prefer_uncovered_way_back && way_back_uncovered && coverage_mode &&
+        way_back.size() >= 2 && map_->getStatus())) {
     best_path_ = {current_state_, answer.goal->state};
     response->goal_id = answer.goal_id;
+    used_viewpoint = true;
   } else if (coverage_mode && way_back.size() >= 2 && map_->getStatus()) {
     // From the drone, not from the trail's node nearest it (it is within a
     // step of it). The whole way, the viewpoint its end: guidance whose
@@ -260,6 +271,11 @@ bool PlannerNode::answerDronePlanRequest(
           return points;
         }())) {
       best_path_.clear();
+      if (answer.goal) {
+        best_path_ = {current_state_, answer.goal->state};
+        response->goal_id = answer.goal_id;
+        used_viewpoint = true;
+      }
     } else {
       response->goal_id = selector_driver_->allocateGoalId();
     }
@@ -305,7 +321,7 @@ bool PlannerNode::answerDronePlanRequest(
   {
     // What the drone was sent to, and why.
     nlohmann::json payload = {
-        {"source", answer.goal ? "viewpoint" : best_path_.empty() ? "none" :
+        {"source", used_viewpoint ? "viewpoint" : best_path_.empty() ? "none" :
             !coverage_mode ? "roadmap" :
             drone_passed_.targetShared() ? "shared_frontier" : "passed_view"},
         {"selector", {mgg::statusName(answer.report.status), answer.report.reason}},
@@ -317,10 +333,10 @@ bool PlannerNode::answerDronePlanRequest(
         {"answer_ms", std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count()}};
     if (!best_path_.empty()) {
-      const Eigen::Vector3d goal = !answer.goal && coverage_mode
+      const Eigen::Vector3d goal = !used_viewpoint && coverage_mode
           ? way_back.back() : Eigen::Vector3d(best_path_.back().head<3>());
       payload["goal"] = {goal.x(), goal.y(), goal.z()};
-      if (answer.goal) payload["gain"] = answer.goal->gain;
+      if (used_viewpoint) payload["gain"] = answer.goal->gain;
     }
     RCLCPP_INFO(get_logger(), "%s", explorationEventLine("drone_goal",
         robotIdFromNamespace(get_namespace(), get_name()), payload, stamp.seconds()).c_str());
