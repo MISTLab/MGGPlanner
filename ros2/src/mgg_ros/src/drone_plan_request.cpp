@@ -187,19 +187,10 @@ bool PlannerNode::answerDronePlanRequest(
   bool way_back_uncovered = false;
   if (active && refreshDroneFlown()) {
     const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
-    constexpr int kMinPassedViewGain = 150;
     std::vector<Eigen::Vector3d> offered;
-    for (const auto& view : snapshot.viewpoints) {
-      if (view.gain < kMinPassedViewGain || !open(view.state.head<3>())) continue;
-      const Eigen::Vector3d dep = deployment_from_navigation * view.state.head<3>();
-      const bool beside_flown = std::any_of(
-          drone_flown_.nodes().begin(), drone_flown_.nodes().end(),
-          [&](const Eigen::Vector3d& node) {
-            return std::abs(node.z() - dep.z()) < 3.0 &&
-                   (node.head<2>() - dep.head<2>()).norm() < kDroneFrontierSeenM;
-          });
-      if (!beside_flown) offered.push_back(dep);
-    }
+    for (const auto& view : snapshot.viewpoints)
+      if (open(view.state.head<3>()))
+        offered.push_back(deployment_from_navigation * view.state.head<3>());
     open_views = offered.size();
     const auto in_window = [&](const Eigen::Vector3d& position) {
       return snapshot.window.contains(navigation_from_deployment * position);
