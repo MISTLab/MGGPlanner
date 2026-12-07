@@ -149,4 +149,22 @@ TEST(PassedViews, ASharedPlaceItStalledOnTheWayToIsNotOfferedAgain) {
   passed.offerShared({frontier, Vector3d(20, 14, 1.5)});
   EXPECT_EQ(passed.size(), 1u);
 }
+
+TEST(PassedViews, WayBackPrefersUncoveredViewsAndFallsBackToCoveredOnes) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {60, 0, 1.5});
+  PassedViews passed;
+  const Vector3d near_covered(52, 10, 1.5), far_uncovered(10, 10, 1.5);
+  passed.update({near_covered, far_uncovered}, kNowhere, kNowhere);
+  const auto prefer = [&](const Vector3d& p) { return p.x() < 30.0; };
+  // Prefers the uncovered view even though near_covered is closer.
+  const auto first = passed.wayBack(flown, {55, 0, 1.5}, 0.0, kNowhere, prefer);
+  ASSERT_FALSE(first.empty());
+  EXPECT_EQ(first.back(), far_uncovered);
+  // When only covered views remain, falls back to near_covered rather than empty.
+  passed.update({}, kNowhere, [&](const Vector3d& p) { return p.x() < 30.0; });
+  const auto fallback = passed.wayBack(flown, {55, 0, 1.5}, 1.0, kNowhere, prefer);
+  ASSERT_FALSE(fallback.empty());
+  EXPECT_EQ(fallback.back(), near_covered);
+}
 }  // namespace

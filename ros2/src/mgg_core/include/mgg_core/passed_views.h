@@ -35,10 +35,13 @@ class PassedViews {
               const std::function<bool(const Eigen::Vector3d&)>& covered);
   /// The shortest way along `flown` from `here` to a remembered viewpoint
   /// that `in_window` does not hold, the viewpoint last; empty without one.
-  /// The target is kept until it is forgotten.
+  /// When `prefer` is given, viewpoints satisfying it are chosen before
+  /// others (falling back to any remaining viewpoint rather than returning
+  /// empty). The target is kept until it is forgotten.
   std::vector<Eigen::Vector3d> wayBack(
       const FlownGraph& flown, const Eigen::Vector3d& here, double now_s,
-      const std::function<bool(const Eigen::Vector3d&)>& in_window);
+      const std::function<bool(const Eigen::Vector3d&)>& in_window,
+      const std::function<bool(const Eigen::Vector3d&)>& prefer = {});
   /// With nothing remembered: places others shared (the ground robots'
   /// frontiers, at the drone's flight height), remembered as passed views
   /// but for one already forgotten as stalled on the way to it.

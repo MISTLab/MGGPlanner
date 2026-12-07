@@ -18,6 +18,10 @@ class FlownGraph {
   static constexpr double kGapM = 3.0;
 
   void add(const Eigen::Vector3d& position);
+  /// Append an external trail (e.g. a lifted ground robot's trail) without
+  /// joining across separate trails, bridging nodes within `bridge_m` in 3D
+  /// onto pre-existing nodes of this graph.
+  void addTrail(const std::vector<Eigen::Vector3d>& trail, double bridge_m = 2.5);
   void clear();
   bool empty() const { return nodes_.empty(); }
   const std::vector<Eigen::Vector3d>& nodes() const { return nodes_; }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <utility>
 
@@ -45,6 +46,48 @@ void FlownGraph::add(const Eigen::Vector3d& position) {
     links_[next].push_back(at_);
   }
   at_ = next;
+}
+
+void FlownGraph::addTrail(const std::vector<Eigen::Vector3d>& trail, double bridge_m) {
+  const std::size_t existing = nodes_.size();
+  const auto link = [&](std::size_t a, std::size_t b) {
+    if (a == b) return;
+    if (std::find(links_[a].begin(), links_[a].end(), b) == links_[a].end()) {
+      links_[a].push_back(b);
+      links_[b].push_back(a);
+    }
+  };
+  std::optional<std::size_t> prev;
+  for (const auto& position : trail) {
+    if (!position.allFinite()) {
+      prev.reset();
+      continue;
+    }
+    std::size_t next = 0;
+    if (nodes_.empty()) {
+      nodes_.push_back(position);
+      links_.emplace_back();
+      next = 0;
+    } else {
+      next = nearest(position);
+      if ((nodes_[next] - position).norm() >= kStepM) {
+        next = nodes_.size();
+        nodes_.push_back(position);
+        links_.emplace_back();
+      }
+    }
+    if (prev && (nodes_[*prev] - nodes_[next]).norm() <= kGapM) link(*prev, next);
+    if (existing > 0 && bridge_m > 0.0) {
+      std::size_t best = 0;
+      double best_sq = std::numeric_limits<double>::infinity();
+      for (std::size_t i = 0; i < existing; ++i) {
+        const double sq = (nodes_[i] - nodes_[next]).squaredNorm();
+        if (sq < best_sq) best = i, best_sq = sq;
+      }
+      if (best_sq <= bridge_m * bridge_m) link(best, next);
+    }
+    prev = next;
+  }
 }
 
 std::vector<int> FlownGraph::search(std::size_t from, std::vector<double>& cost) const {

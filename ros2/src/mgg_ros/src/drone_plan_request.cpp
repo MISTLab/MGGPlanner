@@ -157,20 +157,29 @@ bool PlannerNode::answerDronePlanRequest(
       if ((point - position.head<2>()).norm() < kDroneVisitedM) return false;
     return true;
   };
-  const auto ground_trails = std::make_shared<std::vector<Eigen::Vector2d>>(peerPoints(true));
-  const auto peer_seen = [ground_trails, deployment_from_navigation](const Eigen::Vector3d& nav_pos) {
-    const Eigen::Vector2d dep = (deployment_from_navigation * nav_pos).head<2>();
-    for (const auto& point : *ground_trails)
-      if ((point - dep).norm() < kViewRangeM) return true;
+  const auto all_ground_trails = groundTrails();
+  auto ground_points_3d = std::make_shared<std::vector<Eigen::Vector3d>>();
+  for (std::size_t i = 1; i < all_ground_trails.size(); ++i)
+    for (const auto& pt : all_ground_trails[i]) ground_points_3d->push_back(pt);
+  const auto ground_covered = [ground_points_3d](const Eigen::Vector3d& dep_pos) {
+    for (const auto& pt : *ground_points_3d) {
+      if ((pt.head<2>() - dep_pos.head<2>()).norm() >= kViewRangeM) continue;
+      if (!std::isfinite(pt.z()) || std::abs(pt.z() - dep_pos.z()) < 2.5) return true;
+    }
     return false;
+  };
+  const auto peer_seen = [ground_covered, deployment_from_navigation](
+                             const Eigen::Vector3d& nav_pos) {
+    return ground_covered(deployment_from_navigation * nav_pos);
   };
   selector_driver_->setOpen(open);
   selector_driver_->setPeerSeen(peer_seen);
   const auto answer = selector_driver_->answer(current_state_,
       {request->session_id, request->request_id, request->continuation}, stamp);
   // The open viewpoints the window leaves behind are remembered. With
-  // nothing open in its window, the drone flies back along its own trail to
-  // the nearest of them, dropping views over ground already driven by peers.
+  // nothing open in its window, the drone flies back along its own trail
+  // (or lifted ground-peer trails) to the nearest uncovered viewpoint or
+  // shared peer frontier, falling back to any remaining passed view.
   const auto snapshot = selector_driver_->frontierSnapshot();
   std::size_t open_views = 0;
   std::vector<Eigen::Vector3d> way_back;
@@ -184,24 +193,17 @@ bool PlannerNode::answerDronePlanRequest(
     const auto in_window = [&](const Eigen::Vector3d& position) {
       return snapshot.window.contains(navigation_from_deployment * position);
     };
-    const auto ground_covered = [&](const Eigen::Vector3d& dep_pos) {
-      for (const auto& point : *ground_trails)
-        if ((point - dep_pos.head<2>()).norm() < kViewRangeM) return true;
-      return false;
-    };
     drone_passed_.update(offered, [&](const Eigen::Vector3d& position) {
       const Eigen::Vector3d placed = navigation_from_deployment * position;
       return snapshot.window.contains(placed) &&
           std::none_of(snapshot.pending_regions.begin(), snapshot.pending_regions.end(),
               [&](const auto& region) { return region.contains(placed); });
     }, [&](const Eigen::Vector3d& position) {
-      return !open(navigation_from_deployment * position) ||
-             (!in_window(position) && ground_covered(position));
+      return !open(navigation_from_deployment * position);
     });
     // Offer open frontiers shared by ground robots (not already covered by
     // ground or drone trails) whenever the selector has no local viewpoint,
-    // so the drone can jump ahead of the fleet rather than hovering or
-    // re-clearing old ground-mapped corridors.
+    // and route over drone_flown_ unioned with lifted ground-peer trails.
     if (!answer.goal && aerial_home_height_m_ > 0) {
       std::vector<Eigen::Vector3d> shared;
       for (const auto& frontier : peerFrontiers()) {
@@ -211,10 +213,25 @@ bool PlannerNode::answerDronePlanRequest(
       }
       drone_passed_.offerShared(shared);
     }
-    if (!answer.goal)
-      for (const auto& point : drone_passed_.wayBack(drone_flown_,
-               deployment_from_navigation * current_state_.head<3>(), stamp.seconds(), in_window))
+    if (!answer.goal) {
+      mgg::FlownGraph route_graph = drone_flown_;
+      if (aerial_home_height_m_ > 0) {
+        for (std::size_t i = 1; i < all_ground_trails.size(); ++i) {
+          std::vector<Eigen::Vector3d> lifted_trail;
+          lifted_trail.reserve(all_ground_trails[i].size());
+          for (const auto& pt : all_ground_trails[i]) {
+            if (!std::isfinite(pt.z())) continue;
+            lifted_trail.emplace_back(pt.x(), pt.y(), pt.z() + aerial_home_height_m_);
+          }
+          if (!lifted_trail.empty()) route_graph.addTrail(lifted_trail);
+        }
+      }
+      for (const auto& point : drone_passed_.wayBack(
+               route_graph, deployment_from_navigation * current_state_.head<3>(),
+               stamp.seconds(), in_window,
+               [&](const Eigen::Vector3d& p) { return !ground_covered(p); }))
         way_back.push_back(navigation_from_deployment * point);
+    }
   }
   if (answer.goal) {
     best_path_ = {current_state_, answer.goal->state};

@@ -51,7 +51,8 @@ void PassedViews::offerShared(const std::vector<Eigen::Vector3d>& shared) {
 
 std::vector<Eigen::Vector3d> PassedViews::wayBack(
     const FlownGraph& flown, const Eigen::Vector3d& here, double now_s,
-    const std::function<bool(const Eigen::Vector3d&)>& in_window) {
+    const std::function<bool(const Eigen::Vector3d&)>& in_window,
+    const std::function<bool(const Eigen::Vector3d&)>& prefer) {
   if (flown.empty()) return {};
   const auto reach = flown.distances(here);
   const auto wayTo = [&](const Eigen::Vector3d& view) {
@@ -74,14 +75,28 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
     }
   }
   if (!target_) {
-    double nearest = std::numeric_limits<double>::infinity();
+    double nearest_pref = std::numeric_limits<double>::infinity();
+    std::optional<Key> best_pref;
+    double nearest_any = std::numeric_limits<double>::infinity();
+    std::optional<Key> best_any;
     for (const auto& [id, view] : views_) {
       if (in_window(view)) continue;
       const double way = wayTo(view);
-      if (way < nearest) nearest = way, target_ = id;
+      if (!std::isfinite(way)) continue;
+      if (prefer && prefer(view)) {
+        if (way < nearest_pref) nearest_pref = way, best_pref = id;
+      }
+      if (way < nearest_any) nearest_any = way, best_any = id;
     }
-    if (!target_) return {};
-    target_way_m_ = nearest;
+    if (best_pref) {
+      target_ = best_pref;
+      target_way_m_ = nearest_pref;
+    } else if (best_any) {
+      target_ = best_any;
+      target_way_m_ = nearest_any;
+    } else {
+      return {};
+    }
     target_since_s_ = now_s;
   }
   const Eigen::Vector3d& view = views_.at(*target_);

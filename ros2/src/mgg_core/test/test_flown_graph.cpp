@@ -67,4 +67,21 @@ TEST(FlownGraph, AJumpIsNotAFlownLink) {
   const auto reach = trail.distances({55, 0, 1.5});
   EXPECT_FALSE(std::isfinite(reach[trail.nearest({0, 0, 1.5})]));
 }
+
+TEST(FlownGraph, AddTrailBridgesSameLevelCorridorAndKeepsDifferentLevelsApart) {
+  FlownGraph graph;
+  fly(graph, {0, 0, 1.5}, {10, 0, 1.5});
+  // Peer trail on same level overlapping at x = 8..10 and extending to x = 40.
+  std::vector<Eigen::Vector3d> same_level;
+  for (double x = 8; x <= 40; x += 2.0) same_level.emplace_back(x, 0.5, 1.5);
+  graph.addTrail(same_level);
+  const auto route_same = graph.route({0, 0, 1.5}, {40, 0.5, 1.5});
+  ASSERT_FALSE(route_same.empty());
+  EXPECT_LT(length(route_same), 45.0);
+  // Peer trail 5 m below (different level): must not bridge vertically.
+  std::vector<Eigen::Vector3d> lower_level;
+  for (double x = 0; x <= 20; x += 2.0) lower_level.emplace_back(x, 0, -3.5);
+  graph.addTrail(lower_level);
+  EXPECT_TRUE(graph.route({0, 0, 1.5}, {20, 0, -3.5}).empty());
+}
 }  // namespace
