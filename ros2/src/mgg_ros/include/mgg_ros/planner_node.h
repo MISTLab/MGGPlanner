@@ -295,6 +295,8 @@ class PlannerNode : public rclcpp::Node {
   /// The other robots' trails in the deployment frame. Driven: the ground
   /// robots', ground a robot can route over. Otherwise the drone's.
   std::vector<Eigen::Vector2d> peerPoints(bool driven) const;
+  /// Peer trail points with optional Z height (NaN when not sent), same deployment.
+  std::vector<Eigen::Vector3d> peerPoints3D(bool driven) const;
   /// Where each peer is, its heading point and the line between (a point
   /// every kVisitedStepM, to a heading point within kFrontierReachM).
   std::vector<Eigen::Vector2d> peerLive() const;
@@ -354,7 +356,7 @@ class PlannerNode : public rclcpp::Node {
   std::vector<Eigen::Vector3d> coverage_spent_;
   static constexpr double kSpentM = 4.0;
   static constexpr std::size_t kSpentSent = 64;
-  std::vector<Eigen::Vector2d> peerSpent() const;
+  std::vector<Eigen::Vector3d> peerSpent() const;
   std::map<mgg::CoverageCellId, mgg::ClusterId> coverage_cluster_ids_;
   mgg::ClusterId next_coverage_cluster_id_ = 1;
   std::uint64_t coverage_tour_revision_ = 0;

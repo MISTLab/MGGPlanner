@@ -2244,4 +2244,24 @@ TEST_F(PlannerCoverageSkeleton, HeadingAwarePartitioningLetsFollowerTakePassedBr
   ASSERT_TRUE(target);
   EXPECT_NEAR((target->position - branch_a).head<2>().norm(), 0, .5);
 }
+
+TEST_F(PlannerCoverageSkeleton, DroneFrontiersIgnoredAndDifferentLevelTrailsDoNotSuppress) {
+  SkeletonRig rig;
+  atJunction(rig, 2);
+  // A drone peer (robot_type 3) shares an aerial frontier and has a trail/spent
+  // 5 m below (z = -5.0 vs frontier z = 0.0): ground robot must ignore the drone's
+  // frontier AND must not suppress its own z = 0.0 frontier kUp = (10, 8, 0).
+  auto drone = CoverageSkeletonTestPeer::peer(*rig.node, 6, 3, {{10, 8}}, {{10, 8}});
+  drone["sequence"] = drone["sequence"].get<std::uint64_t>() + 1000;
+  drone["trail_z"] = nlohmann::json::parse("[-5.0]");
+  drone["spent"] = nlohmann::json::parse("[[10.0, 8.0, -5.0]]");
+  drone["frontiers"] = nlohmann::json::parse("[[300.0, -50.0, -3.5]]");
+  CoverageSkeletonTestPeer::hear(*rig.node, drone);
+  std::vector<geometry_msgs::msg::Point> route;
+  const auto target = CoverageSkeletonTestPeer::target(*rig.node, route);
+  ASSERT_TRUE(target);
+  // Should take its own nearer frontier kUp = (10, 8), not the drone's (300, -50)
+  // and not suppressed by the z = -5.0 trail/spent spot.
+  EXPECT_NEAR((target->position - kUp).head<2>().norm(), 0, .5);
+}
 }  // namespace mgg_ros

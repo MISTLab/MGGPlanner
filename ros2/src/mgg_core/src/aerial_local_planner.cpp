@@ -286,85 +286,108 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
 
   // A* over a grid anchored on the root, two voxels in XY and one voxel in Z
   // so low-roof openings (e.g. 1.64 m slots) are never straddled vertically.
-  const double step_xy = 2 * map_.getResolution();
-  const double step_z = map_.getResolution();
-  const Eigen::Vector3d step_vec(step_xy, step_xy, step_z);
-  const bool straight_covered = step_xy < body_.minCoeff();
+  // If that fails to step off root (e.g. narrow/angled slot), retry with a
+  // fine one-voxel XY grid in a local ±4 x ±4 x ±2 m escape box.
+  const double res = map_.getResolution();
   const Eigen::Vector3d origin = root.head<3>();
-  Eigen::Array3i low, size;
-  for (int a = 0; a < 3; ++a) {
-    low[a] = -static_cast<int>(std::floor((origin[a] - room.min()[a]) / step_vec[a]));
-    size[a] =
-        std::max(1, static_cast<int>(std::floor((room.max()[a] - origin[a]) / step_vec[a])) -
-                        low[a] + 1);
-  }
-  if (!inside(room, origin)) low.setZero(), size.setOnes();
-  const auto cells = static_cast<size_t>(size.prod());
-  const auto index = [&](const Eigen::Array3i& c) {
-    const Eigen::Array3i u = c - low;
-    return static_cast<size_t>((u.z() * size.y() + u.y()) * size.x() + u.x());
-  };
-  const auto centre = [&](const Eigen::Array3i& c) -> Eigen::Vector3d {
-    return origin + c.cast<double>().matrix().cwiseProduct(step_vec);
-  };
-  const auto cellOf = [&](size_t i) -> Eigen::Array3i {
-    const int x = static_cast<int>(i % size.x());
-    const int y = static_cast<int>((i / size.x()) % size.y());
-    const int z = static_cast<int>(i / (size.x() * size.y()));
-    return Eigen::Array3i(x, y, z) + low;
-  };
-  constexpr std::uint8_t kUnchecked = 0, kClear = 1, kBlocked = 2;
-  std::vector<std::uint8_t> state(cells, kUnchecked);
-  std::vector<float> cost(cells, std::numeric_limits<float>::infinity());
-  std::vector<std::int32_t> parent(cells, -1);
-  using Entry = std::pair<float, size_t>;
-  std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
-  const Eigen::Array3i root_cell = Eigen::Array3i::Zero();
-  const size_t root_index = index(root_cell);
-  cost[root_index] = 0;
-  state[root_index] = kClear;
-  open.push({static_cast<float>((origin - *aim).norm()), root_index});
-  size_t best = root_index;
-  double best_distance = (origin - *aim).norm();
-  bool complete = true;
-  for (size_t expanded = 0; !open.empty(); ++expanded) {
-    if ((expanded & 255) == 0 && Clock::now() >= deadline) {
-      complete = false;
-      break;
+  const auto runSearch = [&](double step_xy, double step_z,
+                             const Eigen::AlignedBox3d& search_room,
+                             std::vector<Eigen::Vector3d>& raw_out,
+                             bool& complete_out) {
+    raw_out.clear();
+    const Eigen::Vector3d step_vec(step_xy, step_xy, step_z);
+    const bool straight_covered = step_xy < body_.minCoeff();
+    Eigen::Array3i low, size;
+    for (int a = 0; a < 3; ++a) {
+      low[a] = -static_cast<int>(std::floor((origin[a] - search_room.min()[a]) / step_vec[a]));
+      size[a] =
+          std::max(1, static_cast<int>(std::floor((search_room.max()[a] - origin[a]) / step_vec[a])) -
+                          low[a] + 1);
     }
-    const auto [f, i] = open.top();
-    open.pop();
-    const Eigen::Array3i c = cellOf(i);
-    const double distance = (centre(c) - *aim).norm();
-    if (f > cost[i] + distance + 1e-4) continue;  // stale entry
-    if (distance < best_distance - 1e-9) best = i, best_distance = distance;
-    if (distance <= step_xy / 2) break;
-    for (int dz = -1; dz <= 1; ++dz)
-      for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-          if (!dx && !dy && !dz) continue;
-          const Eigen::Array3i n = c + Eigen::Array3i(dx, dy, dz);
-          if (((n - low) < 0).any() || ((n - low) >= size).any()) continue;
-          const size_t j = index(n);
-          if (state[j] == kUnchecked)
-            state[j] = bodyClear(centre(n), first) ? kClear : kBlocked;
-          if (state[j] == kBlocked) continue;
-          // A diagonal step sweeps the body past both cells' boxes (a wall's
-          // corner); a straight one shorter than the body stays inside them.
-          if ((std::abs(dx) + std::abs(dy) + std::abs(dz) > 1 || !straight_covered) &&
-              !sweepClear(centre(c), centre(n), first)) continue;
-          const double edge_len = std::sqrt(
-              double(dx * dx) * step_xy * step_xy +
-              double(dy * dy) * step_xy * step_xy +
-              double(dz * dz) * step_z * step_z);
-          const float g = cost[i] + static_cast<float>(edge_len);
-          if (g >= cost[j]) continue;
-          cost[j] = g;
-          parent[j] = static_cast<std::int32_t>(i);
-          open.push({g + static_cast<float>((centre(n) - *aim).norm()), j});
-        }
+    if (!inside(search_room, origin)) low.setZero(), size.setOnes();
+    const auto cells = static_cast<size_t>(size.prod());
+    const auto index = [&](const Eigen::Array3i& c) {
+      const Eigen::Array3i u = c - low;
+      return static_cast<size_t>((u.z() * size.y() + u.y()) * size.x() + u.x());
+    };
+    const auto centre = [&](const Eigen::Array3i& c) -> Eigen::Vector3d {
+      return origin + c.cast<double>().matrix().cwiseProduct(step_vec);
+    };
+    const auto cellOf = [&](size_t i) -> Eigen::Array3i {
+      const int x = static_cast<int>(i % size.x());
+      const int y = static_cast<int>((i / size.x()) % size.y());
+      const int z = static_cast<int>(i / (size.x() * size.y()));
+      return Eigen::Array3i(x, y, z) + low;
+    };
+    constexpr std::uint8_t kUnchecked = 0, kClear = 1, kBlocked = 2;
+    std::vector<std::uint8_t> state(cells, kUnchecked);
+    std::vector<float> cost(cells, std::numeric_limits<float>::infinity());
+    std::vector<std::int32_t> parent(cells, -1);
+    using Entry = std::pair<float, size_t>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
+    const Eigen::Array3i root_cell = Eigen::Array3i::Zero();
+    const size_t root_index = index(root_cell);
+    cost[root_index] = 0;
+    state[root_index] = kClear;
+    open.push({static_cast<float>((origin - *aim).norm()), root_index});
+    size_t best = root_index;
+    double best_distance = (origin - *aim).norm();
+    complete_out = true;
+    for (size_t expanded = 0; !open.empty(); ++expanded) {
+      if ((expanded & 255) == 0 && Clock::now() >= deadline) {
+        complete_out = false;
+        break;
+      }
+      const auto [f, i] = open.top();
+      open.pop();
+      const Eigen::Array3i c = cellOf(i);
+      const double distance = (centre(c) - *aim).norm();
+      if (f > cost[i] + distance + 1e-4) continue;  // stale entry
+      if (distance < best_distance - 1e-9) best = i, best_distance = distance;
+      if (distance <= step_xy / 2) break;
+      for (int dz = -1; dz <= 1; ++dz)
+        for (int dy = -1; dy <= 1; ++dy)
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (!dx && !dy && !dz) continue;
+            const Eigen::Array3i n = c + Eigen::Array3i(dx, dy, dz);
+            if (((n - low) < 0).any() || ((n - low) >= size).any()) continue;
+            const size_t j = index(n);
+            if (state[j] == kUnchecked)
+              state[j] = bodyClear(centre(n), first) ? kClear : kBlocked;
+            if (state[j] == kBlocked) continue;
+            // A diagonal step sweeps the body past both cells' boxes (a wall's
+            // corner); a straight one shorter than the body stays inside them.
+            if ((std::abs(dx) + std::abs(dy) + std::abs(dz) > 1 || !straight_covered) &&
+                !sweepClear(centre(c), centre(n), first)) continue;
+            const double edge_len = std::sqrt(
+                double(dx * dx) * step_xy * step_xy +
+                double(dy * dy) * step_xy * step_xy +
+                double(dz * dz) * step_z * step_z);
+            const float g = cost[i] + static_cast<float>(edge_len);
+            if (g >= cost[j]) continue;
+            cost[j] = g;
+            parent[j] = static_cast<std::int32_t>(i);
+            open.push({g + static_cast<float>((centre(n) - *aim).norm()), j});
+          }
+    }
+    if (best != root_index) {
+      for (auto i = static_cast<std::int32_t>(best); i >= 0; i = parent[i])
+        raw_out.push_back(centre(cellOf(static_cast<size_t>(i))));
+      std::reverse(raw_out.begin(), raw_out.end());
+    }
+  };
+  std::vector<Eigen::Vector3d> raw;
+  bool complete = true;
+  runSearch(2 * res, res, room, raw, complete);
+  if (raw.empty() && Clock::now() < deadline) {
+    const Eigen::Vector3d half(4.0, 4.0, 2.0);
+    const Eigen::AlignedBox3d escape_room(room.min().cwiseMax(origin - half),
+                                          room.max().cwiseMin(origin + half));
+    bool fine_complete = true;
+    runSearch(res, res, escape_room, raw, fine_complete);
+    complete = complete && fine_complete;
   }
-  if (best == root_index && !prefix.poses.empty() && in.target &&
+  if (raw.empty() && !prefix.poses.empty() && in.target &&
       (root.head<3>() - *in.target).norm() <= in.goal_tolerance_m + 1e-9) {
     // The commitment already ends at the goal: it is the whole path.
     auto end = identity;
@@ -373,17 +396,13 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     end.reaches_goal = true;
     if (publish(splicePath(prefix, end))) return result;
   }
-  if (best == root_index) {
+  if (raw.empty()) {
     result.status = LocalStatus::kBlocked;
     result.reason = complete ? "no certified local route"
                              : "local search budget exhausted";
     result.checks_complete = complete;
     return result;
   }
-  std::vector<Eigen::Vector3d> raw;
-  for (auto i = static_cast<std::int32_t>(best); i >= 0; i = parent[i])
-    raw.push_back(centre(cellOf(static_cast<size_t>(i))));
-  std::reverse(raw.begin(), raw.end());
   // The exact target, when its cell was reached and it is clear to it.
   if (aim == in.target && (raw.back() - *aim).norm() > 1e-9 &&
       sweepClear(raw.back(), *aim, first))

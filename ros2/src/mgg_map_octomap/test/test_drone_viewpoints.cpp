@@ -330,21 +330,21 @@ TEST(DroneViewpoints, HomeDwellDoesNotApplyExplorationBandOrInventUnknownClearan
 TEST(DroneViewpoints, TransitViewpointsFallbackOpensNarrowLowSlot) {
   RollingVoxelMap map(viewpointWindow());
   const Eigen::Vector3d robot(0.5, 0.5, 1.0);
-  // Narrow slot: y in [-0.7, +0.7] (1.4 m wide), roof at z = 1.64 m, floor at z = 0.0 m.
+  // Narrow slot: inner clear width ~1.6 m (walls at y = +-0.85), roof at z = 1.65 m.
   std::vector<Eigen::Vector3d> hits;
   for (double x = -1.0; x <= 4.0; x += 0.2) {
-    for (double y = -0.6; y <= 0.6; y += 0.2) {
+    for (double y = -0.7; y <= 0.7; y += 0.2) {
       hits.emplace_back(x, y, 0.05);
       hits.emplace_back(x, y, 1.65);
     }
     for (double z = 0.1; z <= 1.6; z += 0.2) {
-      hits.emplace_back(x, -0.75, z);
-      hits.emplace_back(x, 0.75, z);
+      hits.emplace_back(x, -0.85, z);
+      hits.emplace_back(x, 0.85, z);
     }
   }
-  map.insertScan(hits, {0.5, 0.0, 1.0}, robot);
-  map.insertScan(hits, {2.0, 0.0, 1.0}, robot);
-  const auto c = clusterAt({3.5, 0.0, 1.0});
+  map.insertScan(hits, {0.5, 0.0, 1.15}, robot);
+  map.insertScan(hits, {2.0, 0.0, 1.15}, robot);
+  const auto c = clusterAt({3.5, 0.0, 1.15});
   auto strict = params();
   strict.allow_transit_viewpoints = false;
   EXPECT_TRUE(droneViewpoints(map, c, strict, {}, {}).empty());

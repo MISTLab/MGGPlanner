@@ -2026,3 +2026,22 @@ TEST(LocalPlanningCoreAerial, LeavesAWallItsBodyTouchesAndGoesNoNearerToIt) {
   const auto into = core.plan(soon());
   EXPECT_FALSE(into.path);
 }
+
+TEST(LocalPlanningCoreAerial, FineGridEscapeFallbackLeavesNarrowSlot) {
+  // Narrow slot (~1.3 m wide) with low roof (1.65 m): a 0.2 m fine-grid
+  // escape fallback finds a certified path when a coarse 0.4 m step straddles.
+  DroneTunnel tunnel;
+  tunnel.scene.solids.clear();
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, -10, -0.1), Eigen::Vector3d(10, 10, 0.05)});
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, -10, 1.65), Eigen::Vector3d(10, 10, 1.9)});
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, -10, 0.0), Eigen::Vector3d(10, -0.68, 1.7)});
+  tunnel.scene.solids.push_back({Eigen::Vector3d(-10, 0.68, 0.0), Eigen::Vector3d(10, 10, 1.7)});
+  LocalPlanningCore core(droneParams());
+  const StateVec pose(0, 0.05, 1.2, 0);
+  core.onOdometry(pose);
+  for (int i = 0; i < 3; ++i) core.onScan(tunnel.scan(pose), pose);
+  ASSERT_TRUE(core.setMode(follow("s", "r", Eigen::Vector3d(4.0, 0.0, 1.2))).accepted);
+  const auto out = core.plan(soon());
+  ASSERT_TRUE(out.path) << out.reason;
+  EXPECT_GT(out.path->poses.back().x(), 1.5);
+}
