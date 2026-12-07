@@ -885,5 +885,23 @@ TEST(DroneSelector, PeerSeenSoftPenaltyPrefersUncoveredSide) {
   EXPECT_NE(shifted.goal->state.x() > 0, initially_east);
 }
 
+TEST(DroneSelector, StalledCommitmentRetiresAfterTimeout) {
+  RollingVoxelMap map(selectorWindow());
+  observe(map, Room{});
+  DroneSelector selector(selectorParams());
+  TestClock clock;
+  settle(selector, map, kStart, clock);
+  const auto first = selector.answer(map, kStart, false, clock.advance(.1));
+  ASSERT_TRUE(first.goal);
+  // Seed progress clock, then sit stationary for 16 s (>= 15 s stall timeout).
+  const auto held = selector.answer(map, kStart, false, clock.advance(1.0));
+  ASSERT_TRUE(held.goal);
+  EXPECT_EQ(held.goal_id, first.goal_id);
+  const auto retired = selector.answer(map, kStart, false, clock.advance(16.0));
+  ASSERT_TRUE(retired.goal);
+  EXPECT_GT(retired.goal_id, first.goal_id);
+  EXPECT_GT((retired.goal->state.head<3>() - first.goal->state.head<3>()).norm(), 1.4);
+}
+
 }  // namespace
 }  // namespace mgg

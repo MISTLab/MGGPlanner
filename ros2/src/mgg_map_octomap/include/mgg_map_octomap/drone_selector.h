@@ -202,6 +202,10 @@ class DroneSelector {
   // round each that is offered no more.
   std::vector<Eigen::Vector3d> unreached_;
   static constexpr double kUnreachedRadiusM = 1.5;
+  static constexpr double kCommitStalledS = 15.0;
+  static constexpr double kCommitProgressM = 0.5;
+  double commit_best_dist_ = std::numeric_limits<double>::infinity();
+  double commit_progress_s_ = 0.0;
   std::vector<Eigen::AlignedBox3d> frontier_pending_;
   bool frontier_complete_ = false;
   /// The map's resolution at the last cycle.

@@ -96,6 +96,17 @@ SelectorAnswer DroneSelector::answer(const MapInterface& map,
   }
   const StateVec at = pose.allFinite() ? pose : StateVec::Zero();
   if (pose_hold_.empty()) {
+    if (commitment_) {
+      const double dist = (commitment_->view.state.head<3>() - pose.head<3>()).norm();
+      if (!std::isfinite(commit_best_dist_) || dist < commit_best_dist_ - kCommitProgressM) {
+        commit_best_dist_ = dist;
+        commit_progress_s_ = now_s;
+      } else if (now_s - commit_progress_s_ >= kCommitStalledS) {
+        unreached_.push_back(commitment_->view.state.head<3>());
+        commitment_.reset();
+        commit_best_dist_ = std::numeric_limits<double>::infinity();
+      }
+    }
     checkCommitment(map, pose);
     if (commitment_ && continuation &&
         (pose.head<3>() - commitment_->view.state.head<3>()).norm() <=
@@ -149,6 +160,7 @@ void DroneSelector::resetSession() {
   // retired cluster's neighbours kept proposing the same viewpoint).
   if (commitment_) unreached_.push_back(commitment_->view.state.head<3>());
   commitment_.reset();
+  commit_best_dist_ = std::numeric_limits<double>::infinity();
   travel_.setZero();
   if (retired_.empty()) return;
   retired_.clear();
@@ -502,6 +514,7 @@ std::vector<DroneViewpoint> DroneSelector::validatedViewpoints(const MapInterfac
 
 void DroneSelector::commit(const DroneViewpoint& view) {
   commitment_ = Commitment{view, allocate_goal_id_ ? allocate_goal_id_() : ++last_goal_id_};
+  commit_best_dist_ = std::numeric_limits<double>::infinity();
 }
 
 const DroneSelector::Candidate* DroneSelector::best(
