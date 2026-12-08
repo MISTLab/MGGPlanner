@@ -164,7 +164,7 @@ bool PlannerNode::answerDronePlanRequest(
   const auto ground_covered = [ground_points_3d](const Eigen::Vector3d& dep_pos) {
     for (const auto& pt : *ground_points_3d) {
       if ((pt.head<2>() - dep_pos.head<2>()).norm() >= kViewRangeM) continue;
-      if (!std::isfinite(pt.z()) || std::abs(pt.z() - dep_pos.z()) < 4.0) return true;
+      if (!std::isfinite(pt.z()) || std::abs(pt.z() - dep_pos.z()) < 3.0) return true;
     }
     return false;
   };
@@ -215,21 +215,15 @@ bool PlannerNode::answerDronePlanRequest(
              (p - dep_start).norm() >= std::min(35.0, here_depth);
     };
     const bool goal_peer_seen = answer.goal && peer_seen(answer.goal->state.head<3>());
-    if ((!answer.goal || goal_peer_seen) && aerial_home_height_m_ > 0) {
-      std::vector<Eigen::Vector3d> deep_shared;
-      for (const auto& frontier : peerFrontiers()) {
-        if (ground_covered(frontier)) continue;
-        const Eigen::Vector3d lifted = frontier + Eigen::Vector3d(0, 0, aerial_home_height_m_);
-        if ((lifted - dep_start).norm() < 40.0) continue;
-        if (open(navigation_from_deployment * lifted)) deep_shared.push_back(lifted);
-      }
-      if (!deep_shared.empty()) drone_passed_.offerShared(deep_shared);
-    }
     prefer_uncovered_way_back =
         goal_peer_seen && drone_passed_.hasPreferred(in_window, deep_uncovered);
     if (!answer.goal || prefer_uncovered_way_back) {
-      mgg::FlownGraph route_graph = drone_flown_;
-      if (aerial_home_height_m_ > 0) {
+      auto dep_way = drone_passed_.wayBack(
+          drone_flown_, dep_here, stamp.seconds(), in_window, uncovered);
+      // Last-resort fallback: if wayBack over drone_flown_ is empty, offer
+      // uncovered peer frontiers and route over drone_flown_ + lifted ground trails.
+      if (!answer.goal && aerial_home_height_m_ > 0 && dep_way.empty()) {
+        mgg::FlownGraph route_graph = drone_flown_;
         for (std::size_t i = 1; i < all_ground_trails.size(); ++i) {
           std::vector<Eigen::Vector3d> lifted_trail;
           lifted_trail.reserve(all_ground_trails[i].size());
@@ -239,12 +233,6 @@ bool PlannerNode::answerDronePlanRequest(
           }
           if (!lifted_trail.empty()) route_graph.addTrail(lifted_trail);
         }
-      }
-      auto dep_way = drone_passed_.wayBack(
-          route_graph, dep_here, stamp.seconds(), in_window, uncovered);
-      // Last-resort fallback: if wayBack is still empty (e.g. only shallow
-      // uncovered peer frontiers remain), offer any uncovered peer frontier.
-      if (!answer.goal && aerial_home_height_m_ > 0 && dep_way.empty()) {
         std::vector<Eigen::Vector3d> shared;
         for (const auto& frontier : peerFrontiers()) {
           if (ground_covered(frontier)) continue;
