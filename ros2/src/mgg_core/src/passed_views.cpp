@@ -72,10 +72,14 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
   constexpr double kCoveredPenaltyM = 80.0;
   constexpr double kDepthBias = 0.35;
   constexpr double kSwitchMarginM = 35.0;
+  constexpr double kHangarDepthM = 12.0;
+  constexpr double kHangarPenaltyM = 250.0;
   const Eigen::Vector3d start = flown.nodes().front();
   const auto scoreOf = [&](const Eigen::Vector3d& view, double way) {
     const double depth = (view - start).norm();
-    return way - kDepthBias * depth + (prefer && !prefer(view) ? kCoveredPenaltyM : 0.0);
+    return way - kDepthBias * depth +
+        (prefer && !prefer(view) ? kCoveredPenaltyM : 0.0) +
+        (depth < kHangarDepthM ? kHangarPenaltyM : 0.0);
   };
   // Time spent on the selector's goals is not time stalled on this one, and
   // where they took the drone is where its progress is judged from again.

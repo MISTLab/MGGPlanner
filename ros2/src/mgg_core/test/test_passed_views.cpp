@@ -220,4 +220,22 @@ TEST(PassedViews, HasPreferredIgnoresViewsInsideWindow) {
   passed.update({uncovered_out}, kNowhere, kNowhere);
   EXPECT_TRUE(passed.hasPreferred(windowAt({5, 0, 1.5}), prefer));
 }
+
+TEST(PassedViews, WayBackPrefersDeepViewOverStartHangarShadow) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {100, 0, 1.5});
+  PassedViews passed;
+  const Vector3d hangar_shadow(8, 2, 1.5), deep_view(90, 5, 1.5);
+  passed.update({hangar_shadow, deep_view}, kNowhere, kNowhere);
+  // Even from x = 15 (only 7 m from hangar_shadow vs 75 m from deep_view),
+  // hangar_shadow (< 12 m from start) carries a 250 m penalty so deep_view wins.
+  const auto way = passed.wayBack(flown, {15, 0, 1.5}, 0.0, kNowhere);
+  ASSERT_FALSE(way.empty());
+  EXPECT_EQ(way.back(), deep_view);
+  // When deep_view is removed, hangar_shadow is still returned as fallback.
+  passed.update({}, [&](const Vector3d& p) { return p.x() > 50.0; }, kNowhere);
+  const auto fallback = passed.wayBack(flown, {15, 0, 1.5}, 2.0, kNowhere);
+  ASSERT_FALSE(fallback.empty());
+  EXPECT_EQ(fallback.back(), hangar_shadow);
+}
 }  // namespace
