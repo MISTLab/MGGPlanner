@@ -69,8 +69,8 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
     const std::size_t node = flown.nearest(view);
     return reach[node] + (flown.nodes()[node] - view).norm();
   };
-  constexpr double kCoveredPenaltyM = 80.0;
-  constexpr double kDepthBias = 0.35;
+  constexpr double kCoveredPenaltyM = 160.0;
+  constexpr double kDepthBias = 0.45;
   constexpr double kSwitchMarginM = 35.0;
   constexpr double kHangarDepthM = 12.0;
   constexpr double kHangarPenaltyM = 250.0;

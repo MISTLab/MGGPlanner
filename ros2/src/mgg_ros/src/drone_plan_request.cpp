@@ -164,7 +164,7 @@ bool PlannerNode::answerDronePlanRequest(
   const auto ground_covered = [ground_points_3d](const Eigen::Vector3d& dep_pos) {
     for (const auto& pt : *ground_points_3d) {
       if ((pt.head<2>() - dep_pos.head<2>()).norm() >= kViewRangeM) continue;
-      if (!std::isfinite(pt.z()) || std::abs(pt.z() - dep_pos.z()) < 2.5) return true;
+      if (!std::isfinite(pt.z()) || std::abs(pt.z() - dep_pos.z()) < 4.0) return true;
     }
     return false;
   };
@@ -188,9 +188,11 @@ bool PlannerNode::answerDronePlanRequest(
   if (active && refreshDroneFlown()) {
     const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
     std::vector<Eigen::Vector3d> offered;
-    for (const auto& view : snapshot.viewpoints)
-      if (open(view.state.head<3>()))
-        offered.push_back(deployment_from_navigation * view.state.head<3>());
+    for (const auto& view : snapshot.viewpoints) {
+      const Eigen::Vector3d p = view.state.head<3>();
+      if (open(p) && !no_go_.inside(p) && p.head<2>().norm() >= 12.0)
+        offered.push_back(deployment_from_navigation * p);
+    }
     open_views = offered.size();
     const auto in_window = [&](const Eigen::Vector3d& position) {
       return snapshot.window.contains(navigation_from_deployment * position);
@@ -213,8 +215,7 @@ bool PlannerNode::answerDronePlanRequest(
              (p - dep_start).norm() >= std::min(35.0, here_depth);
     };
     const bool goal_peer_seen = answer.goal && peer_seen(answer.goal->state.head<3>());
-    if ((!answer.goal || goal_peer_seen) && aerial_home_height_m_ > 0 &&
-        !drone_passed_.hasPreferred(in_window, deep_uncovered)) {
+    if ((!answer.goal || goal_peer_seen) && aerial_home_height_m_ > 0) {
       std::vector<Eigen::Vector3d> deep_shared;
       for (const auto& frontier : peerFrontiers()) {
         if (ground_covered(frontier)) continue;
@@ -286,7 +287,7 @@ bool PlannerNode::answerDronePlanRequest(
       best_path_.emplace_back(way_back[i].x(), way_back[i].y(), way_back[i].z(),
                               std::atan2(step.y(), step.x()));
     }
-    if (best_path_.size() < 2 || !no_go_.pathAdmissible([&] {
+    if (best_path_.size() < 2 || !no_go_.wayBackAdmissible([&] {
           std::vector<Eigen::Vector3d> points;
           for (const auto& state : best_path_) points.push_back(state.head<3>());
           return points;
