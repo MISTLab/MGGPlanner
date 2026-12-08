@@ -238,4 +238,21 @@ TEST(PassedViews, WayBackPrefersDeepViewOverStartHangarShadow) {
   ASSERT_FALSE(fallback.empty());
   EXPECT_EQ(fallback.back(), hangar_shadow);
 }
+
+TEST(PassedViews, WayBackOnlyPreferredSkipsCloserCoveredView) {
+  FlownGraph flown;
+  fly(flown, {0, 0, 1.5}, {250, 0, 1.5});
+  PassedViews passed;
+  const Vector3d near_covered(235, 10, 1.5), far_uncovered(50, 10, 1.5);
+  passed.update({near_covered, far_uncovered}, kNowhere, kNowhere);
+  const auto prefer = [&](const Vector3d& p) { return p.x() < 100.0; };
+  // Normal mode locks onto near_covered (closer).
+  const auto normal = passed.wayBack(flown, {245, 0, 1.5}, 0.0, kNowhere, prefer);
+  ASSERT_FALSE(normal.empty());
+  EXPECT_EQ(normal.back(), near_covered);
+  // Strict only_preferred mode immediately replaces the covered target with far_uncovered.
+  const auto strict = passed.wayBack(flown, {245, 0, 1.5}, 1.0, kNowhere, prefer, true);
+  ASSERT_FALSE(strict.empty());
+  EXPECT_EQ(strict.back(), far_uncovered);
+}
 }  // namespace

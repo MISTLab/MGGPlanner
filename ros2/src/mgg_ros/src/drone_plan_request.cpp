@@ -218,8 +218,13 @@ bool PlannerNode::answerDronePlanRequest(
     prefer_uncovered_way_back =
         goal_peer_seen && drone_passed_.hasPreferred(in_window, deep_uncovered);
     if (!answer.goal || prefer_uncovered_way_back) {
+      const std::function<bool(const Eigen::Vector3d&)> way_prefer =
+          prefer_uncovered_way_back
+              ? std::function<bool(const Eigen::Vector3d&)>(deep_uncovered)
+              : std::function<bool(const Eigen::Vector3d&)>(uncovered);
       auto dep_way = drone_passed_.wayBack(
-          drone_flown_, dep_here, stamp.seconds(), in_window, uncovered);
+          drone_flown_, dep_here, stamp.seconds(), in_window, way_prefer,
+          prefer_uncovered_way_back);
       // Last-resort fallback: if wayBack over drone_flown_ is empty, offer
       // uncovered peer frontiers and route over drone_flown_ + lifted ground trails.
       if (!answer.goal && aerial_home_height_m_ > 0 && dep_way.empty()) {
@@ -245,7 +250,13 @@ bool PlannerNode::answerDronePlanRequest(
               route_graph, dep_here, stamp.seconds(), in_window, uncovered);
         }
       }
-      if (!dep_way.empty()) way_back_uncovered = deep_uncovered(dep_way.back());
+      if (!dep_way.empty()) {
+        double dep_way_len = (dep_way.front() - dep_here).norm();
+        for (std::size_t i = 1; i < dep_way.size(); ++i)
+          dep_way_len += (dep_way[i] - dep_way[i - 1]).norm();
+        way_back_uncovered = deep_uncovered(dep_way.back()) &&
+            (!prefer_uncovered_way_back || dep_way_len <= 220.0);
+      }
       for (const auto& point : dep_way)
         way_back.push_back(navigation_from_deployment * point);
     }

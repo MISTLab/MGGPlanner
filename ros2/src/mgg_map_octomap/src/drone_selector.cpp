@@ -554,8 +554,8 @@ const DroneSelector::Candidate* DroneSelector::best(
           score *= std::exp(-0.6 * (1.0 - along));
           if (along < -0.5) score *= 0.25;
         }
-        // Softly penalize viewpoints over ground already covered by ground peers.
-        if (peer_seen_ && peer_seen_(position)) score *= 0.15;
+        // Strongly penalize viewpoints over ground already covered by ground peers.
+        if (peer_seen_ && peer_seen_(position)) score *= 0.02;
         if (!top || score > top_score) {
           top = &c;
           top_score = score;

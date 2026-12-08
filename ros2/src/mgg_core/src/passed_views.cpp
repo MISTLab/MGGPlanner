@@ -62,14 +62,15 @@ bool PassedViews::hasPreferred(
 std::vector<Eigen::Vector3d> PassedViews::wayBack(
     const FlownGraph& flown, const Eigen::Vector3d& here, double now_s,
     const std::function<bool(const Eigen::Vector3d&)>& in_window,
-    const std::function<bool(const Eigen::Vector3d&)>& prefer) {
+    const std::function<bool(const Eigen::Vector3d&)>& prefer,
+    bool only_preferred) {
   if (flown.empty()) return {};
   const auto reach = flown.distances(here);
   const auto wayTo = [&](const Eigen::Vector3d& view) {
     const std::size_t node = flown.nearest(view);
     return reach[node] + (flown.nodes()[node] - view).norm();
   };
-  constexpr double kCoveredPenaltyM = 80.0;
+  constexpr double kCoveredPenaltyM = 140.0;
   constexpr double kDepthBias = 0.35;
   constexpr double kSwitchMarginM = 35.0;
   constexpr double kHangarDepthM = 12.0;
@@ -85,6 +86,8 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
   // where they took the drone is where its progress is judged from again.
   const bool resumed = now_s - asked_s_ > kAskedS;
   asked_s_ = now_s;
+  if (only_preferred && target_ && prefer && !prefer(views_.at(*target_)))
+    target_.reset();
   if (target_) {
     const double way = wayTo(views_.at(*target_));
     if (std::isfinite(way) && (resumed || way < target_way_m_ - kProgressM)) {
@@ -101,6 +104,7 @@ std::vector<Eigen::Vector3d> PassedViews::wayBack(
   double best_way = std::numeric_limits<double>::infinity();
   for (const auto& [id, view] : views_) {
     if (in_window(view)) continue;
+    if (only_preferred && prefer && !prefer(view)) continue;
     const double way = wayTo(view);
     if (!std::isfinite(way)) continue;
     const double score = scoreOf(view, way);

@@ -41,7 +41,8 @@ class PassedViews {
   std::vector<Eigen::Vector3d> wayBack(
       const FlownGraph& flown, const Eigen::Vector3d& here, double now_s,
       const std::function<bool(const Eigen::Vector3d&)>& in_window,
-      const std::function<bool(const Eigen::Vector3d&)>& prefer = {});
+      const std::function<bool(const Eigen::Vector3d&)>& prefer = {},
+      bool only_preferred = false);
   /// Whether any remembered viewpoint outside `in_window` satisfies `prefer`.
   bool hasPreferred(
       const std::function<bool(const Eigen::Vector3d&)>& in_window,
