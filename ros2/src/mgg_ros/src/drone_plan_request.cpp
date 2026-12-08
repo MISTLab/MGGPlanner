@@ -69,6 +69,8 @@ bool PlannerNode::refreshDroneFlown() {
     // A new deployment frame or map epoch: the old places are not in it.
     drone_flown_.clear();
     drone_passed_.clear();
+    drone_last_was_viewpoint_ = false;
+    drone_viewpoint_empty_since_s_.reset();
     drone_flown_frame_ = frame;
   }
   std::deque<Eigen::Vector3d> pending;
@@ -185,6 +187,7 @@ bool PlannerNode::answerDronePlanRequest(
   std::vector<Eigen::Vector3d> way_back;
   bool prefer_uncovered_way_back = false;
   bool way_back_uncovered = false;
+  bool settle_wait = false;
   if (active && refreshDroneFlown()) {
     const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
     std::vector<Eigen::Vector3d> offered;
@@ -217,7 +220,14 @@ bool PlannerNode::answerDronePlanRequest(
     const bool goal_peer_seen = answer.goal && peer_seen(answer.goal->state.head<3>());
     prefer_uncovered_way_back =
         goal_peer_seen && drone_passed_.hasPreferred(in_window, deep_uncovered);
-    if (!answer.goal || prefer_uncovered_way_back) {
+    constexpr double kViewpointSettleGraceS = 2.5;
+    if (!answer.goal && drone_last_was_viewpoint_) {
+      if (!drone_viewpoint_empty_since_s_)
+        drone_viewpoint_empty_since_s_ = stamp.seconds();
+      if (stamp.seconds() - *drone_viewpoint_empty_since_s_ < kViewpointSettleGraceS)
+        settle_wait = true;
+    }
+    if (!settle_wait && (!answer.goal || prefer_uncovered_way_back)) {
       const std::function<bool(const Eigen::Vector3d&)> way_prefer =
           prefer_uncovered_way_back
               ? std::function<bool(const Eigen::Vector3d&)>(deep_uncovered)
@@ -339,10 +349,18 @@ bool PlannerNode::answerDronePlanRequest(
       }
     }
   }
+  if (used_viewpoint) {
+    drone_last_was_viewpoint_ = true;
+    drone_viewpoint_empty_since_s_.reset();
+  } else if (!settle_wait) {
+    drone_last_was_viewpoint_ = false;
+    drone_viewpoint_empty_since_s_.reset();
+  }
   {
     // What the drone was sent to, and why.
     nlohmann::json payload = {
-        {"source", used_viewpoint ? "viewpoint" : best_path_.empty() ? "none" :
+        {"source", used_viewpoint ? "viewpoint" : settle_wait ? "settle_wait" :
+            best_path_.empty() ? "none" :
             !coverage_mode ? "roadmap" :
             drone_passed_.targetShared() ? "shared_frontier" : "passed_view"},
         {"selector", {mgg::statusName(answer.report.status), answer.report.reason}},
@@ -367,7 +385,7 @@ bool PlannerNode::answerDronePlanRequest(
     // cell unusable for now. Try another cell without asserting unreachability.
     // Missing observations or withdrawn authority must not spend its retry.
     if (coverage_mode && coverage_target && coverage_target_cell_ &&
-        !answer.goal && answer.report.complete && answer.report.pending_regions.empty() &&
+        !answer.goal && !settle_wait && answer.report.complete && answer.report.pending_regions.empty() &&
         (answer.report.status == mgg::LocalStatus::kBlocked ||
          answer.report.status == mgg::LocalStatus::kNoLocalTarget) &&
         coverage_ready_ && coverage_evidence_ && coverageSkeletonReady() &&

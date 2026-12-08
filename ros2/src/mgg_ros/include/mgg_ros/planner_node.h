@@ -318,6 +318,8 @@ class PlannerNode : public rclcpp::Node {
   /// Navigate goal, and back to the open viewpoints it has passed.
   mgg::FlownGraph drone_flown_;
   mgg::PassedViews drone_passed_;
+  bool drone_last_was_viewpoint_ = false;
+  std::optional<double> drone_viewpoint_empty_since_s_;
   /// Odometry positions not yet in drone_flown_, kept by the odometry
   /// callback (coverage_odometry_mutex_).
   std::deque<Eigen::Vector3d> drone_flown_pending_;
