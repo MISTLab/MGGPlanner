@@ -666,8 +666,12 @@ void PlannerNode::noteCoverageVisited() {
   if (!active) return;
   const Eigen::Vector3d at = active->deployment_from_component *
       active->component_from_navigation * current_state_.head<3>();
-  if (coverage_visited_.empty() ||
-      (coverage_visited_.back() - at.head<2>()).norm() > kVisitedStepM) {
+  const bool moved_xy = coverage_visited_.empty() ||
+      (coverage_visited_.back() - at.head<2>()).norm() > kVisitedStepM;
+  const bool moved_z = !coverage_visited_z_.empty() &&
+      std::isfinite(coverage_visited_z_.back()) && std::isfinite(at.z()) &&
+      std::abs(coverage_visited_z_.back() - at.z()) > kVisitedStepM;
+  if (moved_xy || moved_z) {
     // Points noted without a height (the trail was replaced) have none.
     coverage_visited_z_.resize(coverage_visited_.size(),
                                std::numeric_limits<double>::quiet_NaN());

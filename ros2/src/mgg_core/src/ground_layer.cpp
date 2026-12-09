@@ -119,6 +119,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
   height_ = height;
   columns_.assign(width_ * height_, Column{});
   pending_count_ = static_cast<int>(columns_.size());
+  refused_count_ = 0;
   std::vector<int> remap(old.size(), -1);
   bool retained = false;
   double remap_drift = 0;
@@ -201,6 +202,7 @@ void GroundLayer::refreshUnsupportedSeed() {
 
 void GroundLayer::replaceColumn(int i, const Column& checked) {
   pending_count_ += int(checked.dirty) - int(columns_[i].dirty);
+  refused_count_ += int(refused(checked.verdict)) - int(refused(columns_[i].verdict));
   columns_[i] = checked;
 }
 void GroundLayer::markPending(int i) {
@@ -373,6 +375,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       const double from = columns_[drop.parent].ground_z;
       if (checked.ground_z <= from && !stepDown(from - checked.ground_z) &&
           !seenUnder(child, checked.ground_z - resolution_)) {
+        if (refused(drop.verdict)) --refused_count_;
         drop.verdict = GroundVerdict::kUnknown;
         drop.measured = false;
       }
@@ -693,7 +696,7 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
                                const Eigen::Vector2d& size, double drop_margin,
                                const StateVec* standing, RefusedColumn* why,
                                const BodyThere* there) const {
-  if (columns_.empty() || !at.allFinite() || !std::isfinite(heading))
+  if (refused_count_ == 0 || columns_.empty() || !at.allFinite() || !std::isfinite(heading))
     return false;
   const Eigen::Vector2d half = size / 2;
   // Separating axes of column i's square and a footprint of half size

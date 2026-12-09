@@ -1007,6 +1007,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // to a new path's start (fleet6-integ7-r2, 2026-11-20). Costing the first
   // turn alone sent routes to a goal behind forward round a loop instead.
   options.turn_cost_m_per_rad = planning_.v_max / kTurnRateRadps;
+  const StateVec& terrain_start = prefix.poses.empty() ? root : prefix.poses.front();
+  double search_drop_margin = kDropMarginM;
+  while (search_drop_margin > 0 &&
+         !footprintOffRefusedTerrain(terrain_start.head<3>(), terrain_start[3],
+                                     search_drop_margin, &terrain_start)) {
+    search_drop_margin -= map_.getResolution() / 2;
+  }
+  search_drop_margin = std::max(0.0, search_drop_margin);
   bool prefix_rejected_edge = false;
   const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                 bool root_edge) -> std::optional<double> {
@@ -1052,6 +1060,19 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         if (!attributed) ++root_edges.other;
       }
       return std::nullopt;
+    }
+    if (!root_edge) {
+      const Eigen::Vector3d step = to.head<3>() - from.head<3>();
+      if (step.head<2>().norm() >= 1e-9) {
+        const double travel = std::atan2(step.y(), step.x());
+        const Eigen::Vector3d at = to.head<3>();
+        const auto there = bodyHasBeenAt(at.head<2>(), travel);
+        const bool ok = there
+            ? footprintOffRefusedTerrain(there->pose.head<3>(), there->pose[3],
+                                         search_drop_margin, &terrain_start, &*there)
+            : footprintOffRefusedTerrain(at, travel, search_drop_margin, &terrain_start);
+        if (!ok) return std::nullopt;
+      }
     }
     if (root_edge) {
       // Every descendant shares this connector. Check its actual controller

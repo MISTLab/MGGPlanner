@@ -192,6 +192,7 @@ class GroundLayer {
   std::optional<StandingStart> standing_;
   int width_ = 0, height_ = 0, seed_ = -1;
   int pending_count_ = 0;
+  int refused_count_ = 0;
   // Retained dependency boxes do not move when near-equal grid centres remap.
   // Bound their accumulated XY displacement without adding a spatial index.
   double retained_dependency_drift_ = 0;

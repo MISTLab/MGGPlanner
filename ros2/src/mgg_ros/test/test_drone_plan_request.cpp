@@ -100,6 +100,15 @@ struct DroneCoverageTestPeer {
     node.coverage_visited_.insert(node.coverage_visited_.begin(), points.begin(), points.end());
     for (int i = 0; i < 2; ++i) node.coverage_visited_.push_back(node.current_state_.head<2>());
   }
+  static void visited3D(PlannerNode& node, const std::vector<Eigen::Vector3d>& points) {
+    node.coverage_visited_.clear();
+    node.coverage_visited_z_.clear();
+    for (const auto& p : points) {
+      node.coverage_visited_.push_back(p.head<2>());
+      node.coverage_visited_z_.push_back(p.z());
+    }
+  }
+  static auto droneTrail3D(const PlannerNode& node) { return node.droneTrail3D(); }
   static bool homeTrail(PlannerNode& node, const mgg::MolaSnapshotRequest& request,
                         const std::vector<Eigen::Vector3d>& points, bool incremental = false) {
     node.robot_params_.coverage_type=3;
@@ -1244,5 +1253,26 @@ TEST(GroundExplored, ExploredOnlyWithoutFrontierInTheObservedCellsAround) {
   cell(-1, 1, 2);
   EXPECT_FALSE(mgg::groundExplored(evidence, at));
   EXPECT_FALSE(mgg::groundExplored(evidence, Eigen::Vector3d(-6, -6, 0)));
+}
+
+TEST_F(DronePlanRequest, VisitedFilterIs3DAwareForDropsAndChimneys) {
+  auto node = droneNode(true);
+  MolaFloorProduct product(-1, 6, -1, 4);
+  auto installed = product.serve();
+  auto* map = installed.get();
+  auto authority = product.request();
+  authority.coverage_revision = mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  map->requestSnapshot(authority);
+  for (int i = 0; i < 400 && !map->coverageEvidence(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(map->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(installed));
+  // Record a 3D trail at z = 1.5 m covering (2, 0), followed by 2 recent points.
+  DroneCoverageTestPeer::visited3D(
+      *node, {{0.0, 0.0, 1.5}, {2.0, 0.0, 1.5}, {4.0, 0.0, 1.5}, {6.0, 0.0, 1.5}});
+  const auto trail3d = DroneCoverageTestPeer::droneTrail3D(*node);
+  ASSERT_EQ(trail3d->size(), 2u);
+  EXPECT_NEAR((*trail3d)[1].x(), 2.0, 1e-6);
+  EXPECT_NEAR((*trail3d)[1].z(), 1.5, 1e-6);
 }
 }

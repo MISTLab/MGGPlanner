@@ -120,6 +120,35 @@ bool admittedTransitAboveSurface(const MapInterface& map, const Eigen::Vector3d&
                       params.transit_overhead_clearance_m);
 }
 
+bool hasNearbyStructure(const MapInterface& map, const Eigen::Vector3d& position,
+                        double radius_m) {
+  if (!std::isfinite(radius_m) || radius_m <= 0) return false;
+  for (int i = 0; i < 8; ++i) {
+    const double angle = i * (2 * kPi / 8);
+    const Eigen::Vector3d end =
+        position + radius_m * Eigen::Vector3d(std::cos(angle), std::sin(angle), 0.0);
+    if (map.getRayStatus(position, end, false) == VoxelStatus::kOccupied) return true;
+  }
+  return map.getRayStatus(position, position + Eigen::Vector3d(0.0, 0.0, radius_m), false) ==
+         VoxelStatus::kOccupied;
+}
+
+bool admittedVerticalShaft(const MapInterface& map, const Eigen::Vector3d& position,
+                           const DroneViewpointParams& params, bool transit) {
+  if (map.getVoxelStatus(position) != VoxelStatus::kFree) return false;
+  const auto window = map.windowBounds();
+  if (window && !window->contains(position)) return false;
+  const double low_m = transit ? params.transit_band_low_m : params.band_low_m;
+  if (map.getRayStatus(position, position - Eigen::Vector3d(0.0, 0.0, low_m), true) !=
+      VoxelStatus::kFree)
+    return false;
+  const bool clear = transit
+      ? transitClear(map, position, params.transit_lateral_clearance_m,
+                     params.transit_overhead_clearance_m)
+      : dwellClear(map, position, params.dwell_clearance_m);
+  return clear && hasNearbyStructure(map, position, params.vertical_enclosure_radius_m);
+}
+
 }  // namespace
 
 bool droneDwellAdmissible(const MapInterface& map, const StateVec& state,
@@ -140,14 +169,20 @@ bool droneViewpointAdmissible(const MapInterface& map, const StateVec& state,
   if (window && window->isEmpty()) return false;
   Eigen::Vector3d bottom = state.head<3>();
   bottom.z() = window ? window->min().z() : state[2] - params.band_high_m;
-  if (bottom.z() >= state[2]) return false;
-  Eigen::Vector3d ground;
-  if (map.getRayStatus(state.head<3>(), bottom, true, ground) != VoxelStatus::kOccupied)
-    return false;
-  const double surface = ground.z() + map.getResolution() / 2;
-  if (admittedAboveSurface(map, state.head<3>(), surface, params)) return true;
-  return params.allow_transit_viewpoints &&
-         admittedTransitAboveSurface(map, state.head<3>(), surface, params);
+  if (bottom.z() < state[2]) {
+    Eigen::Vector3d ground;
+    if (map.getRayStatus(state.head<3>(), bottom, true, ground) == VoxelStatus::kOccupied) {
+      const double surface = ground.z() + map.getResolution() / 2;
+      if (admittedAboveSurface(map, state.head<3>(), surface, params)) return true;
+      if (params.allow_transit_viewpoints &&
+          admittedTransitAboveSurface(map, state.head<3>(), surface, params))
+        return true;
+    }
+  }
+  if (!params.allow_vertical_viewpoints) return false;
+  return admittedVerticalShaft(map, state.head<3>(), params, false) ||
+         (params.allow_transit_viewpoints &&
+          admittedVerticalShaft(map, state.head<3>(), params, true));
 }
 
 std::vector<DroneViewpoint> droneViewpoints(
@@ -210,8 +245,44 @@ std::vector<DroneViewpoint> droneViewpoints(
       }
     }
   };
+  const auto collectVertical = [&](bool transit) {
+    const double clear_m = transit ? params.transit_lateral_clearance_m : params.dwell_clearance_m;
+    const double dep_reach = std::max(
+        std::max(clear_m, params.gain_range_m), params.vertical_enclosure_radius_m);
+    const auto tryCandidate = [&](const Eigen::Vector3d& position, double yaw) {
+      if (scouting.inside(position) || no_go.inside(position)) return;
+      for (const auto& existing : result)
+        if ((existing.state.head<3>() - position).norm() < 0.5) return;
+      if (!admittedVerticalShaft(map, position, params, transit)) return;
+      DroneViewpoint view;
+      view.state << position, yaw;
+      view.cluster_id = cluster.id;
+      view.dependency = cluster.bounds;
+      const Eigen::Vector3d reach = Eigen::Vector3d::Constant(dep_reach);
+      view.dependency.extend(position - reach);
+      view.dependency.extend(position + reach);
+      result.push_back(std::move(view));
+    };
+    for (double dz : {-1.5, 0.0, 1.5}) {
+      tryCandidate(centre + Eigen::Vector3d(0.0, 0.0, dz), 0.0);
+      for (double radius : {1.5, 3.0}) {
+        for (int azimuth = 0; azimuth < 8; ++azimuth) {
+          const double angle = azimuth * (2 * kPi / 8);
+          const Eigen::Vector3d pos =
+              centre + Eigen::Vector3d(radius * std::cos(angle), radius * std::sin(angle), dz);
+          tryCandidate(pos, std::atan2(centre.y() - pos.y(), centre.x() - pos.x()));
+        }
+      }
+    }
+  };
   collect(false);
   if (result.empty() && params.allow_transit_viewpoints) collect(true);
+  if (params.allow_vertical_viewpoints) {
+    const bool had_floor_views = !result.empty();
+    collectVertical(false);
+    if (!had_floor_views && result.empty() && params.allow_transit_viewpoints)
+      collectVertical(true);
+  }
   return result;
 }
 

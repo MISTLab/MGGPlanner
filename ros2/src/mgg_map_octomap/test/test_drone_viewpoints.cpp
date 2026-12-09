@@ -354,4 +354,48 @@ TEST(DroneViewpoints, TransitViewpointsFallbackOpensNarrowLowSlot) {
   EXPECT_FALSE(views.empty());
 }
 
+TEST(DroneViewpoints, VerticalDropAndChimneyAdmittedWithWallsAndSkyRejected) {
+  // 4 x 4 m vertical shaft (walls at x = +-2.1, y = +-2.1) with free air from
+  // z = -4 to z = +6 and NO observed floor within band_high_m.
+  RollingVoxelMap shaft(viewpointWindow());
+  const Eigen::Vector3d robot(0.0, 0.0, 1.5);
+  std::vector<Eigen::Vector3d> wall_hits;
+  for (double t = -2.1; t <= 2.1 + 1e-6; t += 0.2) {
+    for (double z = -3.9; z <= 5.9 + 1e-6; z += 0.2) {
+      wall_hits.emplace_back(-2.1, t, z);
+      wall_hits.emplace_back(2.1, t, z);
+      wall_hits.emplace_back(t, -2.1, z);
+      wall_hits.emplace_back(t, 2.1, z);
+    }
+  }
+  for (double z : {-2.5, -0.5, 1.5, 3.5}) {
+    shaft.insertScan(wall_hits, {0.0, 0.0, z}, robot);
+    shaft.insertScan({{0.0, 0.0, -4.5}, {0.0, 0.0, 6.5}}, {0.0, 0.0, z}, robot);
+  }
+  const auto drop_cluster = clusterAt({0.0, 0.0, -0.5});
+  auto strict = params();
+  strict.allow_vertical_viewpoints = false;
+  EXPECT_TRUE(droneViewpoints(shaft, drop_cluster, strict, {}, {}).empty());
+  EXPECT_FALSE(droneViewpointAdmissible(shaft, StateVec(0.0, 0.0, 1.0, 0.0), strict));
+
+  auto vertical = params();
+  vertical.allow_vertical_viewpoints = true;
+  const auto views = droneViewpoints(shaft, drop_cluster, vertical, {}, {});
+  EXPECT_FALSE(views.empty());
+  for (const auto& v : views)
+    EXPECT_TRUE(droneViewpointAdmissible(shaft, v.state, vertical));
+
+  // Unbounded open sky: observed free air, NO walls and NO ceiling within 5 m.
+  RollingVoxelMap sky(viewpointWindow());
+  std::vector<Eigen::Vector3d> far_hits;
+  for (int i = 0; i < 16; ++i) {
+    const double a = i * (2 * M_PI / 16);
+    for (double z = -1.5; z <= 4.5; z += 0.4)
+      far_hits.emplace_back(8.5 * std::cos(a), 8.5 * std::sin(a), z);
+  }
+  sky.insertScan(far_hits, {0.0, 0.0, 1.5}, robot);
+  sky.insertScan({{0.0, 0.0, -4.5}, {0.0, 0.0, 8.5}}, {0.0, 0.0, 1.5}, robot);
+  EXPECT_FALSE(droneViewpointAdmissible(sky, StateVec(0.0, 0.0, 1.5, 0.0), vertical));
+}
+
 }  // namespace mgg

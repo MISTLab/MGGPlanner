@@ -317,9 +317,10 @@ class LocalPlanner {
   /// speed): what the map holds inside its body there is its own returns or
   /// the ground it rests on (drivenEdgeClear).
   std::optional<StateVec> standing_pose_;
-  /// The follower swings the body this far off a path reversing round a
-  /// turn: 0.45-0.55 m, twice over a pit's lip (SubT, 2026-10-22).
-  static constexpr double kDropMarginM = 0.6;
+  /// Margin kept from refused drop cells beside the planning footprint.
+  /// 0.30 m (1.5 map cells) protects against pit lips while letting Bunkers
+  /// enter 1.5-1.9 m corridors and approach downward ramp crests.
+  static constexpr double kDropMarginM = 0.3;
   /// How far a blocked robot looks for unseen ground to turn to, and how far
   /// off its heading that ground may lie before it turns: inside the forward
   /// camera's 75 degree view.

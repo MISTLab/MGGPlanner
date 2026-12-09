@@ -309,6 +309,9 @@ class PlannerNode : public rclcpp::Node {
   /// Where the drone itself has been, in the navigation frame: its own
   /// trail bar its last 4 m. No other robot's trail, position or heading.
   std::shared_ptr<const std::vector<Eigen::Vector2d>> droneTrail() const;
+  /// Same trail with Z (NaN when height was not recorded) so flying over a
+  /// drop or under a chimney does not mark vertical viewpoints as visited.
+  std::shared_ptr<const std::vector<Eigen::Vector3d>> droneTrail3D() const;
   /// A viewpoint this near the drone's trail is not a goal. A coverage target
   /// with its frontier kDroneFrontierSeenM near it is not over open floor: had
   /// it been resolvable, the drone would have resolved it (a dead end's floor,

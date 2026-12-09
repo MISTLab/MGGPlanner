@@ -54,6 +54,29 @@ std::shared_ptr<const std::vector<Eigen::Vector2d>> PlannerNode::droneTrail() co
   return trail;
 }
 
+std::shared_ptr<const std::vector<Eigen::Vector3d>> PlannerNode::droneTrail3D() const {
+  constexpr std::size_t kRecentPoints = 2;
+  auto trail = std::make_shared<std::vector<Eigen::Vector3d>>();
+  if (const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt) {
+    const Eigen::Isometry3d navigation_from_deployment =
+        (active->deployment_from_component * active->component_from_navigation).inverse();
+    const bool has_z = coverage_visited_z_.size() == coverage_visited_.size();
+    for (std::size_t i = 0; i + kRecentPoints < coverage_visited_.size(); ++i) {
+      const double z = has_z ? coverage_visited_z_[i]
+                             : std::numeric_limits<double>::quiet_NaN();
+      if (std::isfinite(z)) {
+        trail->push_back(navigation_from_deployment *
+            Eigen::Vector3d(coverage_visited_[i].x(), coverage_visited_[i].y(), z));
+      } else {
+        const Eigen::Vector3d p = navigation_from_deployment *
+            Eigen::Vector3d(coverage_visited_[i].x(), coverage_visited_[i].y(), 0.0);
+        trail->emplace_back(p.x(), p.y(), std::numeric_limits<double>::quiet_NaN());
+      }
+    }
+  }
+  return trail;
+}
+
 bool PlannerNode::droneExplorationV2() const {
   return robot_params_.type == mgg::RobotType::kAerialRobot;
 }
@@ -149,14 +172,20 @@ bool PlannerNode::answerDronePlanRequest(
   // else, and it flew the same tunnel back and forth for the rest of the
   // run (SubT, 2026-11-14).
   noteCoverageVisited();
-  const auto trail = droneTrail();
+  const auto trail3d = droneTrail3D();
   const auto active = mola_map_ ? mola_map_->activeRequest() : std::nullopt;
   const Eigen::Isometry3d deployment_from_navigation = active
       ? Eigen::Isometry3d(active->deployment_from_component * active->component_from_navigation)
       : Eigen::Isometry3d::Identity();
-  const std::function<bool(const Eigen::Vector3d&)> open = [trail](const Eigen::Vector3d& position) {
-    for (const auto& point : *trail)
-      if ((point - position.head<2>()).norm() < kDroneVisitedM) return false;
+  constexpr double kDroneVisitedVerticalM = 2.5;
+  const std::function<bool(const Eigen::Vector3d&)> open =
+      [trail3d](const Eigen::Vector3d& position) {
+    for (const auto& point : *trail3d) {
+      if ((point.head<2>() - position.head<2>()).norm() < kDroneVisitedM &&
+          (!std::isfinite(point.z()) ||
+           std::abs(point.z() - position.z()) < kDroneVisitedVerticalM))
+        return false;
+    }
     return true;
   };
   const auto all_ground_trails = groundTrails();
@@ -359,10 +388,11 @@ bool PlannerNode::answerDronePlanRequest(
   {
     // What the drone was sent to, and why.
     nlohmann::json payload = {
-        {"source", used_viewpoint ? "viewpoint" : settle_wait ? "settle_wait" :
+        {"source", used_viewpoint ? "viewpoint" :
             best_path_.empty() ? "none" :
             !coverage_mode ? "roadmap" :
             drone_passed_.targetShared() ? "shared_frontier" : "passed_view"},
+        {"settle_wait", settle_wait},
         {"selector", {mgg::statusName(answer.report.status), answer.report.reason}},
         {"views", {open_views, snapshot.viewpoints.size()}},
         {"passed_views", drone_passed_.size()}, {"flown_nodes", drone_flown_.nodes().size()},

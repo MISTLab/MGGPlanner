@@ -32,6 +32,12 @@ struct DroneViewpointParams {
   double transit_lateral_clearance_m = 0.55;
   double transit_overhead_clearance_m = 0.40;
   double transit_band_low_m = 0.90;
+  // Optional mid-air vertical drop/chimney viewpoints when a frontier lies
+  // over a deep drop or up a shaft where no floor exists within band_high_m.
+  // Requires observed free air, clearance, under-body clearance, and nearby
+  // surrounding structure (walls/ceiling) so unbounded open sky is never admitted.
+  bool allow_vertical_viewpoints = false;
+  double vertical_enclosure_radius_m = 5.0;
 };
 
 struct DroneViewpoint {

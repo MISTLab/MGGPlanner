@@ -2710,3 +2710,40 @@ TEST(LocalPlanner, PublishesTheStraightenedLatticeRoute) {
   EXPECT_LT(turning(result.path->poses), 0.2);
   EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
 }
+
+TEST(LocalPlanner, NarrowCorridorBesideDropPassesWithTighterMargin) {
+  mgg_test::LocalScene s;
+  s.robot.size = {1.023, 0.778, 0.4};
+  s.robot.size_extension = {0.05, 0.05, 0.05};
+  // A 1.7 m corridor (y in [-0.85, +0.85]) with a drop along the +y side
+  // (y >= 0.85) and a wall along the -y side (y <= -0.85): planning half-width
+  // 0.414 m + 0.30 m drop margin = 0.714 m < 0.85 m, so straight travel fits.
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(1.0, 0.85), Eigen::Vector2d(8.0, 4.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(1.0, -3.0, -0.1), Eigen::Vector3d(8.0, -0.85, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(5.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, LatticeNudgesAroundDropAlongCorridor) {
+  mgg_test::LocalScene s;
+  s.robot.size = {1.023, 0.778, 0.4};
+  s.robot.size_extension = {0.05, 0.05, 0.05};
+  // Drop along y >= 0.65 (within 0.414 + 0.30 = 0.714 m of the y = 0 grid line)
+  // while open floor extends to y = -2.0: the lattice must nudge laterally
+  // instead of proposing a y = 0 path that fails footprint_on_refused_terrain.
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(1.5, 0.65), Eigen::Vector2d(6.0, 4.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.target = Eigen::Vector3d(5.0, -0.5, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+}
