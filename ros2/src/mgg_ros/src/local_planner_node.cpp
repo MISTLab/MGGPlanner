@@ -108,6 +108,10 @@ LocalPlannerNode::LocalPlannerNode(const rclcpp::NodeOptions& options)
         onSetMode(*request, *response);
       });
 
+  const double scan_min_period = mgg_ros::declareOrGet<double>(
+      this, "scan_min_period_s", 0.0);
+  if (std::isfinite(scan_min_period) && scan_min_period > 0.0)
+    scan_min_period_ns_ = static_cast<std::int64_t>(std::llround(scan_min_period * 1e9));
   const double period = mgg_ros::declareOrGet<double>(this, "planning_period_s",
                                                       kLocalPlanningPeriodS);
   if (!std::isfinite(period) || period < 0)
@@ -205,7 +209,7 @@ void LocalPlannerNode::onOdometry(const nav_msgs::msg::Odometry& msg) {
   const MapChange change =
       core_.onOdometry(base, mgg_ros::tiltFromQuaternion(msg.pose.pose.orientation));
   if (change.everything) {
-    publishGrid();
+    publishGrid(true);
     // A reset withdraws everything: report it now, not next cycle.
     publishInvalidations(false);
     runPlan();
@@ -217,6 +221,14 @@ void LocalPlannerNode::onOdometry(const nav_msgs::msg::Odometry& msg) {
 void LocalPlannerNode::onPointCloud(const sensor_msgs::msg::PointCloud2& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
   const InputTimer input(*this);
+  if (scan_min_period_ns_ > 0) {
+    const std::int64_t ns = static_cast<std::int64_t>(msg.header.stamp.sec) *
+                               1000000000LL + msg.header.stamp.nanosec;
+    if (ns > 0 && last_scan_ns_ > 0 && ns >= last_scan_ns_ &&
+        ns - last_scan_ns_ < scan_min_period_ns_)
+      return;
+    if (ns > 0) last_scan_ns_ = ns;
+  }
   integrateCloud(msg);
 }
 
@@ -462,10 +474,15 @@ void LocalPlannerNode::publishInvalidations(bool plan_after) {
   if (plan_after && (!invalidations.empty() || replan)) runPlan();
 }
 
-void LocalPlannerNode::publishGrid() {
+void LocalPlannerNode::publishGrid(bool force) {
+  const auto now_wall = Clock::now();
+  if (!force && last_grid_pub_ != Clock::time_point{} &&
+      (now_wall - last_grid_pub_) < std::chrono::milliseconds(500))
+    return;
   const auto cells = core_.ground().occupancy();
   const auto window = core_.map().window();
   if (cells.empty() || window.isEmpty()) return;
+  last_grid_pub_ = now_wall;
   const double resolution = core_.map().getResolution();
   nav_msgs::msg::OccupancyGrid grid;
   grid.header.frame_id = odom_frame_;

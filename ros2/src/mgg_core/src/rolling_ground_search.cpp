@@ -4,6 +4,7 @@
 #include <cmath>
 #include <queue>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include "mgg_core/planning_cancellation.h"
@@ -61,9 +62,14 @@ GroundGridSearchResult GroundGridSearch::search(
     result.nodes.emplace_back();
     result.nodes.back().state = *goal;
   }
-  using QueueItem = std::pair<double, int>;
+  const auto heuristic = [&](const StateVec& s) -> double {
+    return options.heuristic_target
+        ? (s.head<2>() - *options.heuristic_target).norm()
+        : 0.0;
+  };
+  using QueueItem = std::tuple<double, double, int>;
   std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> queue;
-  queue.emplace(0, 0);
+  queue.emplace(heuristic(root), 0.0, 0);
   const auto stopped = [&] {
     planningCheckpoint();
     if (std::chrono::steady_clock::now() < options.deadline) return false;
@@ -153,14 +159,17 @@ GroundGridSearchResult GroundGridSearch::search(
       node.distance = distance;
       node.parent = from;
       node.heading = heading;
-      queue.emplace(distance, to);
+      queue.emplace(distance + heuristic(node.state), distance, to);
     }
   };
   constexpr int neighbours[8][2] = {
       {-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+  bool goal_settled = false;
+  std::size_t settled_after_goal = 0;
   while (!queue.empty()) {
     if (stopped()) break;
-    const auto [distance, id] = queue.top();
+    const auto [priority, distance, id] = queue.top();
+    (void)priority;
     queue.pop();
     auto& current = result.nodes[id];
     if (current.settled || distance != current.distance) continue;
@@ -171,7 +180,14 @@ GroundGridSearchResult GroundGridSearch::search(
     current.settled = true;
     ++result.settled_count;
     // Goals are terminal destinations; settling one must not stop alternatives.
-    if (result.exact_goal_id && id == *result.exact_goal_id) continue;
+    if (result.exact_goal_id && id == *result.exact_goal_id) {
+      goal_settled = true;
+      continue;
+    }
+    if (goal_settled && options.stop_after_goal_settled > 0 &&
+        ++settled_after_goal >= options.stop_after_goal_settled) {
+      break;
+    }
     if (id == 0) {
       const double radius = options.root_connection_radius_m;
       // Clamp before integer conversion, including enormous finite radii.

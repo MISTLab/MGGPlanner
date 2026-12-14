@@ -869,6 +869,37 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   if (blocked_here && !straight_next_) result.straight_attempt = "not_tried";
   if (blocked_here && straight_next_ && straight_out()) return result;
   if (blocked_here && planning_.departure_reverse_allowed && back_out()) return result;
+  if (in.allow_path_reuse && same && !in.executing_invalid &&
+      !prefix.poses.empty() && !prefix.reverse.front() && !blocked_here &&
+      last_full_search_time_ != Clock::time_point{}) {
+    const auto remaining = committedPrefix(
+        *in.executing_path, in.progress_m, pathLength(*in.executing_path));
+    const double rem_len = pathLength(remaining);
+    const bool same_guidance =
+        in.guidance_sequence_id == in.executing_path->guidance_sequence_id;
+    const bool same_target =
+        (!target && !last_search_target_) ||
+        (target && last_search_target_ &&
+         (*target - *last_search_target_).head<2>().norm() <= 0.5);
+    const double refresh_s = target ? 2.5 : 1.5;
+    const double elapsed_s = std::chrono::duration<double>(
+        Clock::now() - last_full_search_time_).count();
+    const bool reaches =
+        target && !remaining.poses.empty() &&
+        (remaining.poses.back().head<3>() - *target).norm() <=
+            in.goal_tolerance_m + 1e-9;
+    if (remaining.poses.size() > 1 && same_guidance && same_target &&
+        elapsed_s < refresh_s &&
+        (reaches || rem_len >= std::max(commit + 2.5, 4.0))) {
+      auto continuation = identity;
+      continuation.kind = LocalPathKind::kExtend;
+      continuation.poses = remaining.poses;
+      continuation.reverse = remaining.reverse;
+      continuation.prefix_length = prefix.poses.size();
+      continuation.reaches_goal = reaches;
+      if (publish(continuation)) return result;
+    }
+  }
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   if (layer_.pending(dependency(root, root))) {
     result.status = LocalStatus::kWaitingForMap;
@@ -928,10 +959,21 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       if (in.no_go_zones.blocksEdge(edge[i - 1], edge[i], in.pose.head<3>())) return false;
     return true;
   };
+  const StateVec& terrain_start = prefix.poses.empty() ? root : prefix.poses.front();
+  double search_drop_margin = kDropMarginM;
+  while (search_drop_margin > 0 &&
+         !footprintOffRefusedTerrain(terrain_start.head<3>(), terrain_start[3],
+                                     search_drop_margin, &terrain_start)) {
+    search_drop_margin -= map_.getResolution() / 2;
+  }
+  search_drop_margin = std::max(0.0, search_drop_margin);
+  bool checking_root_edge = false;
   ctx.projected_edge_admissible =
       [&](const std::vector<Eigen::Vector3d>& edge) {
         ProfileScope timed(in.profile_grid ? &profile.edge_admissibility : nullptr);
         if (!zones_open(edge)) return false;
+        const double edge_drop_margin = checking_root_edge ? 0.0 : search_drop_margin;
+        const StateVec& edge_standing = checking_root_edge ? in.pose : terrain_start;
         for (size_t i = 1; i < edge.size(); ++i) {
           StateVec a, b;
           a << edge[i - 1], 0;
@@ -949,9 +991,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
               1, static_cast<int>(std::ceil(step.head<2>().norm() / 0.2)));
           for (int k = i == 1 ? 0 : 1; k <= samples; ++k) {
             ProfileScope timed_footprint(in.profile_grid ? &profile.edge_refused_footprints : nullptr);
+            const Eigen::Vector3d sample_pt = edge[i - 1] + step * (double(k) / samples);
             if (!footprintOffRefusedTerrain(
-                    edge[i - 1] + step * (double(k) / samples), heading, 0, &in.pose))
-              return false;
+                    sample_pt, heading, edge_drop_margin, &edge_standing)) {
+              if (checking_root_edge) return false;
+              const auto there = bodyHasBeenAt(sample_pt.head<2>(), heading);
+              if (!there ||
+                  !footprintOffRefusedTerrain(there->pose.head<3>(), there->pose[3],
+                                              edge_drop_margin, &edge_standing, &*there))
+                return false;
+            }
           }
         }
         return true;
@@ -988,7 +1037,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   GroundGridSearch::Options options;
   options.resolution_m = in.grid_resolution_m;
-  options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(170)));
+  if (!roam && aim) {
+    options.heuristic_target = aim->head<2>();
+    options.stop_after_goal_settled = 24;
+    options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(100)));
+  } else {
+    options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(65)));
+  }
   options.root_connection_radius_m = hanging_root
       ? std::max(0.6, standing_->radius) : 0.6;
   // Off the grid, the robot's first step went to its nearest grid point and
@@ -1007,14 +1062,6 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // to a new path's start (fleet6-integ7-r2, 2026-11-20). Costing the first
   // turn alone sent routes to a goal behind forward round a loop instead.
   options.turn_cost_m_per_rad = planning_.v_max / kTurnRateRadps;
-  const StateVec& terrain_start = prefix.poses.empty() ? root : prefix.poses.front();
-  double search_drop_margin = kDropMarginM;
-  while (search_drop_margin > 0 &&
-         !footprintOffRefusedTerrain(terrain_start.head<3>(), terrain_start[3],
-                                     search_drop_margin, &terrain_start)) {
-    search_drop_margin -= map_.getResolution() / 2;
-  }
-  search_drop_margin = std::max(0.0, search_drop_margin);
   bool prefix_rejected_edge = false;
   const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                 bool root_edge) -> std::optional<double> {
@@ -1044,6 +1091,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       return (to.head<3>() - from.head<3>()).norm();
     }
     ExpandGraphReport edge_report;
+    checking_root_edge = root_edge;
     if (!localGridEdgeTraversable(ctx, from, to, root_edge, &edge_report)) {
       bool named = false;
       for (int i = 1; i < 8; ++i) {
@@ -1060,19 +1108,6 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         if (!attributed) ++root_edges.other;
       }
       return std::nullopt;
-    }
-    if (!root_edge) {
-      const Eigen::Vector3d step = to.head<3>() - from.head<3>();
-      if (step.head<2>().norm() >= 1e-9) {
-        const double travel = std::atan2(step.y(), step.x());
-        const Eigen::Vector3d at = to.head<3>();
-        const auto there = bodyHasBeenAt(at.head<2>(), travel);
-        const bool ok = there
-            ? footprintOffRefusedTerrain(there->pose.head<3>(), there->pose[3],
-                                         search_drop_margin, &terrain_start, &*there)
-            : footprintOffRefusedTerrain(at, travel, search_drop_margin, &terrain_start);
-        if (!ok) return std::nullopt;
-      }
     }
     if (root_edge) {
       // Every descendant shares this connector. Check its actual controller
@@ -1118,10 +1153,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       ++root_edges.admitted;
     }
     return planning_.path_clearance_margin > 0
-        ? ground.clearanceCost(from.head<3>(), to.head<3>(), ctx.robot_box_size)
+        ? ground.clearanceCost(from.head<3>(), to.head<3>(), ctx.robot_box_size, 1)
         : (to.head<3>() - from.head<3>()).norm();
   };
   const auto search_started = Clock::now();
+  last_full_search_time_ = search_started;
+  last_search_target_ = target;
   const double geometry_before = profile.lattice_ms;
   const auto lattice = GroundGridSearch(layer_, planning_.max_ground_height)
       .search(search_window, root, goal, checked_edge, options);
@@ -1356,7 +1393,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       if (extensionCrossesPrefix(prefix, from, to)) return false;
       if (layer_.pending(dependency(from, to))) return false;
       if (drivenEdgeClear(from, to) && zones_open({a, b})) return true;
-      return localGridEdgeTraversable(ctx, from, to, a == root.head<3>());
+      checking_root_edge = (a == root.head<3>());
+      return localGridEdgeTraversable(ctx, from, to, checking_root_edge);
     };
     const PathOkFn path_ok = [&](const PathType& trial) {
       return turns.admissible(sent(trial), root[3]);

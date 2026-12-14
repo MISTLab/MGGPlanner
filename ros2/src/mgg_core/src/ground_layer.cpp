@@ -699,22 +699,28 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
   if (refused_count_ == 0 || columns_.empty() || !at.allFinite() || !std::isfinite(heading))
     return false;
   const Eigen::Vector2d half = size / 2;
+  const Eigen::Vector2d u_at(std::cos(heading), std::sin(heading));
+  const Eigen::Vector2d v_at(-u_at.y(), u_at.x());
+  const Eigen::Vector2d u_st = standing
+      ? Eigen::Vector2d(std::cos((*standing)[3]), std::sin((*standing)[3]))
+      : Eigen::Vector2d::Zero();
+  const Eigen::Vector2d v_st(-u_st.y(), u_st.x());
   // Separating axes of column i's square and a footprint of half size
-  // `half_here` centred at `centre`, facing `towards`: only a true overlap
-  // counts, not a shared edge.
-  const auto overlaps = [&](int i, const Eigen::Vector2d& centre, double towards,
+  // `half_here` centred at `centre`, with precomputed frame `(u, v)`: only a
+  // true overlap counts, not a shared edge.
+  const auto overlaps = [&](int i, const Eigen::Vector2d& centre,
+                            const Eigen::Vector2d& u, const Eigen::Vector2d& v,
                             const Eigen::Vector2d& half_here) {
-    const Eigen::Vector2d u(std::cos(towards), std::sin(towards));
-    const Eigen::Vector2d v(-u.y(), u.x());
     const Eigen::Vector2d d = center(i) - centre;
-    for (const Eigen::Vector2d& axis :
-         {Eigen::Vector2d(1, 0), Eigen::Vector2d(0, 1), u, v}) {
-      const double footprint =
-          half_here.x() * std::abs(u.dot(axis)) + half_here.y() * std::abs(v.dot(axis));
-      const double square =
-          resolution_ / 2 * (std::abs(axis.x()) + std::abs(axis.y()));
-      if (std::abs(d.dot(axis)) >= footprint + square - 1e-9) return false;
-    }
+    const double hx = half_here.x(), hy = half_here.y();
+    const double half_res = resolution_ / 2;
+    if (std::abs(d.x()) >= hx * std::abs(u.x()) + hy * std::abs(v.x()) + half_res - 1e-9)
+      return false;
+    if (std::abs(d.y()) >= hx * std::abs(u.y()) + hy * std::abs(v.y()) + half_res - 1e-9)
+      return false;
+    const double sq_uv = half_res * (std::abs(u.x()) + std::abs(u.y()));
+    if (std::abs(d.dot(u)) >= hx + sq_uv - 1e-9) return false;
+    if (std::abs(d.dot(v)) >= hy + sq_uv - 1e-9) return false;
     return true;
   };
   const double reach = half.norm() + drop_margin + resolution_;
@@ -732,19 +738,19 @@ bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
       if (!refused(columns_[i].verdict) || (there && bodySupported(i, *there)))
         continue;
       // Under the body where it stands: refuses no footprint no nearer it.
-      const bool under = standing && overlaps(i, standing->head<2>(), (*standing)[3], half);
+      const bool under = standing && overlaps(i, standing->head<2>(), u_st, v_st, half);
       if (under &&
           (center(i) - at).norm() >= (center(i) - standing->head<2>()).norm() - 1e-9)
         continue;
       const Eigen::Vector2d half_here = columns_[i].verdict == GroundVerdict::kRefusedDrop
           ? Eigen::Vector2d(half.array() + drop_margin) : half;
-      if (overlaps(i, at, heading, half_here)) {
+      if (overlaps(i, at, u_at, v_at, half_here)) {
         if (why) {
           why->verdict = columns_[i].verdict;
           why->centre = center(i);
           why->ground_z = columns_[i].observed
               ? std::optional<double>(columns_[i].ground_z) : std::nullopt;
-          why->margin = !overlaps(i, at, heading, half);
+          why->margin = !overlaps(i, at, u_at, v_at, half);
           why->under_standing = under;
           why->swept = swept(center(i));
         }

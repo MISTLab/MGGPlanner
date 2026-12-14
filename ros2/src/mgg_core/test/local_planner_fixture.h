@@ -138,7 +138,7 @@ class LocalMap : public TerrainFixture {
   bool slow_queries = false;
   mutable size_t slow_count = 0;
   void slowDown() const {
-    if (slow_queries && ++slow_count % 128 == 0)
+    if (slow_queries && ++slow_count % 24 == 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   double wall_x = 2;

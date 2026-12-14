@@ -95,6 +95,19 @@ bool AerialLocalPlanner::sweepClear(const Eigen::Vector3d& a,
   return true;
 }
 
+bool AerialLocalPlanner::sweepClearInterior(const Eigen::Vector3d& a,
+                                            const Eigen::Vector3d& b,
+                                            const Eigen::Vector3d& first,
+                                            bool check_under) const {
+  const double step = map_.getResolution() / 2;
+  const int samples =
+      std::max(1, static_cast<int>(std::ceil((b - a).norm() / step)));
+  for (int k = 1; k < samples; ++k)
+    if (!bodyClear(a + (b - a) * (double(k) / samples), first, check_under))
+      return false;
+  return true;
+}
+
 bool AerialLocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones,
                                  bool check_under) {
   const auto refuse = [this](const char* step) { refusal_ = step; return false; };
@@ -253,6 +266,34 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     path.reaches_goal = true;
     if (publish(path)) return result;
   }
+  if (in.allow_path_reuse && same && !in.executing_invalid &&
+      !prefix.poses.empty() && last_full_search_time_ != Clock::time_point{}) {
+    const auto remaining = committedPrefix(
+        *in.executing_path, in.progress_m, pathLength(*in.executing_path));
+    const double rem_len = pathLength(remaining);
+    const bool same_guidance =
+        in.guidance_sequence_id == in.executing_path->guidance_sequence_id;
+    const bool same_target =
+        (!in.target && !last_search_target_) ||
+        (in.target && last_search_target_ &&
+         (*in.target - *last_search_target_).norm() <= 0.5);
+    const double elapsed_s = std::chrono::duration<double>(
+        Clock::now() - last_full_search_time_).count();
+    const bool reaches =
+        in.target && !remaining.poses.empty() &&
+        (remaining.poses.back().head<3>() - *in.target).norm() <=
+            in.goal_tolerance_m + 1e-9;
+    if (remaining.poses.size() > 1 && same_guidance && same_target &&
+        elapsed_s < 1.5 && (reaches || rem_len >= std::max(commit + 3.5, 5.0))) {
+      auto continuation = identity;
+      continuation.kind = LocalPathKind::kExtend;
+      continuation.poses = remaining.poses;
+      continuation.reverse = remaining.reverse;
+      continuation.prefix_length = prefix.poses.size();
+      continuation.reaches_goal = reaches;
+      if (publish(continuation)) return result;
+    }
+  }
   const StateVec root = prefix.poses.empty() ? in.pose : prefix.poses.back();
   // The blind ball is the published path's, round its first pose (certify).
   const Eigen::Vector3d first =
@@ -310,6 +351,9 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
   const auto runSearch = [&](double step_xy, double step_z,
                              const Eigen::AlignedBox3d& search_room,
                              bool check_under,
+                             size_t max_expanded,
+                             size_t stagnation_limit,
+                             Clock::time_point search_deadline,
                              std::vector<Eigen::Vector3d>& raw_out,
                              bool& complete_out) {
     raw_out.clear();
@@ -338,6 +382,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       return Eigen::Array3i(x, y, z) + low;
     };
     constexpr std::uint8_t kUnchecked = 0, kClear = 1, kBlocked = 2;
+    constexpr float kHeuristicWeight = 1.25f;
     std::vector<std::uint8_t> state(cells, kUnchecked);
     std::vector<float> cost(cells, std::numeric_limits<float>::infinity());
     std::vector<std::int32_t> parent(cells, -1);
@@ -347,12 +392,18 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
     const size_t root_index = index(root_cell);
     cost[root_index] = 0;
     state[root_index] = kClear;
-    open.push({static_cast<float>((origin - *aim).norm()), root_index});
+    open.push({kHeuristicWeight * static_cast<float>((origin - *aim).norm()), root_index});
     size_t best = root_index;
+    size_t best_expanded = 0;
     double best_distance = (origin - *aim).norm();
     complete_out = true;
     for (size_t expanded = 0; !open.empty(); ++expanded) {
-      if ((expanded & 255) == 0 && Clock::now() >= deadline) {
+      if ((expanded & 63) == 0 && Clock::now() >= search_deadline) {
+        complete_out = false;
+        break;
+      }
+      if (expanded >= max_expanded ||
+          (best != root_index && expanded - best_expanded >= stagnation_limit)) {
         complete_out = false;
         break;
       }
@@ -360,8 +411,12 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       open.pop();
       const Eigen::Array3i c = cellOf(i);
       const double distance = (centre(c) - *aim).norm();
-      if (f > cost[i] + distance + 1e-4) continue;  // stale entry
-      if (distance < best_distance - 1e-9) best = i, best_distance = distance;
+      if (f > cost[i] + kHeuristicWeight * distance + 1e-4) continue;  // stale entry
+      if (distance < best_distance - 1e-9) {
+        if (distance < best_distance - 1e-3) best_expanded = expanded;
+        best = i;
+        best_distance = distance;
+      }
       if (distance <= step_xy / 2) break;
       for (int dz = -1; dz <= 1; ++dz)
         for (int dy = -1; dy <= 1; ++dy)
@@ -377,7 +432,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
             // A diagonal step sweeps the body past both cells' boxes (a wall's
             // corner); a straight one shorter than the body stays inside them.
             if ((std::abs(dx) + std::abs(dy) + std::abs(dz) > 1 || !straight_covered) &&
-                !sweepClear(centre(c), centre(n), first, check_under)) continue;
+                !sweepClearInterior(centre(c), centre(n), first, check_under)) continue;
             const double edge_len = std::sqrt(
                 double(dx * dx) * step_xy * step_xy +
                 double(dy * dy) * step_xy * step_xy +
@@ -386,7 +441,7 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
             if (g >= cost[j]) continue;
             cost[j] = g;
             parent[j] = static_cast<std::int32_t>(i);
-            open.push({g + static_cast<float>((centre(n) - *aim).norm()), j});
+            open.push({g + kHeuristicWeight * static_cast<float>((centre(n) - *aim).norm()), j});
           }
     }
     if (best != root_index) {
@@ -395,17 +450,23 @@ LocalPlanResult AerialLocalPlanner::search(const LocalPlanInputs& in,
       std::reverse(raw_out.begin(), raw_out.end());
     }
   };
+  last_full_search_time_ = Clock::now();
+  last_search_target_ = in.target;
   std::vector<Eigen::Vector3d> raw;
   bool complete = true;
   bool check_under = true;
-  runSearch(2 * res, res, room, true, raw, complete);
+  runSearch(2 * res, res, room, true, 2000, 350,
+            std::min(deadline, budgetDeadline(std::chrono::milliseconds(60))),
+            raw, complete);
   if (raw.empty() && Clock::now() < deadline) {
     const Eigen::Vector3d half(4.0, 4.0, 2.0);
     const Eigen::AlignedBox3d escape_room(room.min().cwiseMax(origin - half),
                                           room.max().cwiseMin(origin + half));
     bool fine_complete = true;
     check_under = false;
-    runSearch(res, res, escape_room, false, raw, fine_complete);
+    runSearch(res, res, escape_room, false, 800, 250,
+              std::min(deadline, budgetDeadline(std::chrono::milliseconds(30))),
+              raw, fine_complete);
     complete = complete && fine_complete;
   }
   if (raw.empty() && !prefix.poses.empty() && in.target &&

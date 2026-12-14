@@ -25,6 +25,12 @@ struct GroundGridSearchOptions {
   /// (root[3]) to its first step, and at every cell where it changes
   /// direction. 0 costs length only.
   double turn_cost_m_per_rad = 0;
+  /// Optional 2-D A* heuristic target; when set, priority ordering is
+  /// distance + ||xy - heuristic_target|| (strictly admissible).
+  std::optional<Eigen::Vector2d> heuristic_target;
+  /// When > 0 and exact_goal_id settles, stop expanding after settling this
+  /// many additional fallback nodes.
+  std::size_t stop_after_goal_settled = 0;
   std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max();
 };

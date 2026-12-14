@@ -353,6 +353,8 @@ class LocalPlanningCore {
   bool departed_ = false;
   NoGoZones zones_;
   std::string zones_frame_;
+  std::vector<Eigen::Vector2d> last_plan_zone_centres_;
+  std::vector<double> last_plan_zone_reaches_;
   /// Where and when the robot, driving on, did not move as commanded
   /// (LocalFeedback blocked), in the odometry frame, newest last: what held
   /// it is under the map's resolution, so exploration keeps a body's radius

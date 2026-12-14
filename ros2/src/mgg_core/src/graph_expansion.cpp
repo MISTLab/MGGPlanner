@@ -44,6 +44,18 @@ double averageInclination(const std::vector<Eigen::Vector3d>& edge) {
   return total / static_cast<double>(edge.size() - 1);
 }
 
+// The body standing at an edge's end, turned along the edge; an unknown
+// voxel is not free. An axis-aligned box laid a north-facing body
+// crosswise and shut a 1.3 m SubT tube (2026-10-25).
+VoxelStatus endpointBodyStatus(const ExpandContext& ctx,
+                               const Eigen::Vector3d& end, double heading) {
+  OrientedBox body;
+  body.heading = heading;
+  body.size = ctx.robot_box_size;
+  const Eigen::Vector3d center = end + ctx.robot->offsetForHeading(heading);
+  return orientedBoxPathStatus(*ctx.map, center, center, body, true, nullptr);
+}
+
 /// Can the robot travel the segment? Fills `projected_edge` for ground robots.
 /// Only ground lattice edges may use the relaxed unknown policy.
 bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
@@ -55,7 +67,8 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
                      const OrientedBox* standing = nullptr,
                      bool root_edge = false,
                      const Eigen::Vector3d* physical_root = nullptr,
-                     const StandingStart* unknown_body_disk = nullptr) {
+                     const StandingStart* unknown_body_disk = nullptr,
+                     const Eigen::Vector3d* strict_endpoint = nullptr) {
   if (ctx.robot->type == RobotType::kAerialRobot) {
     return ctx.map->getStrictPathStatus(start, end, ctx.robot_box_size) ==
            VoxelStatus::kFree;
@@ -77,7 +90,8 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
            exactBits(end.x()),   exactBits(end.y()),   exactBits(end.z()),
            (is_hanging ? 1 : 0) | (preserve_start_height ? 2 : 0) |
                (stop_at_unknown ? 4 : 0) |
-               (travel == EdgeTravel::kForward ? 8 : 0) | (standing ? 16 : 0),
+               (travel == EdgeTravel::kForward ? 8 : 0) | (standing ? 16 : 0) |
+               (strict_endpoint ? 32 : 0),
            exactBits(ctx.robot_box_size.x()), exactBits(ctx.robot_box_size.y()),
            exactBits(ctx.robot_box_size.z()), 0, 0};
     if (const EdgeVerdictCache::Verdict* known = ctx.edge_verdicts->find(key)) {
@@ -89,6 +103,20 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
       if (known->status != ProjectedEdgeStatus::kAdmissible) return false;
       projected_edge = known->projected_edge;
       return true;
+    }
+  }
+  if (strict_endpoint) {
+    const VoxelStatus ep = endpointBodyStatus(
+        ctx, *strict_endpoint,
+        std::atan2(end.y() - start.y(), end.x() - start.x()));
+    if (ep != VoxelStatus::kFree) {
+      if (cacheable) {
+        const auto es = ep == VoxelStatus::kUnknown
+                            ? ProjectedEdgeStatus::kUnknown
+                            : ProjectedEdgeStatus::kOccupied;
+        ctx.edge_verdicts->add(key, {es, {}});
+      }
+      return false;
     }
   }
   // Keep the extended body aligned with travel, as for driven roadmap
@@ -133,17 +161,6 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
 }
 
 
-// The body standing at an edge's end, turned along the edge; an unknown
-// voxel is not free. An axis-aligned box laid a north-facing body
-// crosswise and shut a 1.3 m SubT tube (2026-10-25).
-VoxelStatus endpointBodyStatus(const ExpandContext& ctx,
-                               const Eigen::Vector3d& end, double heading) {
-  OrientedBox body;
-  body.heading = heading;
-  body.size = ctx.robot_box_size;
-  const Eigen::Vector3d center = end + ctx.robot->offsetForHeading(heading);
-  return orientedBoxPathStatus(*ctx.map, center, center, body, true, nullptr);
-}
 }  // namespace
 
 void expandGraph(GraphManager& graph, Vertex& new_vertex,
@@ -468,10 +485,6 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
       std::atan2(direction.y(), direction.x()));
   const Eigen::Vector3d start = origin + offset;
   const Eigen::Vector3d finish = end + offset;
-  if (ctx.strict_projected_endpoint &&
-      endpointBodyStatus(ctx, end, std::atan2(direction.y(), direction.x())) !=
-          VoxelStatus::kFree)
-    return false;
   const bool hanging = root_edge && ctx.hanging_root_unknown_body_disk.has_value();
   if (hanging && direction.norm() > ctx.hanging_root_edge_length_max + 1e-9)
     return false;
@@ -486,7 +499,8 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
       root_edge && ctx.root_is_robot ? EdgeTravel::kForward : EdgeTravel::kBothWays,
       nullptr, root_edge,
       hanging && ctx.preserve_hanging_root_start_height ? &origin : nullptr,
-      hanging ? &*ctx.hanging_root_unknown_body_disk : nullptr) &&
+      hanging ? &*ctx.hanging_root_unknown_body_disk : nullptr,
+      ctx.strict_projected_endpoint ? &end : nullptr) &&
       (!ctx.projected_edge_admissible || ctx.projected_edge_admissible(projected));
 }
 

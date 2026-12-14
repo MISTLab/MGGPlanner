@@ -277,10 +277,9 @@ std::vector<DroneViewpoint> droneViewpoints(
   };
   collect(false);
   if (result.empty() && params.allow_transit_viewpoints) collect(true);
-  if (params.allow_vertical_viewpoints) {
-    const bool had_floor_views = !result.empty();
+  if (result.empty() && params.allow_vertical_viewpoints) {
     collectVertical(false);
-    if (!had_floor_views && result.empty() && params.allow_transit_viewpoints)
+    if (result.empty() && params.allow_transit_viewpoints)
       collectVertical(true);
   }
   return result;

@@ -95,7 +95,7 @@ class LocalPlannerNode : public rclcpp::Node {
     LocalPlannerNode& node;
   };
   void publishInvalidations(bool plan_after);
-  void publishGrid();
+  void publishGrid(bool force = false);
   std::optional<Eigen::Isometry3d> lookup(const std::string& frame) const;
   /// Logs one native event stamped `seconds` (node clock); a payload p0's
   /// envelope refuses is a warning, never a planning failure.
@@ -118,6 +118,9 @@ class LocalPlannerNode : public rclcpp::Node {
   std::optional<sensor_msgs::msg::CameraInfo> camera_info_;
   bool depth_body_frame_ = false;
   std::int64_t last_depth_ns_ = 0;
+  std::int64_t scan_min_period_ns_ = 0;
+  std::int64_t last_scan_ns_ = 0;
+  std::chrono::steady_clock::time_point last_grid_pub_{};
   /// Input callback time since the last planning cycle, and when the open
   /// callback (or its part after a plan it ran) began.
   std::chrono::steady_clock::duration input_time_{};

@@ -87,6 +87,9 @@ struct LocalPlanInputs {
            guidance_sequence_id = 0;
   std::optional<LocalPathPlan> executing_path;
   bool executing_invalid = false;
+  /// When true, the planner may fast-path re-emit an unchanged, certified
+  /// remaining executing path without running a full lattice search.
+  bool allow_path_reuse = false;
   std::optional<Eigen::Vector3d> target;
   std::vector<Eigen::Vector3d> coarse_route;
   /// Without a target, choose where to go by exploration gain (OmniPlanner's
@@ -233,6 +236,8 @@ class LocalPlanner {
     travel_from_.reset();
     blocked_.reset();
     straight_from_.reset();
+    last_full_search_time_ = {};
+    last_search_target_.reset();
     cache_.flushAll();
   }
   /// The robot stands in the standing disk (StandingStart, which the v2
@@ -340,6 +345,8 @@ class LocalPlanner {
   std::optional<Eigen::Vector2d> blocked_;
   bool straight_next_ = false;
   std::optional<Eigen::Vector2d> straight_from_;
+  std::chrono::steady_clock::time_point last_full_search_time_{};
+  std::optional<Eigen::Vector3d> last_search_target_;
 };
 }  // namespace mgg
 #endif

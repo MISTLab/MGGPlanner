@@ -49,12 +49,17 @@ class AerialLocalPlanner {
                  bool check_under = true) const;
   bool sweepClear(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
                   const Eigen::Vector3d& first, bool check_under = true) const;
+  bool sweepClearInterior(const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+                          const Eigen::Vector3d& first,
+                          bool check_under = true) const;
 
   const MapInterface& map_;
   PlanningParams planning_;
   Eigen::Vector3d body_;
   NoGoZones zones_;
   const char* refusal_ = "";
+  std::chrono::steady_clock::time_point last_full_search_time_{};
+  std::optional<Eigen::Vector3d> last_search_target_;
 };
 }  // namespace mgg
 #endif

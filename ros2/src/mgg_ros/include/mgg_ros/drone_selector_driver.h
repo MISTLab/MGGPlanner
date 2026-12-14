@@ -64,7 +64,7 @@
 namespace mgg_ros {
 
 /// The selector timer's period: at most 10 Hz.
-constexpr double kSelectorPeriodS = 0.1;
+constexpr double kSelectorPeriodS = 0.15;
 constexpr std::size_t kSelectorScanQueueDepth = 10;
 constexpr double kSelectorScanMaxAgeS = 0.5;
 constexpr double kSelectorOdometryStaleS = 0.5;

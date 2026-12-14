@@ -667,6 +667,7 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     return finish();
   }
   // This cycle replans whatever asked for it.
+  const bool replan_was_requested = replan_requested_;
   replan_requested_ = false;
   applyStandingDisk();
   const auto ground_start = Clock::now();
@@ -680,12 +681,17 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     result.reason = "no_transform:" + failed;
     return finish();
   };
+  bool zones_changed = false;
   {
     // Never plan, nor keep a path, without the zones. Their placement can
     // move with every map-to-odometry correction: recheck retained paths.
     const auto zones = zonesInOdom(failed);
     withdrawAgainstZones(zones, failed);
     if (!zones) return blocked();
+    zones_changed = zones->centres() != last_plan_zone_centres_ ||
+                    zones->reaches() != last_plan_zone_reaches_;
+    last_plan_zone_centres_ = zones->centres();
+    last_plan_zone_reaches_ = zones->reaches();
     in.no_go_zones = *zones;
   }
   const bool guided = guidance_ && guidance_->kind == GuidanceKind::kTarget;
@@ -735,6 +741,9 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
   if (executing != retained_.end()) {
     in.executing_path = executing->second.path;
     in.executing_invalid = executing->second.invalid;
+    in.allow_path_reuse = !executing->second.invalid &&
+                          !executing->second.suffix_withdrawn &&
+                          !replan_was_requested && !zones_changed;
     in.progress_m = progressOn(executing_sequence_);
   }
   in.braking = braking_;
