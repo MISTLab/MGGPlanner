@@ -972,8 +972,6 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       [&](const std::vector<Eigen::Vector3d>& edge) {
         ProfileScope timed(in.profile_grid ? &profile.edge_admissibility : nullptr);
         if (!zones_open(edge)) return false;
-        const double edge_drop_margin = checking_root_edge ? 0.0 : search_drop_margin;
-        const StateVec& edge_standing = checking_root_edge ? in.pose : terrain_start;
         for (size_t i = 1; i < edge.size(); ++i) {
           StateVec a, b;
           a << edge[i - 1], 0;
@@ -992,13 +990,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
           for (int k = i == 1 ? 0 : 1; k <= samples; ++k) {
             ProfileScope timed_footprint(in.profile_grid ? &profile.edge_refused_footprints : nullptr);
             const Eigen::Vector3d sample_pt = edge[i - 1] + step * (double(k) / samples);
-            if (!footprintOffRefusedTerrain(
-                    sample_pt, heading, edge_drop_margin, &edge_standing)) {
-              if (checking_root_edge) return false;
+            const bool is_endpoint =
+                !checking_root_edge && i + 1 == edge.size() && k == samples;
+            const double margin = is_endpoint ? search_drop_margin : 0.0;
+            const StateVec& standing = is_endpoint ? terrain_start : in.pose;
+            if (!footprintOffRefusedTerrain(sample_pt, heading, margin, &standing)) {
+              if (!is_endpoint) return false;
               const auto there = bodyHasBeenAt(sample_pt.head<2>(), heading);
               if (!there ||
                   !footprintOffRefusedTerrain(there->pose.head<3>(), there->pose[3],
-                                              edge_drop_margin, &edge_standing, &*there))
+                                              margin, &standing, &*there))
                 return false;
             }
           }
@@ -1040,9 +1041,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   if (!roam && aim) {
     options.heuristic_target = aim->head<2>();
     options.stop_after_goal_settled = 24;
-    options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(100)));
+    options.deadline = std::min(
+        deadline,
+        budgetDeadline(std::chrono::milliseconds(prefix.poses.empty() ? 170 : 100)));
   } else {
-    options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(65)));
+    options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(170)));
   }
   options.root_connection_radius_m = hanging_root
       ? std::max(0.6, standing_->radius) : 0.6;

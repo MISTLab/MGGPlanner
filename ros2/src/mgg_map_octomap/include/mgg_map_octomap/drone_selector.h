@@ -66,7 +66,7 @@ struct DroneSelectorParams {
   double v_max_mps = std::numeric_limits<double>::quiet_NaN();
   double yaw_rate_max_rps = std::numeric_limits<double>::quiet_NaN();
   /// The cycle budget the driver turns into cycle()'s `expired`.
-  double deadline_ms = 25;
+  double deadline_ms = 60;
 };
 
 struct SelectorReport {
