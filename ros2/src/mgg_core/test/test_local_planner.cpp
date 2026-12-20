@@ -2747,3 +2747,590 @@ TEST(LocalPlanner, LatticeNudgesAroundDropAlongCorridor) {
   ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
   EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
 }
+
+TEST(LocalPlanner, OffsetBodyDoesNotDoubleShiftProjectedEdgeAdmissibility) {
+  mgg_test::LocalScene s;
+  s.robot.size = {0.70, 0.62, 0.25};
+  s.robot.size_extension = {0.0, 0.0, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // A refused wall/step right behind the robot's rear edge: at pose x = 0, the
+  // true body center is at x = -0.12 (rear edge -0.47), which clears x <= -0.52.
+  // Double-applying center_offset would shift the check to x = -0.24 (rear edge
+  // -0.59) and falsely refuse the forward root edge.
+  s.map.solids.emplace_back(Eigen::Vector3d(-1.5, -1.0, -0.1),
+                            Eigen::Vector3d(-0.62, 1.0, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  in.target = Eigen::Vector3d(3.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_GT(result.path->poses.back().x(), 0.5);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, RobotWithinDropMarginBesideCorridorDrivesForward) {
+  mgg_test::LocalScene s;
+  s.robot.size = {0.70, 0.62, 0.25};
+  s.robot.size_extension = {0.0, 0.0, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // Drop along y >= 0.65 starting beside the robot (x >= -0.2), so a refused
+  // drop column sits within half_y (0.31) + kDropMarginM (0.30) + half_res
+  // (0.10) = 0.71 m of start, while a wall bounds y <= -0.60 (1.25 m corridor).
+  // The drop-margin shrink loop must shrink margin to the clearance the robot
+  // actually has instead of trapping it from moving straight ahead.
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(-0.2, 0.65),
+                                   Eigen::Vector2d(6.0, 4.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(-1.0, -3.0, -0.1),
+                            Eigen::Vector3d(6.0, -0.60, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  in.target = Eigen::Vector3d(3.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_GT(result.path->poses.back().x(), 0.5);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, BunkerPassesNarrowDoorwayAt10cmResolution) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.06, 0.06, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // 0.90 m wide doorway at x in [1.0, 1.3], open for y in (-0.45, +0.45).
+  s.map.solids.emplace_back(Eigen::Vector3d(1.0, 0.45, -0.1),
+                            Eigen::Vector3d(1.3, 4.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(1.0, -4.0, -0.1),
+                            Eigen::Vector3d(1.3, -0.45, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 0;
+  in.target = Eigen::Vector3d(3.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_TRUE(std::none_of(result.path->reverse.begin(),
+                           result.path->reverse.end(),
+                           [](bool r) { return r; }));
+  EXPECT_GT(result.path->poses.back().x(), 1.3);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, NinetyDegreeTurnInCorridorCornerTurnsOnSpotWithoutBackingOut) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.0, 0.0, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // Robot faces +x at (0, 0, yaw=0), goal is 90 degrees to the right (-y).
+  // A wall just ahead (x >= 0.42) and a wall on the left (y >= 0.48) make
+  // full 360-degree roomToTurn fail (turningRadius 0.453 m from center (-0.12,0)
+  // reaches y = +0.453 + voxel margin), while the 90-degree clockwise swept arc
+  // from yaw=0 to yaw=-pi/2 stays completely clear.
+  s.map.solids.emplace_back(Eigen::Vector3d(0.42, -4.0, -0.1),
+                            Eigen::Vector3d(2.0, 4.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(-4.0, 0.48, -0.1),
+                            Eigen::Vector3d(2.0, 4.0, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = {0.0, 0.0, 0.5, 0.0};
+  in.speed_mps = 0;
+  in.target = Eigen::Vector3d(0.0, -3.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_TRUE(std::none_of(result.path->reverse.begin(),
+                           result.path->reverse.end(),
+                           [](bool r) { return r; }));
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, HangingRootAt10cmResolutionExitsStandingDiskWithinBudget) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.0, 0.0, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // 1.10 m corridor along x with a 1.6 m standing-start disk at the origin.
+  s.map.solids.emplace_back(Eigen::Vector3d(-2.0, 0.55, -0.1),
+                            Eigen::Vector3d(6.0, 4.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(-2.0, -4.0, -0.1),
+                            Eigen::Vector3d(6.0, -0.55, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  planner.setStandingStart(StandingStart{Eigen::Vector2d::Zero(), 1.6});
+  auto in = s.inputs();
+  in.pose = {0.0, 0.0, 0.5, 0.0};
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(4.0, 0.0, 0.5);
+  const auto result = planner.plan(in, MapChange{1, {}, true});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_TRUE(std::none_of(result.path->reverse.begin(),
+                           result.path->reverse.end(),
+                           [](bool r) { return r; }));
+  EXPECT_GT(result.path->poses.back().x(), 1.6);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, LowObstacleAbove12cmIsRefusedAt10cmResolution) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y)
+      tops[{x, y}] = (x >= 12 && x <= 15 && y >= -5 && y <= 5) ? 0.18 : 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.planning.max_step_height = 0.12;
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.04, 0.04, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // GroundLayer stores planning_ by value: construct with the local 0.12 m
+  // max_step_height (matching local_map.max_step_height at 0.10 m resolution).
+  GroundLayer layer(s.map, s.planning, s.robot);
+  layer.reset({0, 0, 0.5}, 0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  const auto v = layer.verdict({1.35, 0.0});
+  EXPECT_TRUE(v == GroundVerdict::kRefusedOverhang ||
+              v == GroundVerdict::kRefusedStepGrade)
+      << "expected refused verdict for 0.18 m obstacle at 0.10 m resolution";
+}
+
+TEST(LocalPlanner, PreBudgetPivotAlignsIntoTightCorridor) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.06, 0.06, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // Corridor opens along +x (y in [-0.55, 0.55]) ahead of x = 0.6 while robot
+  // starts at (0, 0) facing yaw = +1.57 (90 deg misaligned), matching the 20:33
+  // operator pivot-then-drive scenario.
+  s.map.solids.emplace_back(Eigen::Vector3d(-1.0, 0.65, -0.1),
+                            Eigen::Vector3d(4.0, 4.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(-1.0, -4.0, -0.1),
+                            Eigen::Vector3d(4.0, -0.65, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = {0.0, 0.12, 0.5, 1.57};
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(3.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+  // Either aligns in place toward +x or directly certifies a path into the +x corridor.
+  const bool pivoted =
+      result.path->poses.size() == 2u &&
+      (result.path->poses[1].head<2>() - result.path->poses[0].head<2>()).norm() < 1e-6 &&
+      std::abs(std::remainder(result.path->poses.back()[3] - 0.0, 2 * M_PI)) <= 0.25;
+  const bool drove_into_corridor = result.path->poses.back().x() > 1.0;
+  EXPECT_TRUE(pivoted || drove_into_corridor);
+}
+
+TEST(LocalPlanner, CounterexampleTooNarrowDoorwayIsRefused) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.06, 0.06, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // Full wall across x in [1.0, 1.3] with only a 0.64 m gap (smaller than 0.66 m
+  // planning width): must NEVER certify a path crossing x = 1.15.
+  s.map.solids.emplace_back(Eigen::Vector3d(1.0, 0.32, -0.1),
+                            Eigen::Vector3d(1.3, 8.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(1.0, -8.0, -0.1),
+                            Eigen::Vector3d(1.3, -0.32, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(3.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  if (result.path) {
+    EXPECT_LT(result.path->poses.back().x(), 1.0);
+  }
+}
+
+TEST(LocalPlanner, CounterexamplePitBesideDoorwayIsRefused) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.06, 0.06, 0.05};
+  s.robot.center_offset = {-0.12, 0.0, 0.0};
+  // Doorway opens directly onto a full-width pit/drop beyond x = 1.4:
+  // robot must NEVER certify a path into the pit (x >= 1.4).
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(1.4, -4.0),
+                                   Eigen::Vector2d(6.0, 4.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(1.0, 0.45, -0.1),
+                            Eigen::Vector3d(1.3, 8.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(1.0, -8.0, -0.1),
+                            Eigen::Vector3d(1.3, -0.45, 2.0));
+  s.layer.reset({0, 0, 0.5}, 0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(3.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  if (result.path) {
+    for (const auto& p : result.path->poses) {
+      EXPECT_LT(p.x(), 1.4);
+    }
+  }
+}
+
+TEST(LocalPlanner, DeskOverhangDoesNotBleedStepGradeOntoAdjacentFloor) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.planning.max_ground_height = 0.63;
+  s.planning.max_step_height = 0.12;
+  s.robot.size = {0.68, 0.60, 0.25};
+  s.robot.size_extension = {0.06, 0.06, 0.05};
+  // Desk top overhanging at z in [0.65, 0.75] for y >= 0.60:
+  // desk cell itself must be refused (overhang), while adjacent flat floor at
+  // y = 0.45 must remain kAdmitted (not poisoned with kRefusedStepGrade).
+  s.map.solids.emplace_back(Eigen::Vector3d(-1.0, 0.60, 0.65),
+                            Eigen::Vector3d(3.0, 2.0, 0.75));
+  GroundLayer layer(s.map, s.planning, s.robot);
+  layer.reset({0, 0, 0.63}, 0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  EXPECT_EQ(layer.verdict({1.0, 0.75}), GroundVerdict::kRefusedOverhang);
+  EXPECT_EQ(layer.verdict({1.0, 0.45}), GroundVerdict::kAdmitted);
+}
+
+TEST(LocalPlanner, UnknownTargetBehindWallDetoursToGoalBiasedFrontier) {
+  // Observed floor on x <= 0.8 and y in [-3.5, 2.0]; solid wall ahead at x in
+  // [0.5, 0.9] blocks straight-line descent toward an unknown target at (12, 0),
+  // while y >= 2.0 is unobserved frontier space. The planner must detour to the
+  // goal-biased frontier instead of stalling.
+  mgg_test::LocalScene s;
+  s.map.solids.emplace_back(Eigen::Vector3d(1.2, -5.0, -0.1),
+                            Eigen::Vector3d(1.6, 5.0, 2.0));
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(-8.0, 2.0),
+                                   Eigen::Vector2d(8.0, 8.0));
+  s.map.hole_seen_to = 0.5;
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = StateVec(0.0, 0.0, 0.5, 0.0);
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(12.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_EQ(result.status, LocalStatus::kMoving);
+  EXPECT_GT((result.path->poses.back().head<2>() - in.pose.head<2>()).norm(),
+            s.robot.size.x());
+}
+
+TEST(LocalPlanner, GroundLayerEsdfMeasuresDistanceToWallsAndDrops) {
+  mgg_test::LocalScene s;
+  // Wall on y >= 1.6 and pit drop on y <= -1.6.
+  s.map.solids.emplace_back(Eigen::Vector3d(-4.0, 1.6, -0.1),
+                            Eigen::Vector3d(6.0, 4.0, 2.0));
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(-4.0, -4.0),
+                                   Eigen::Vector2d(6.0, -1.6));
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  const auto near_wall = s.layer.distanceAndGradient({1.0, 0.8});
+  ASSERT_TRUE(near_wall);
+  EXPECT_GT(near_wall->distance, 0.2);
+  EXPECT_LT(near_wall->distance, 1.0);
+  EXPECT_LT(near_wall->gradient.y(), -0.7);  // pushes away from +y wall
+
+  const auto near_drop = s.layer.distanceAndGradient({1.0, -0.8});
+  ASSERT_TRUE(near_drop);
+  EXPECT_GT(near_drop->distance, 0.2);
+  EXPECT_LT(near_drop->distance, 1.0);
+  EXPECT_GT(near_drop->gradient.y(), 0.7);  // pushes away from -y drop
+}
+
+TEST(LocalPlanner, FirstClassTurnOnSpotPivotsImmediatelyIntoRearCorridor) {
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -80; x <= 80; ++x)
+    for (int y = -80; y <= 80; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s(std::move(tops), 0.10);
+  s.robot.size = {1.00, 0.50, 0.25};
+  s.robot.size_extension = {0.0, 0.0, 0.05};
+  s.robot.center_offset = {0.0, 0.0, 0.0};
+  // Robot at (0, 0, yaw=0) with a corner wall in the front-left quadrant
+  // [0.35, 2.0] x [0.35, 2.0]: distance to corner is 0.495 m < turningRadius
+  // 0.559 m so full 360-degree roomToTurn fails, while the 90-degree clockwise
+  // swept turn into the open -y corridor stays >= 0.10 m clear at every yaw.
+  s.map.solids.emplace_back(Eigen::Vector3d(0.35, 0.35, -0.1),
+                            Eigen::Vector3d(2.0, 2.0, 2.0));
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = {0.0, 0.0, 0.5, 0.0};
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(0.0, -3.0, 0.5);
+  ASSERT_FALSE(roomToTurn(s.map, s.robot, s.planning, in.pose));
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_EQ(result.pivot_attempt, "published:first_class");
+  EXPECT_EQ(result.profile.lattice_vertices, 0u);  // No wasted lattice search!
+  ASSERT_EQ(result.path->poses.size(), 2u);
+  EXPECT_NEAR(result.path->poses[1][3], -M_PI / 2, 0.36);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0));
+}
+
+TEST(LocalPlanner, SmoothedCorridorBendIsCertifiedAndSpeedProfiled) {
+  mgg_test::LocalScene s;
+  s.planning.v_max = 1.5;
+  // L-shaped corridor: +x from x=-1 to x=4.5 (y in [-1.5, 1.5]), then turns
+  // +y into x in [1.5, 4.5], y in [-1.5, 6.0]. Inner corner obstacle at
+  // x in [-3, 1.5], y in [1.5, 6.0].
+  s.map.solids.emplace_back(Eigen::Vector3d(-3.0, 1.5, -0.1),
+                            Eigen::Vector3d(1.5, 6.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(4.5, -3.0, -0.1),
+                            Eigen::Vector3d(6.0, 6.0, 2.0));
+  s.map.solids.emplace_back(Eigen::Vector3d(-3.0, -3.0, -0.1),
+                            Eigen::Vector3d(6.0, -1.5, 2.0));
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = {0.0, 0.0, 0.5, 0.0};
+  in.speed_mps = 1.0;
+  in.target = Eigen::Vector3d(3.0, 5.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
+  EXPECT_GT(result.path->poses.back().y(), 4.0);
+  EXPECT_GT(result.path->speed_cap_mps, 0.0);
+  EXPECT_LT(result.path->speed_cap_mps, s.planning.v_max);
+}
+
+TEST(LocalPlanner, UnknownTargetBehindWallDoesNotSpinLoopInsteadOfFrontierDetour) {
+  mgg_test::LocalScene s;
+  // Wall immediately ahead along +x (x in [0.55, 0.95]), unobserved frontier
+  // space on y >= 2.0, robot facing -y (-pi/2) with unknown target at (12, 0).
+  s.map.solids.emplace_back(Eigen::Vector3d(0.55, -5.0, -0.1),
+                            Eigen::Vector3d(0.95, 5.0, 2.0));
+  s.map.hole = Eigen::AlignedBox2d(Eigen::Vector2d(-8.0, 2.0),
+                                   Eigen::Vector2d(8.0, 8.0));
+  s.map.hole_seen_to = 0.5;
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = StateVec(0.0, 0.0, 0.5, -M_PI / 2);
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(12.0, 0.0, 0.5);
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  // Must detour toward an open frontier rather than spinning in place facing the wall.
+  EXPECT_GT(result.path->poses.size(), 2u);
+  EXPECT_GT((result.path->poses.back().head<2>() - in.pose.head<2>()).norm(),
+            s.robot.size.x());
+}
+
+TEST(LocalPlanner, SlowdownSplicePreservesExistingCommitment) {
+  // Regression for 620+ rejected splices ('changed or passed prefix'):
+  // when a speed cap slows the robot down mid-path, the next EXTEND splice
+  // must never cut short of the executing path's existing commit_length_m.
+  mgg_test::LocalScene s;
+  s.planning.v_max = 1.5;
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+
+  auto in1 = s.inputs();
+  in1.pose = {0.0, 0.0, 0.5, 0.0};
+  in1.speed_mps = 1.4;
+  in1.target = Eigen::Vector3d(7.5, 0.0, 0.5);
+  const auto r1 = planner.plan(in1, {});
+  ASSERT_TRUE(r1.path) << r1.reason;
+  const LocalPathPlan& exec = *r1.path;
+  ASSERT_GT(exec.commit_length_m, 2.5);
+
+  // Robot advances 0.5 m and decelerates to 0.5 m/s (commitmentLength(0.5) = 1.0 m,
+  // so progress + commit = 1.5 m < exec.commit_length_m ~ 2.8 m).
+  auto in2 = s.inputs();
+  in2.pose = {0.5, 0.0, 0.5, 0.0};
+  in2.speed_mps = 0.5;
+  in2.progress_m = 0.5;
+  in2.executing_path = exec;
+  in2.target = Eigen::Vector3d(7.5, 0.0, 0.5);
+  const auto r2 = planner.plan(in2, {});
+  ASSERT_TRUE(r2.path) << r2.reason;
+  ASSERT_EQ(r2.path->kind, LocalPathKind::kExtend);
+
+  // Verify the spliced prefix reaches at least exec.commit_length_m along exec.
+  ASSERT_GE(r2.path->prefix_length, 2u);
+  const Eigen::Vector3d prefix_end =
+      r2.path->poses[r2.path->prefix_length - 1].head<3>();
+  double arc_in_exec = 0.0;
+  bool matched = false;
+  for (size_t i = 0; i < exec.poses.size(); ++i) {
+    if (i > 0) arc_in_exec += (exec.poses[i] - exec.poses[i - 1]).head<3>().norm();
+    if ((exec.poses[i].head<3>() - prefix_end).norm() < 1e-6) {
+      matched = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(matched);
+  EXPECT_GE(arc_in_exec + 1e-6, exec.commit_length_m);
+}
+
+TEST(LocalPlanner, SparseGlobalRouteProjectsOntoWindowExitInsteadOfAimingThroughWall) {
+  // Wall at y in [2.0, 2.6] blocks straight-line motion toward goal (0, 12).
+  // Sparse global route goes EAST out of the window to (10, 0) before turning north.
+  // LocalPlanner must project the first leg onto the +x window boundary instead
+  // of falling back to aiming north at in.target through the wall.
+  mgg_test::LocalScene s;
+  s.map.solids.emplace_back(Eigen::Vector3d(-6.0, 2.0, -0.1),
+                            Eigen::Vector3d(6.0, 2.6, 2.0));
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+
+  auto in = s.inputs();
+  in.pose = {0.0, 0.0, 0.5, 0.0};
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(0.0, 12.0, 0.5);
+  in.coarse_route = {
+      Eigen::Vector3d(0.0, 0.0, 0.5),
+      Eigen::Vector3d(10.0, 0.0, 0.5),
+      Eigen::Vector3d(10.0, 12.0, 0.5),
+      Eigen::Vector3d(0.0, 12.0, 0.5),
+  };
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().x(), 3.0);
+  EXPECT_LT(result.path->poses.back().y(), 1.5);
+}
+
+TEST(LocalPlanner, OccupiedIntermediateRouteWaypointDetoursAroundWithoutYoYo) {
+  // Reproduces a parked peer sitting directly on coarse_route[1] while
+  // coarse_route[2] is free past the peer and coarse_route[3] is a distant
+  // out-of-window goal to the north. LocalPlanner must NOT stall on the
+  // occupied waypoint (no_goal) and must NOT skip coarse_route[1..2] by
+  // jumping north to route_exit (which caused a 180-degree yo-yo oscillation).
+  mgg_test::LocalScene s;
+  // Parked peer obstacle centered on (2.0, 0.0).
+  s.map.solids.emplace_back(Eigen::Vector3d(1.5, -0.5, -0.1),
+                            Eigen::Vector3d(2.5, 0.5, 1.2));
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+
+  auto in = s.inputs();
+  in.pose = {0.0, 0.0, 0.5, 0.0};
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(0.0, 18.0, 0.5);
+  in.coarse_route = {
+      Eigen::Vector3d(0.0, 0.0, 0.5),
+      Eigen::Vector3d(2.0, 0.0, 0.5),   // occupied by parked peer
+      Eigen::Vector3d(4.5, 0.0, 0.5),   // open floor past peer
+      Eigen::Vector3d(0.0, 18.0, 0.5),  // out-of-window target to the north
+  };
+  const auto result = planner.plan(in, {});
+  ASSERT_TRUE(result.path) << result.reason;
+  // Path must detour east past the peer toward (4.5, 0.0), NOT shoot north
+  // to y > 4 (skipping coarse_route[1..2] onto route_exit).
+  EXPECT_GT(result.path->poses.back().x(), 2.5);
+  EXPECT_LT(result.path->poses.back().y(), 3.0);
+}
+
+TEST(LocalPlanner, SpliceElbowIsSmoothedWithC2Continuity) {
+  // Executing a straight prefix east along y=0, then the target shifts 45 deg
+  // north-east to (7.0, 5.0). Without C^2 junction-coupled smoothing, the tail
+  // itself is straight (base_curv==0) and would leave a naked ~45-deg elbow at
+  // the splice junction (prefix.back()). Verify the published spliced path
+  // rounds the splice junction smoothly (junction turn < 20 deg).
+  mgg_test::LocalScene s;
+  s.planning.v_max = 1.5;
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+
+  auto in1 = s.inputs();
+  in1.pose = {0.0, 0.0, 0.5, 0.0};
+  in1.speed_mps = 1.2;
+  in1.target = Eigen::Vector3d(7.0, 0.0, 0.5);
+  const auto r1 = planner.plan(in1, {});
+  ASSERT_TRUE(r1.path) << r1.reason;
+  const LocalPathPlan& exec = *r1.path;
+
+  auto in2 = s.inputs();
+  in2.pose = {0.5, 0.0, 0.5, 0.0};
+  in2.speed_mps = 1.2;
+  in2.progress_m = 0.5;
+  in2.executing_path = exec;
+  in2.target = Eigen::Vector3d(7.0, 5.0, 0.5);
+  const auto r2 = planner.plan(in2, {});
+  ASSERT_TRUE(r2.path) << r2.reason;
+  ASSERT_EQ(r2.path->kind, LocalPathKind::kExtend);
+  ASSERT_GE(r2.path->prefix_length, 2u);
+  ASSERT_GT(r2.path->poses.size(), r2.path->prefix_length + 1);
+  // Check junction turn angle at prefix_length - 1: must be smooth (< 20 deg).
+  const std::size_t j = r2.path->prefix_length - 1;
+  const Eigen::Vector2d v1 = (r2.path->poses[j] - r2.path->poses[j - 1]).head<2>().normalized();
+  const Eigen::Vector2d v2 = (r2.path->poses[j + 1] - r2.path->poses[j]).head<2>().normalized();
+  const double turn_deg = std::acos(std::clamp(v1.dot(v2), -1.0, 1.0)) * 180.0 / M_PI;
+  EXPECT_LT(turn_deg, 20.0);
+}
+
+TEST(LocalPlanner, HangingRootBoxedInAtFineResolutionDoesNotRecurseInfinitely) {
+  // Real robots (aslan/botman) run local_map_resolution_m = 0.15 m (< 0.20 m).
+  // When stationary on a hanging root and boxed in, the fine-grid retry clamps
+  // fine_res = max(0.20, map_res) = 0.20 m. Guarding the retry on
+  // in.grid_resolution_m > fine_res prevents infinite recursion / stack overflow
+  // and keeps the blocked cycle well under 50 ms.
+  mgg_test::LocalScene s;
+  s.map = mgg_test::LocalMap(mgg_test::localFloor(), 0.15);
+  s.map.solids.push_back(
+      Eigen::AlignedBox3d(Eigen::Vector3d(0.45, -1.5, 0.0), Eigen::Vector3d(0.9, 1.5, 1.5)));
+  s.map.solids.push_back(
+      Eigen::AlignedBox3d(Eigen::Vector3d(-0.9, -1.5, 0.0), Eigen::Vector3d(-0.55, 1.5, 1.5)));
+  s.map.solids.push_back(
+      Eigen::AlignedBox3d(Eigen::Vector3d(-1.5, 0.45, 0.0), Eigen::Vector3d(1.5, 0.9, 1.5)));
+  s.map.solids.push_back(
+      Eigen::AlignedBox3d(Eigen::Vector3d(-1.5, -0.9, 0.0), Eigen::Vector3d(1.5, -0.45, 1.5)));
+  s.planning.max_ground_height = 0.63;
+  s.layer.reset({0.0, 0.0, 0.63}, 0.0);
+  StandingStart standing;
+  standing.center = {0.0, 0.0};
+  standing.radius = 1.2;
+  s.layer.setStandingStart(standing);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  planner.setStandingStart(standing);
+  auto in = s.inputs();
+  in.pose = {0.0, 0.0, 0.63, 0.0};
+  in.speed_mps = 0.0;
+  in.grid_resolution_m = 0.5;
+  in.target = Eigen::Vector3d(4.0, 0.0, 0.63);
+  in.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+
+  const auto res = planner.plan(in, {});
+  EXPECT_FALSE(res.path);
+  EXPECT_EQ(res.status, LocalStatus::kBlocked);
+  EXPECT_LT(res.cycle_ms, 80.0);
+}

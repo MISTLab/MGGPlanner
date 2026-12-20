@@ -110,10 +110,11 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
         ctx, *strict_endpoint,
         std::atan2(end.y() - start.y(), end.x() - start.x()));
     if (ep != VoxelStatus::kFree) {
+      const auto es = ep == VoxelStatus::kUnknown
+                          ? ProjectedEdgeStatus::kUnknown
+                          : ProjectedEdgeStatus::kOccupied;
+      ++rep.edge_status[static_cast<int>(es)];
       if (cacheable) {
-        const auto es = ep == VoxelStatus::kUnknown
-                            ? ProjectedEdgeStatus::kUnknown
-                            : ProjectedEdgeStatus::kOccupied;
         ctx.edge_verdicts->add(key, {es, {}});
       }
       return false;
@@ -496,7 +497,7 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
       ctx, start, finish, hanging,
       root_edge && ctx.preserve_hanging_root_start_height,
       projected, report, ctx.stop_at_unknown,
-      root_edge && ctx.root_is_robot ? EdgeTravel::kForward : EdgeTravel::kBothWays,
+      EdgeTravel::kForward,
       nullptr, root_edge,
       hanging && ctx.preserve_hanging_root_start_height ? &origin : nullptr,
       hanging ? &*ctx.hanging_root_unknown_body_disk : nullptr,

@@ -115,17 +115,42 @@ bool PlannerNode::droneFlownRoute(const Eigen::Vector3d& goal,
   const Eigen::Isometry3d deployment_from_navigation =
       active->deployment_from_component * active->component_from_navigation;
   const Eigen::Isometry3d navigation_from_deployment = deployment_from_navigation.inverse();
-  const auto way = drone_flown_.route(deployment_from_navigation * current_state_.head<3>(),
-                                      deployment_from_navigation * goal);
+  const Eigen::Vector3d dep_here = deployment_from_navigation * current_state_.head<3>();
+  const Eigen::Vector3d dep_goal = deployment_from_navigation * goal;
+  auto way = drone_flown_.routeClosestReachable(dep_here, dep_goal);
+  // If the goal is not on/near the drone's own flown trail (e.g., operator
+  // clicked on terrain explored by ground or other aerial peers), augment with
+  // peer trails (aerial as flown, ground lifted by aerial_home_height_m) so the
+  // drone routes along explored corridors and stairwells instead of into walls.
+  const double own_gap = way.empty()
+      ? std::numeric_limits<double>::infinity()
+      : (way.back() - dep_goal).norm();
+  if (own_gap > 2.5) {
+    const auto peer_trails = dronePeerTrails();
+    if (!peer_trails.empty()) {
+      mgg::FlownGraph combined = drone_flown_;
+      if (combined.empty()) combined.add(dep_here);
+      for (const auto& trail : peer_trails) combined.addTrail(trail);
+      const auto peer_way = combined.routeClosestReachable(dep_here, dep_goal);
+      if (!peer_way.empty() &&
+          (peer_way.back() - dep_goal).norm() + 1e-3 < own_gap) {
+        way = peer_way;
+      }
+    }
+  }
   if (way.empty()) return false;
   const auto add = [&](const Eigen::Vector3d& placed) {
     geometry_msgs::msg::Point point;
     point.x = placed.x(); point.y = placed.y(); point.z = placed.z();
     route.push_back(point);
   };
-  // From the drone, not from the trail's node nearest it: it is within a
-  // step of it, and flying to it first would be flying back.
-  for (std::size_t i = 1; i < way.size(); ++i) add(navigation_from_deployment * way[i]);
+  // Skip way[0] when it is within a step of the drone (flying back to it would
+  // backtrack); keep it when the drone drifted off the trail so it rejoins
+  // cleanly instead of cutting across a wall.
+  const std::size_t start_i =
+      ((way.front() - dep_here).norm() <= 1.5) ? 1 : 0;
+  for (std::size_t i = start_i; i < way.size(); ++i)
+    add(navigation_from_deployment * way[i]);
   add(goal);
   return true;
 }

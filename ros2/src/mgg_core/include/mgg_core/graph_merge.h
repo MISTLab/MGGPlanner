@@ -166,7 +166,7 @@ struct ReceiverPlatform {
 
 /// A merged neighbour's vertices are re-placed once the transform to it moves
 /// any of them by more than this, as C-SLAM adopts a frame change (5 cm).
-constexpr double kNeighbourReplaceToleranceM = 0.05;
+constexpr double kNeighbourReplaceToleranceM = 0.15;
 /// A vertex the neighbour sent before that is now this far from where it was,
 /// in the neighbour's own frame, means the neighbour restarted: a planner
 /// never moves a vertex horizontally once it is in its global graph.

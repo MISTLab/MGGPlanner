@@ -48,7 +48,8 @@ void FlownGraph::add(const Eigen::Vector3d& position) {
   at_ = next;
 }
 
-void FlownGraph::addTrail(const std::vector<Eigen::Vector3d>& trail, double bridge_m) {
+void FlownGraph::addTrail(const std::vector<Eigen::Vector3d>& trail,
+                          double bridge_m, double max_step_m) {
   const std::size_t existing = nodes_.size();
   const auto link = [&](std::size_t a, std::size_t b) {
     if (a == b) return;
@@ -76,15 +77,12 @@ void FlownGraph::addTrail(const std::vector<Eigen::Vector3d>& trail, double brid
         links_.emplace_back();
       }
     }
-    if (prev && (nodes_[*prev] - nodes_[next]).norm() <= kGapM) link(*prev, next);
+    if (prev && (nodes_[*prev] - nodes_[next]).norm() <= max_step_m) link(*prev, next);
     if (existing > 0 && bridge_m > 0.0) {
-      std::size_t best = 0;
-      double best_sq = std::numeric_limits<double>::infinity();
+      const double bridge_sq = bridge_m * bridge_m;
       for (std::size_t i = 0; i < existing; ++i) {
-        const double sq = (nodes_[i] - nodes_[next]).squaredNorm();
-        if (sq < best_sq) best = i, best_sq = sq;
+        if ((nodes_[i] - nodes_[next]).squaredNorm() <= bridge_sq) link(i, next);
       }
-      if (best_sq <= bridge_m * bridge_m) link(best, next);
     }
     prev = next;
   }
@@ -127,6 +125,31 @@ std::vector<Eigen::Vector3d> FlownGraph::route(const Eigen::Vector3d& from,
   const auto parent = search(start, cost);
   if (!std::isfinite(cost[end])) return way;
   for (int i = static_cast<int>(end); i >= 0; i = parent[i]) way.push_back(nodes_[i]);
+  std::reverse(way.begin(), way.end());
+  return way;
+}
+
+std::vector<Eigen::Vector3d> FlownGraph::routeClosestReachable(
+    const Eigen::Vector3d& from, const Eigen::Vector3d& to) const {
+  std::vector<Eigen::Vector3d> way;
+  if (nodes_.empty()) return way;
+  std::vector<double> cost;
+  const std::size_t start = nearest(from);
+  const auto parent = search(start, cost);
+  std::size_t best = start;
+  double best_sq = (nodes_[start] - to).squaredNorm();
+  double best_cost = 0.0;
+  for (std::size_t i = 0; i < nodes_.size(); ++i) {
+    if (!std::isfinite(cost[i])) continue;
+    const double sq = (nodes_[i] - to).squaredNorm();
+    if (sq + 1e-9 < best_sq ||
+        (std::abs(sq - best_sq) <= 1e-9 && cost[i] < best_cost)) {
+      best = i;
+      best_sq = sq;
+      best_cost = cost[i];
+    }
+  }
+  for (int i = static_cast<int>(best); i >= 0; i = parent[i]) way.push_back(nodes_[i]);
   std::reverse(way.begin(), way.end());
   return way;
 }

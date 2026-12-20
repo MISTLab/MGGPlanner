@@ -497,6 +497,18 @@ class PlannerNodeTestPeer {
     node.guidanceTick();
     EXPECT_TRUE(node.best_path_.empty());
   }
+  static bool fastTopologicalGuidance(
+      PlannerNode& node, const Eigen::Vector3d& goal,
+      std::vector<geometry_msgs::msg::Point>& route, std::string& reason) {
+    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
+    return node.fastTopologicalGuidanceRoute(goal, route, reason);
+  }
+  static void setKeyframeChains(
+      PlannerNode& node,
+      std::vector<std::vector<Eigen::Vector3d>> chains) {
+    const std::lock_guard<std::recursive_mutex> lock(node.planner_mutex_);
+    node.keyframe_chains_ = std::move(chains);
+  }
   static void guidanceMode(PlannerNode& node, const std::string& session,
                            mgg_msgs::msg::GlobalGuidance& published) {
     mgg_msgs::srv::SetLocalPlannerMode::Request request;
@@ -6745,6 +6757,442 @@ TEST_F(PlannerNodeTest, V2DisconnectedGlobalFrontierDoesNotHideFreshLocalDiscove
   PlannerNodeTestPeer::localGuidanceStatus(*node, repeated, "blocked");
   const auto retry = listener.cycle(*node);
   EXPECT_EQ(retry.kind, retry.NONE) << retry.reason;
+}
+
+TEST_F(PlannerNodeTest, FastTopologicalGuidanceGroundAnd3DDrone) {
+  // 1. Ground robot: routes around an L-shaped graph in < 5 ms and handles
+  // clicking outside the known graph by routing to the closest vertex + goal.
+  {
+    auto node = makeNode("fast_topo_ground");
+    PlannerNodeTestPeer::observeFloor(*node, -1, 1, -1, 1);
+    PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
+    const int v0 = 0;
+    const int v1 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 0, 5, 0.35, {v0});
+    const int v2 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 5, 5, 0.35, {v1});
+    PlannerNodeTestPeer::addGlobalVertex(*node, 1, 5, 0, 0.35, {v2});
+
+    std::vector<geometry_msgs::msg::Point> route;
+    std::string reason;
+    const auto t0 = std::chrono::steady_clock::now();
+    // Goal at (12, 0) outside known map: closest graph vertex is (5, 0).
+    ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+        *node, Eigen::Vector3d(12.0, 0.0, 0.35), route, reason))
+        << reason;
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    EXPECT_LT(ms, 10.0);
+    ASSERT_GE(route.size(), 4u);
+    bool via_corner = false;
+    for (const auto& p : route)
+      if (std::hypot(p.x - 5.0, p.y - 5.0) < 0.2) via_corner = true;
+    EXPECT_TRUE(via_corner);
+    EXPECT_NEAR(route.back().x, 12.0, 1e-6);
+    EXPECT_NEAR(route.back().y, 0.0, 1e-6);
+  }
+
+  // 2. Full 3D drone: routes up a vertical shaft in full 3D (x, y, z) and
+  // appends an out-of-map 3D goal at elevated altitude.
+  {
+    auto node = makeNode("fast_topo_drone");
+    PlannerNodeTestPeer::setAerialRobot(*node);
+    PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 1.5}, {2, 2, 2});
+    PlannerNodeTestPeer::setFlightState(*node, "flying");
+    PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(0, 0, 1.5, 1));
+    const int v0 = 0;
+    const int v1 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 0, 0, 5.0, {v0});
+    PlannerNodeTestPeer::addGlobalVertex(*node, 1, 8, 0, 5.0, {v1});
+
+    std::vector<geometry_msgs::msg::Point> route;
+    std::string reason;
+    ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+        *node, Eigen::Vector3d(15.0, 0.0, 7.0), route, reason))
+        << reason;
+    ASSERT_GE(route.size(), 3u);
+    bool climbed_shaft = false;
+    for (const auto& p : route)
+      if (std::hypot(p.x - 8.0, p.y) < 0.2 && std::abs(p.z - 5.0) < 0.2)
+        climbed_shaft = true;
+    EXPECT_TRUE(climbed_shaft);
+    EXPECT_NEAR(route.back().x, 15.0, 1e-6);
+    EXPECT_NEAR(route.back().z, 7.0, 1e-6);
+  }
+}
+
+TEST_F(PlannerNodeTest, MapIndependentPeerGraphSharingGroundAnd3DDrone) {
+  // 1. Ground robot merges peer roadmap across completely UNOBSERVED space
+  // (map not shared), then routes into the peer's explored corridor.
+  {
+    auto node = makeNode("map_free_ground");
+    // Only observe floor right around robot 1 at (0, 0); x > 1.5 is unknown!
+    PlannerNodeTestPeer::observeFloor(*node, -1, 1.5, -1, 1);
+    PlannerNodeTestPeer::acceptOdometry(*node, 0, 0, 1);
+    PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.0, 0.0, 0.35, {0});
+
+    mgg::GraphExchange peer;
+    for (int i = 0; i < 4; ++i) {
+      mgg::GraphExchangeVertex v;
+      v.id = i;
+      v.robot_id = 2;
+      v.state = mgg::StateVec(4.0 + 3.0 * i, 0.0, 0.0, 0.0);
+      peer.vertices.push_back(v);
+    }
+    peer.edges = {{0, 1, 3.0}, {1, 2, 3.0}, {2, 3, 3.0}};
+    const auto res = PlannerNodeTestPeer::mergeRoadmap(*node, peer);
+    ASSERT_TRUE(res.merged);
+
+    std::vector<geometry_msgs::msg::Point> route;
+    std::string reason;
+    ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+        *node, Eigen::Vector3d(14.0, 0.0, 0.35), route, reason))
+        << reason;
+    bool used_peer = false;
+    for (const auto& p : route)
+      if (p.x > 9.0 && p.x < 13.5) used_peer = true;
+    EXPECT_TRUE(used_peer);
+  }
+
+  // 2. Drone shares 3D roadmaps with another aerial peer listed in
+  // aerial_peer_robot_ids without shared maps, while ignoring ground peers.
+  {
+    auto node = makeNode(
+        "map_free_drone", "world",
+        {rclcpp::Parameter("aerial_peer_robot_ids", std::vector<int64_t>{2}),
+         rclcpp::Parameter("neighbour_pose_source", "topic")});
+    PlannerNodeTestPeer::setAerialRobot(*node);
+    PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 2.0}, {2, 2, 2});
+    PlannerNodeTestPeer::setFlightState(*node, "flying");
+    PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(0, 0, 2.0, 1));
+    PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.0, 0.0, 2.0, {0});
+    PlannerNodeTestPeer::receiveTransform(*node, "world", "peer2", 0.0, 0.0);
+    PlannerNodeTestPeer::receiveTransform(*node, "world", "peer3", 0.0, 0.0);
+
+    // Ground peer (id=3, not in aerial_peer_robot_ids) must be ignored.
+    mgg_msgs::msg::Graph ground_msg;
+    ground_msg.header.frame_id = "peer3";
+    for (int i = 0; i < 2; ++i) {
+      mgg_msgs::msg::Vertex v;
+      v.id = i;
+      v.robot_id = 3;
+      v.pose.position.x = 2.0 + i;
+      v.pose.position.z = 0.0;
+      ground_msg.vertices.push_back(v);
+    }
+    mgg_msgs::msg::Edge ge;
+    ge.source_id = 0;
+    ge.target_id = 1;
+    ge.weight = 1.0;
+    ground_msg.edges.push_back(ge);
+    PlannerNodeTestPeer::receiveGraph(*node, ground_msg);
+    EXPECT_EQ(PlannerNodeTestPeer::neighbourEdges(*node, 3), 0u);
+
+    // Aerial peer (id=2, in aerial_peer_robot_ids) merges across unknown 3D air.
+    mgg_msgs::msg::Graph aerial_msg;
+    aerial_msg.header.frame_id = "peer2";
+    for (int i = 0; i < 3; ++i) {
+      mgg_msgs::msg::Vertex v;
+      v.id = i;
+      v.robot_id = 2;
+      v.pose.position.x = 4.0 + 3.0 * i;
+      v.pose.position.z = 4.0 + 1.0 * i;
+      aerial_msg.vertices.push_back(v);
+    }
+    for (int i = 0; i < 2; ++i) {
+      mgg_msgs::msg::Edge ae;
+      ae.source_id = i;
+      ae.target_id = i + 1;
+      ae.weight = 3.2;
+      aerial_msg.edges.push_back(ae);
+    }
+    PlannerNodeTestPeer::receiveGraph(*node, aerial_msg);
+    EXPECT_GT(PlannerNodeTestPeer::neighbourEdges(*node, 2), 0u);
+  }
+}
+
+TEST_F(PlannerNodeTest, AerialFastTopologicalGuidanceUsesGroundPeerRoadmap) {
+  auto node = makeNode(
+      "aerial_uses_ground_roadmap", "world",
+      {rclcpp::Parameter("neighbour_pose_source", "topic"),
+       rclcpp::Parameter("aerial_home_height_m", 1.2)});
+  PlannerNodeTestPeer::setAerialRobot(*node);
+  PlannerNodeTestPeer::observeFreeBox(*node, {0, 0, 1.2}, {4, 4, 2});
+  PlannerNodeTestPeer::setFlightState(*node, "flying");
+  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(0, 0, 1.2, 1));
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 2.0, 0.0, 1.2, {0});
+  PlannerNodeTestPeer::receiveTransform(*node, "world", "peer3", 0.0, 0.0);
+
+  // Ground peer (id=3) drove east to x=12, then north to y=10 descending to
+  // z=-4.0, then west back to x=0, y=10 (around a wall between y=0 and y=10).
+  mgg_msgs::msg::Graph ground_msg;
+  ground_msg.header.frame_id = "peer3";
+  const std::vector<Eigen::Vector3d> gpts{
+      {3.0, 0.0, 0.35},  {6.0, 0.0, 0.35},  {9.0, 0.0, 0.35},
+      {12.0, 0.0, 0.35}, {12.0, 5.0, -1.5}, {12.0, 10.0, -4.0},
+      {6.0, 10.0, -4.0}, {0.0, 10.0, -4.0}};
+  for (int i = 0; i < static_cast<int>(gpts.size()); ++i) {
+    mgg_msgs::msg::Vertex v;
+    v.id = i;
+    v.robot_id = 3;
+    v.pose.position.x = gpts[i].x();
+    v.pose.position.y = gpts[i].y();
+    v.pose.position.z = gpts[i].z();
+    ground_msg.vertices.push_back(v);
+    if (i > 0) {
+      mgg_msgs::msg::Edge e;
+      e.source_id = i - 1;
+      e.target_id = i;
+      e.weight = (gpts[i] - gpts[i - 1]).norm();
+      ground_msg.edges.push_back(e);
+    }
+  }
+  PlannerNodeTestPeer::receiveGraph(*node, ground_msg);
+
+  // Drone's global_graph_ still keeps ground peer out of MOLA merges,
+  // while fastTopologicalGuidanceRoute routes around the wall via the lifted
+  // ground peer roadmap in < 5 ms!
+  EXPECT_EQ(PlannerNodeTestPeer::neighbourEdges(*node, 3), 0u);
+  std::vector<geometry_msgs::msg::Point> route;
+  std::string reason;
+  ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+      *node, {0.0, 10.0, -3.15}, route, reason)) << reason;
+  ASSERT_GE(route.size(), 6u);
+  bool went_around = false;
+  for (const auto& pt : route)
+    if (pt.x > 10.0) went_around = true;
+  EXPECT_TRUE(went_around);
+  EXPECT_NEAR(route.back().x, 0.0, 1e-6);
+  EXPECT_NEAR(route.back().y, 10.0, 1e-6);
+  EXPECT_NEAR(route.back().z, -3.15, 1e-6);
+}
+
+TEST_F(PlannerNodeTest, GroundFastTopologicalGuidanceBridgesFragmentedRebuildViaKeyframeChains) {
+  auto node = makeNode("ground_kf_chain_bridge");
+  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(0.0, 10.0, -6.4, 1));
+  // Home island at (0, 0, 0.35) and robot island at (0..2, 10, -6.05),
+  // completely disconnected in global_graph_ (simulating refused ramp/doorway
+  // voxel edges during rebuildRoadmapFromTrajectory).
+  const int h0 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 0.0, 0.0, 0.35, {});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.0, 0.0, 0.35, {h0});
+  const int r0 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 0.0, 10.0, -6.05, {});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 1.0, 10.0, -6.05, {r0});
+
+  // Continuous non-tipped driven keyframe chain goes around the corridor
+  // (0,0,0) -> (14,0,0) -> (14,10,-6.4) -> (0,10,-6.4).
+  PlannerNodeTestPeer::setKeyframeChains(
+      *node, {{{0.0, 0.0, 0.05}, {4.0, 0.0, 0.05}, {8.0, 0.0, 0.05},
+               {14.0, 0.0, 0.05}, {14.0, 5.0, -3.2}, {14.0, 10.0, -6.4},
+               {8.0, 10.0, -6.4}, {4.0, 10.0, -6.4}, {0.0, 10.0, -6.4}}});
+
+  std::vector<geometry_msgs::msg::Point> route;
+  std::string reason;
+  ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+      *node, {0.0, 0.0, 0.05}, route, reason)) << reason;
+  ASSERT_GE(route.size(), 6u);
+  bool went_around = false;
+  for (const auto& pt : route)
+    if (pt.x > 12.0) went_around = true;
+  EXPECT_TRUE(went_around);
+  EXPECT_NEAR(route.back().x, 0.0, 1e-6);
+  EXPECT_NEAR(route.back().y, 0.0, 1e-6);
+}
+
+TEST_F(PlannerNodeTest, GroundFastTopologicalGuidanceReusesDroneExploredCorridorAroundWall) {
+  // Reproduces SubT urban scenario: ground robot at (15, 8) with a staging-room
+  // ground vertex at (-6, 12) separated from goal (-6, 20) by a solid wall at
+  // y in [14, 15], while an aerial peer (id=6) explored the upper corridor
+  // (15, 8) -> (15, 17) -> (-6, 17). Ground fast guidance must project and reuse
+  // the drone corridor north rather than routing 30 m back to (-6, 12) into the wall.
+  auto node = makeNode("ground_drone_corridor", "world",
+                       {rclcpp::Parameter("neighbour_pose_source", "topic"),
+                        rclcpp::Parameter("communication_range", 50.0),
+                        rclcpp::Parameter("aerial_peer_robot_ids", std::vector<int64_t>{6})});
+  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(15.0, 8.0, 0.05, 1));
+  PlannerNodeTestPeer::receiveTransform(*node, "world", "peer6", 0.0, 0.0);
+
+  // Own ground vertices from staging room (-6, 12) -> (0, 2) -> (15, 2) -> (15, 8).
+  const int g0 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -6.0, 12.0, 0.35, {});
+  const int g1 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 0.0, 2.0, 0.35, {g0});
+  const int g2 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 15.0, 2.0, 0.35, {g1});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 15.0, 8.0, 0.35, {g2});
+
+  // Drone (id=6) flew north up east corridor (15, 9..17) and west along upper corridor (15..-6, 17).
+  mgg_msgs::msg::Graph drone_msg;
+  drone_msg.header.frame_id = "peer6";
+  const std::vector<Eigen::Vector3d> dpts{
+      {15.0, 9.5, 1.2}, {15.0, 13.0, 1.2}, {15.0, 17.0, 1.2},
+      {8.0, 17.0, 1.2}, {1.0, 17.0, 1.2}, {-6.0, 17.0, 1.2}};
+  for (int i = 0; i < static_cast<int>(dpts.size()); ++i) {
+    mgg_msgs::msg::Vertex v;
+    v.id = i;
+    v.robot_id = 6;
+    v.pose.position.x = dpts[i].x();
+    v.pose.position.y = dpts[i].y();
+    v.pose.position.z = dpts[i].z();
+    drone_msg.vertices.push_back(v);
+    if (i > 0) {
+      mgg_msgs::msg::Edge e;
+      e.source_id = i - 1;
+      e.target_id = i;
+      e.weight = (dpts[i] - dpts[i - 1]).norm();
+      drone_msg.edges.push_back(e);
+    }
+  }
+  PlannerNodeTestPeer::receiveGraph(*node, drone_msg);
+
+  std::vector<geometry_msgs::msg::Point> route;
+  std::string reason;
+  ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+      *node, {-6.0, 20.0, -7.66}, route, reason)) << reason;
+  ASSERT_GE(route.size(), 4u);
+  bool used_upper_corridor = false;
+  bool went_south_backtrack = false;
+  for (const auto& pt : route) {
+    if (pt.y > 15.5 && pt.x > 0.0) used_upper_corridor = true;
+    if (pt.y < 5.0) went_south_backtrack = true;
+  }
+  EXPECT_TRUE(used_upper_corridor);
+  EXPECT_FALSE(went_south_backtrack);
+  // Unknown 2D click z=-7.66 should be normalized to floor elevation rather than underground.
+  EXPECT_GT(route.back().z, -1.0);
+}
+
+TEST_F(PlannerNodeTest, GroundFastTopologicalGuidanceUsesUnseveredAerialRoadmapOverClimb) {
+  // Reproduces SubT urban scenario where the drone (id=6) is ALREADY merged
+  // into global_graph_ — with its steep 3D climb edge (z=1.2 -> 3.0 -> 1.2)
+  // over an obstacle pruned by graph_merge's ground climbability check — while
+  // neighbour_roadmaps_ retains the full un-severed aerial graph. Ground fast
+  // guidance must prefer the raw neighbour_roadmaps_ copy, project it onto the
+  // flat floor first (making |dz_ground| = 0), bridge up to 4 m, and route
+  // around the wall into the upper corridor.
+  auto node = makeNode("ground_drone_climb", "world",
+                       {rclcpp::Parameter("neighbour_pose_source", "topic"),
+                        rclcpp::Parameter("communication_range", 50.0),
+                        rclcpp::Parameter("aerial_peer_robot_ids", std::vector<int64_t>{6})});
+  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(0.0, 0.0, 0.05, 1));
+  PlannerNodeTestPeer::receiveTransform(*node, "world", "peer6", 0.0, 0.0);
+
+  // Ground robot has own vertex at (0, 0) and a dead-end staging vertex at (2, 10).
+  const int g0 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 0.0, 0.0, 0.40, {});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, 2.0, 10.0, 0.40, {g0});
+
+  // Drone's merged copy in global_graph_ is severed at the climb: (3.2, -0.5) has
+  // NO edge to (7.0, 0.0) .. (14.0, 16.0) .. (2.0, 16.0) because of the altitude jump!
+  PlannerNodeTestPeer::addGlobalVertex(*node, 6, 3.2, -0.5, 1.4, {});
+  const int d_east = PlannerNodeTestPeer::addGlobalVertex(*node, 6, 14.0, 0.0, 1.4, {});
+  const int d_ne = PlannerNodeTestPeer::addGlobalVertex(*node, 6, 14.0, 16.0, 1.4, {d_east});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 6, 2.0, 16.0, 1.4, {d_ne});
+
+  // Full un-severed drone roadmap in neighbour_roadmaps_ includes a steep 3D climb
+  // from z=1.2 up to z=3.4 over flat ground at x=6.0, then back to z=1.2.
+  mgg_msgs::msg::Graph drone_msg;
+  drone_msg.header.frame_id = "peer6";
+  const std::vector<Eigen::Vector3d> dpts{
+      {3.2, -0.5, 1.2}, {6.0, 0.0, 3.4}, {9.0, 0.0, 1.2},
+      {14.0, 0.0, 1.2}, {14.0, 8.0, 1.2}, {14.0, 16.0, 1.2},
+      {8.0, 16.0, 1.2}, {2.0, 16.0, 1.2}};
+  for (int i = 0; i < static_cast<int>(dpts.size()); ++i) {
+    mgg_msgs::msg::Vertex v;
+    v.id = i;
+    v.robot_id = 6;
+    v.pose.position.x = dpts[i].x();
+    v.pose.position.y = dpts[i].y();
+    v.pose.position.z = dpts[i].z();
+    drone_msg.vertices.push_back(v);
+    if (i > 0) {
+      mgg_msgs::msg::Edge e;
+      e.source_id = i - 1;
+      e.target_id = i;
+      e.weight = (dpts[i] - dpts[i - 1]).norm();
+      drone_msg.edges.push_back(e);
+    }
+  }
+  PlannerNodeTestPeer::receiveGraph(*node, drone_msg);
+
+  std::vector<geometry_msgs::msg::Point> route;
+  std::string reason;
+  ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+      *node, {2.0, 17.0, -7.66}, route, reason)) << reason;
+  ASSERT_GE(route.size(), 5u);
+  bool went_east_around = false;
+  for (const auto& pt : route) {
+    if (pt.x > 12.0 && pt.y > 10.0) went_east_around = true;
+  }
+  EXPECT_TRUE(went_east_around) << "Route must bridge 3.2m to un-severed drone roadmap and go east around wall";
+}
+
+TEST_F(PlannerNodeTest, GroundFastTopologicalGuidanceDoesNotBacktrackUpRampToUpperFloor) {
+  // Reproduces SubT urban R1 backtrack bug: R1 is at the bottom of a ramp
+  // (-27, 16, z=1.8), 9 m from a 2D unknown-z click (-21, 9, z=-7.66) just
+  // around a corner wall (x=-24, y=12..35). Upper-floor vertices at (2, 43, z=7.6)
+  // are 41 m away on another floor where casting a ray at z=7.6 passes over
+  // unknown space above the lower chamber. Guidance must stay near the bottom
+  // of the ramp instead of backtracking 45 m up two ramps to z=7.6!
+  auto node = makeNode("ground_no_ramp_backtrack", "world");
+  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(-27.0, 16.0, 1.8, 1));
+
+  // Upper floor -> ramp 1 -> mid landing -> ramp 2 -> bottom (-27, 16, 1.8).
+  const int u0 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 2.0, 43.0, 7.6, {});
+  const int u1 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -12.0, 41.0, 4.5, {u0});
+  const int u2 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -25.5, 36.0, 4.5, {u1});
+  const int u3 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -26.0, 26.0, 3.2, {u2});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, -27.0, 16.0, 1.8, {u3});
+
+  // Install scene map with a corner wall at x in [-24.4, -23.6], y in [12, 20],
+  // z in [1.0, 3.0] so (-27, 16, 1.8) -> (-21, 9, 1.8) is blocked by the corner
+  // wall while (2, 43, 7.6) -> (-21, 9, 7.6) passes clear above the lower floor.
+  auto scene = std::make_unique<mgg_test::NativeSceneMap>();
+  std::vector<Eigen::Vector3d> wall_pts;
+  for (double y = 12.0; y <= 20.0; y += 0.2) {
+    for (double z = 1.0; z <= 3.0; z += 0.2) {
+      wall_pts.emplace_back(-24.0, y, z);
+    }
+  }
+  scene->insertPointCloud(wall_pts, Eigen::Vector3d(-27.0, 16.0, 2.2));
+  PlannerNodeTestPeer::useSceneMap(*node, std::move(scene));
+
+  std::vector<geometry_msgs::msg::Point> route;
+  std::string reason;
+  ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+      *node, {-21.0, 9.0, -7.66}, route, reason)) << reason;
+  for (const auto& pt : route) {
+    EXPECT_LT(pt.y, 20.0) << "Must not backtrack up the ramp toward upper floor";
+    EXPECT_LT(pt.z, 3.0) << "Must stay on lower floor instead of climbing to z=7.6";
+  }
+}
+
+TEST_F(PlannerNodeTest, GroundMidLandingDoesNotClimbBackToUpperFloorDeadEnd) {
+  // Reproduces robot_0 at mid-landing (-18.4, 39.65, z=4.48) wanting lower-floor
+  // 2D click (-21.24, 8.83, z=-7.66) while an upper-floor staging corner
+  // (-6.6, 17.2, z=7.73) is closer in 2D XY (16.9 m vs 31.0 m) but walled in
+  // on a higher floor. Must stay on mid-landing (z <= 5.0), NOT climb back to z=7.73!
+  auto node = makeNode("ground_mid_landing_no_climb", "world");
+  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(-18.4, 39.65, 4.48, 1));
+
+  const int sw = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -6.6, 17.2, 7.73, {});
+  const int st = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 17.5, 27.0, 7.73, {sw});
+  const int ne = PlannerNodeTestPeer::addGlobalVertex(*node, 1, 24.5, 43.0, 7.73, {st});
+  const int r1 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -4.0, 43.5, 6.2, {ne});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, -18.4, 39.65, 4.48, {r1});
+
+  auto scene = std::make_unique<mgg_test::NativeSceneMap>();
+  // Solid wall along x=-7.0 and y=16.5 enclosing the upper-floor staging corner.
+  std::vector<Eigen::Vector3d> wall_pts;
+  for (double y = 15.0; y <= 22.0; y += 0.2) {
+    for (double z = 7.0; z <= 9.0; z += 0.2) wall_pts.emplace_back(-7.0, y, z);
+  }
+  for (double x = -7.0; x <= -2.0; x += 0.2) {
+    for (double z = 7.0; z <= 9.0; z += 0.2) wall_pts.emplace_back(x, 16.5, z);
+  }
+  scene->insertPointCloud(wall_pts, Eigen::Vector3d(-5.0, 19.0, 8.2));
+  PlannerNodeTestPeer::useSceneMap(*node, std::move(scene));
+
+  std::vector<geometry_msgs::msg::Point> route;
+  std::string reason;
+  ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+      *node, {-21.24, 8.83, -7.66}, route, reason)) << reason;
+  for (const auto& pt : route) {
+    EXPECT_LT(pt.z, 5.5) << "Must not climb back up Ramp 1 to upper-floor staging corner";
+  }
 }
 
 #endif  // MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY

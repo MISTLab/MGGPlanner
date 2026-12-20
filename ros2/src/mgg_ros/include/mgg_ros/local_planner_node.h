@@ -110,6 +110,10 @@ class LocalPlannerNode : public rclcpp::Node {
   LocalPlanningCore core_;
   std::string odom_frame_;
   std::optional<StateVec> base_;
+  bool follow_needs_guidance_ = false;
+  std::chrono::steady_clock::time_point follow_requested_at_{};
+  Eigen::Vector3d follow_goal_ = Eigen::Vector3d::Zero();
+  std::string follow_goal_frame_;
   std::uint64_t dropped_scans_ = 0;
   std::string robot_id_;
   /// Status, reason, session and request of the last local_status event.

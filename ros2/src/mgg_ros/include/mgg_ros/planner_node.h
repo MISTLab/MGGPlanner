@@ -146,9 +146,19 @@ class PlannerNode : public rclcpp::Node {
   std::weak_ptr<mgg::GraphManager> selector_export_graph_;
   std::map<int, mgg::DroneViewpoint> selector_exports_;
   void guidanceTick();
+  /// Pure topological (< 5 ms) global guidance route over global_graph_ for
+  /// both ground (2D + level preference) and full 3D aerial robots. Never
+  /// triggers voxel sweeps or edge recertification; the local planner owns
+  /// motion certification and unknown-space frontier exploration.
+  bool fastTopologicalGuidanceRoute(
+      const Eigen::Vector3d& goal,
+      std::vector<geometry_msgs::msg::Point>& route,
+      std::string& reason);
   bool objectiveRouteIsGuidance() const;
   void onLocalPlannerStatus(mgg_msgs::msg::LocalPlannerStatus::ConstSharedPtr msg);
   mgg::GlobalGuidance guidance_;
+  bool guidance_pending_ = false;
+  std::chrono::steady_clock::time_point last_guidance_tick_{};
   std::optional<mgg::FrontierCluster> guidance_target_;
   bool guidance_discovery_complete_ = false;
   std::optional<mgg::FrontierCluster> selectCoverageTarget(
@@ -261,6 +271,9 @@ class PlannerNode : public rclcpp::Node {
   /// Every ground robot's trail in the deployment frame, this robot's first;
   /// a point without a known height has z NaN.
   std::vector<mgg::Trail> groundTrails() const;
+  /// Peer trails usable by a drone in the deployment frame: aerial peers' 3D
+  /// trails as flown, plus ground peers' trails lifted by aerial_home_height_m.
+  std::vector<mgg::Trail> dronePeerTrails() const;
   // A target released for lack of progress (10 s, on the way or with a
   // ground robot within kPeerNearM) and where this robot stood then: not
   // spent, and not offered to it again until it has moved kTrailSeenM from
@@ -1044,6 +1057,11 @@ class PlannerNode : public rclcpp::Node {
   /// the rebuild was for, or split places the current graph connects to
   /// home (rebuildLosesHome; aerial robots only).
   int roadmap_rebuilds_refused_ = 0;
+  /// Continuous non-tipped keyframe polylines in `world_frame_` captured from
+  /// `graph_solution.json` so fast topological guidance remains connected back
+  /// to home and across ramps/doorways even when voxel-quantized rebuild checks
+  /// sever individual chain edges in `global_graph_`.
+  std::vector<std::vector<Eigen::Vector3d>> keyframe_chains_;
 
   /// Below this displacement the robot is standing still for the expansion
   /// sampler: its other inputs are the graph and map revisions.
@@ -1209,7 +1227,7 @@ class PlannerNode : public rclcpp::Node {
   int path_shortcut_corners_ = 0;
   int path_shortcut_to_ = 0;
   std::string world_frame_ = "world";
-  double communication_range_ = 10.0;
+  double communication_range_ = 15.0;
 
   struct MergeEvent {
     rclcpp::Time stamp;

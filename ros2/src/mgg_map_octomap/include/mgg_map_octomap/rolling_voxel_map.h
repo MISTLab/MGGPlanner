@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -89,6 +90,10 @@ class RollingVoxelMap : public MapInterface {
   std::optional<Eigen::AlignedBox3d> windowBounds() const override {
     return window();
   }
+  /// Continuous 3D signed distance (metres) and gradient to the nearest
+  /// occupied voxel in the rolling window, rebuilt lazily on revision change.
+  std::optional<DistanceGradient> distanceAndGradient(
+      const Eigen::Vector3d& position) const override;
   std::uint64_t revision() const { return revision_; }
   VoxelKey keyOf(const Eigen::Vector3d& p) const;
   Eigen::Vector3d centerOf(const VoxelKey& key) const;
@@ -226,6 +231,17 @@ class RollingVoxelMap : public MapInterface {
   /// Occupied voxels only returns inside a reported body hold: the body as
   /// it stood then, by voxel key.
   std::map<std::tuple<std::int32_t, std::int32_t, std::int32_t>, PeerBody> peer_held_;
+  void ensureEsdf() const;
+  struct EsdfLock {
+    std::mutex mutex;
+    EsdfLock() = default;
+    EsdfLock(const EsdfLock&) {}
+    EsdfLock& operator=(const EsdfLock&) { return *this; }
+  };
+  mutable EsdfLock esdf_lock_;
+  mutable std::uint64_t esdf_revision_ = 0;
+  mutable bool esdf_valid_ = false;
+  mutable std::vector<float> esdf_;
 };
 
 }  // namespace mgg

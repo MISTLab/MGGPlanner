@@ -175,3 +175,49 @@ TEST(ScanInput, DepthReadsBigEndianAndPaddedRows) {
   sensor_msgs::PointCloud2ConstIterator<float> x(*cloud, "x");
   EXPECT_FLOAT_EQ(*x, 2.f);
 }
+
+TEST(ScanInput, Depth16UC1RectifiedHardwareOptical) {
+  sensor_msgs::msg::Image image;
+  image.header.frame_id = "oak_stereo_optical_frame";
+  image.header.stamp = stampAt(10.5);
+  image.width = 8;
+  image.height = 4;
+  image.step = image.width * sizeof(std::uint16_t);
+  image.encoding = "16UC1";
+  image.data.resize(image.step * image.height, 0);
+  // Stride is 4: sampled pixels are (row=0, col=0) and (row=0, col=4).
+  // Put valid 2000 mm (2.0 m) at (0,0) and out-of-range 100 mm (0.1 m < 0.25 m) at (0,4).
+  const std::uint16_t d_ok = 2000;
+  const std::uint16_t d_near = 100;
+  std::memcpy(image.data.data() + 0 * sizeof(std::uint16_t), &d_ok, sizeof(d_ok));
+  std::memcpy(image.data.data() + 4 * sizeof(std::uint16_t), &d_near, sizeof(d_near));
+
+  sensor_msgs::msg::CameraInfo info;
+  info.header = image.header;
+  info.width = image.width;
+  info.height = image.height;
+  // Hardware rectified stereo often still populates d while rectifying onto P.
+  info.d = {0.1, -0.05, 0.0, 0.0, 0.0};
+  info.k = {10, 0, 1, 0, 10, 1, 0, 0, 1};
+  info.p = {4, 0, 2, 0, 0, 4, 2, 0, 0, 0, 1, 0};
+
+  const auto cloud = depthCloud(image, info, /*body_frame=*/false);
+  ASSERT_TRUE(cloud);
+  ASSERT_EQ(cloud->width, 1u);
+  sensor_msgs::PointCloud2ConstIterator<float> x(*cloud, "x"), y(*cloud, "y"),
+      z(*cloud, "z");
+  // Optical frame using P=(fx=4, fy=4, cx=2, cy=2), pixel (col=0, row=0), forward=2.0 m:
+  // right = (0 - 2) * 2 / 4 = -1, down = (0 - 2) * 2 / 4 = -1, forward = 2.
+  EXPECT_FLOAT_EQ(*x, -1.0f);
+  EXPECT_FLOAT_EQ(*y, -1.0f);
+  EXPECT_FLOAT_EQ(*z, 2.0f);
+
+  // Too-far (> 6.0 m) and zero returns produce no clearing rays.
+  const std::uint16_t d_far = 7000;
+  const std::uint16_t d_zero = 0;
+  std::memcpy(image.data.data() + 0 * sizeof(std::uint16_t), &d_far, sizeof(d_far));
+  std::memcpy(image.data.data() + 4 * sizeof(std::uint16_t), &d_zero, sizeof(d_zero));
+  const auto empty_cloud = depthCloud(image, info, false);
+  ASSERT_TRUE(empty_cloud);
+  EXPECT_EQ(empty_cloud->width, 0u);
+}

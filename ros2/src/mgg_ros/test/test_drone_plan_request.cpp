@@ -20,6 +20,10 @@ struct DroneCoverageTestPeer {
     auto message=std::make_shared<std_msgs::msg::String>(); message->data=event.dump();
     node.onCoverageDroneAttempt(message);
   }
+  static void peerState(PlannerNode& node, const nlohmann::json& snapshot) {
+    auto message=std::make_shared<std_msgs::msg::String>(); message->data=snapshot.dump();
+    node.onCoveragePeerState(message);
+  }
   static auto service(PlannerNode& node) {
     auto request=std::make_shared<mgg_msgs::srv::PlannerSrv::Request>();
     request->session_id="reactivated"; request->request_id="actual-service";
@@ -1274,5 +1278,85 @@ TEST_F(DronePlanRequest, VisitedFilterIs3DAwareForDropsAndChimneys) {
   ASSERT_EQ(trail3d->size(), 2u);
   EXPECT_NEAR((*trail3d)[1].x(), 2.0, 1e-6);
   EXPECT_NEAR((*trail3d)[1].z(), 1.5, 1e-6);
+}
+
+TEST_F(DronePlanRequest, FollowRouteUsesLiftedGroundPeerTrailsInsteadOfWallShortcut) {
+  auto node = droneNode(true);
+  MolaFloorProduct product(-10, 10, -4, 4, {}, {}, 1, 0, false,
+                           [](int, int) { return std::vector<int>{6}; });
+  auto provider = product.serve();
+  auto authority = product.request();
+  authority.coverage_revision =
+      mgg::CoverageRevision{"deployment:test", authority.epoch, 7, 0, 3, 1};
+  provider->requestSnapshot(authority);
+  for (int i = 0; i < 400 && !provider->coverageEvidence(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(provider->coverageEvidence());
+  PlannerNodeTestPeer::useMolaMap(*node, std::move(provider));
+  PlannerNodeTestPeer::serveMap(*node, authority.component_id, authority.epoch);
+  observeRoom(*node);
+
+  // Drone flew an upper corridor along x in [-2, 4] at y = 0, z = kPose.z().
+  std::vector<Eigen::Vector3d> flown;
+  for (double x = 4.0; x >= kPose.x(); x -= 0.5)
+    flown.emplace_back(x, kPose.y(), kPose.z());
+  ASSERT_TRUE(DroneCoverageTestPeer::homeTrail(*node, authority, flown, true));
+  pose(*node);
+
+  // Ground peer drove from near (4, 0) around a corridor to y = 10.4 and down a
+  // ramp to z = ground_z0 - 6.0 with sparse 3.4 m steps (matching live trails).
+  nlohmann::json peer_trail = nlohmann::json::array();
+  nlohmann::json peer_z = nlohmann::json::array();
+  const double ground_z0 = kPose.z() - 1.0;
+  const std::vector<Eigen::Vector3d> ground_pts{
+      {4.0, 0.2, ground_z0},    {7.4, 0.2, ground_z0},
+      {10.8, 0.2, ground_z0},   {10.8, 3.6, ground_z0},
+      {10.8, 7.0, ground_z0 - 1.5}, {10.8, 10.4, ground_z0 - 3.0},
+      {7.4, 10.4, ground_z0 - 4.5}, {4.0, 10.4, ground_z0 - 6.0},
+      {0.6, 10.4, ground_z0 - 6.0}, {-2.8, 10.4, ground_z0 - 6.0}};
+  for (const auto& pt : ground_pts) {
+    peer_trail.push_back({pt.x(), pt.y()});
+    peer_z.push_back(pt.z());
+  }
+  nlohmann::json snap = {
+      {"version", 1},
+      {"source_robot", 2},
+      {"robot_type", 0},
+      {"boot", 12345},
+      {"sequence", 1},
+      {"deployment_frame", "deployment:test"},
+      {"component_id", authority.component_id},
+      {"geometry_revision", authority.geometry_revision},
+      {"evidence", {{"map_epoch", authority.epoch},
+                    {"map_revision", 2},
+                    {"solution_order", {7, 3}},
+                    {"solution_origin", 1}}},
+      {"offers", nlohmann::json::array()},
+      {"results", nlohmann::json::array()},
+      {"trail", peer_trail},
+      {"trail_z", peer_z}};
+  DroneCoverageTestPeer::peerState(*node, snap);
+
+  // Operator clicks a waypoint on the lower-level ground-explored corridor.
+  const Eigen::Vector3d clicked(-3.0, 10.4, ground_z0 - 6.0 + 1.0);
+  mgg_msgs::msg::GlobalGuidance received;
+  auto sub = node->create_subscription<mgg_msgs::msg::GlobalGuidance>(
+      "global_guidance", rclcpp::QoS(1).reliable().transient_local(),
+      [&](mgg_msgs::msg::GlobalGuidance::ConstSharedPtr m) { received = *m; });
+  DroneCoverageTestPeer::objectiveGuidance(*node, "follow-ground-peer", clicked);
+  for (int i = 0; i < 40 && received.route.empty(); ++i) {
+    rclcpp::spin_some(node);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_GE(received.route.size(), 8u);
+  // Route must travel east to x ~= 10.8 around the corridor rather than
+  // cutting straight north through the wall at x ~= 0.
+  bool went_around = false;
+  for (const auto& pt : received.route)
+    if (pt.x > 9.5) went_around = true;
+  EXPECT_TRUE(went_around);
+  EXPECT_NEAR(received.route.back().x, clicked.x(), 1e-6);
+  EXPECT_NEAR(received.route.back().y, clicked.y(), 1e-6);
+  EXPECT_NEAR(received.route.back().z, clicked.z(), 1e-6);
 }
 }

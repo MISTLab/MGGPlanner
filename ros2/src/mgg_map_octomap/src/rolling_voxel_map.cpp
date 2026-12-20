@@ -817,4 +817,40 @@ void RollingVoxelMap::getFreeSpacePointCloud(
   }
 }
 
+void RollingVoxelMap::ensureEsdf() const {
+  if (esdf_valid_ && esdf_revision_ == revision_) return;
+  const std::int64_t nx = dims_[0], ny = dims_[1], nz = dims_[2];
+  const std::size_t total = static_cast<std::size_t>(nx * ny * nz);
+  std::vector<std::uint8_t> occ(total, 0);
+  const auto wrap = [](std::int64_t idx, std::int64_t count) {
+    return idx >= count ? idx - count : idx;
+  };
+  std::size_t dst = 0;
+  for (std::int64_t dx = 0; dx < nx; ++dx) {
+    const std::int64_t sx = wrap(dx + ring_[0], nx) * ny;
+    for (std::int64_t dy = 0; dy < ny; ++dy) {
+      const std::size_t sxy =
+          static_cast<std::size_t>((sx + wrap(dy + ring_[1], ny)) * nz);
+      for (std::int64_t dz = 0; dz < nz; ++dz) {
+        const std::size_t s = sxy + static_cast<std::size_t>(wrap(dz + ring_[2], nz));
+        occ[dst++] = status_[s] == VoxelStatus::kOccupied ? 1 : 0;
+      }
+    }
+  }
+  computeSignedEdt3D(occ, static_cast<int>(nx), static_cast<int>(ny),
+                     static_cast<int>(nz), resolution_, esdf_);
+  esdf_revision_ = revision_;
+  esdf_valid_ = true;
+}
+
+std::optional<DistanceGradient> RollingVoxelMap::distanceAndGradient(
+    const Eigen::Vector3d& position) const {
+  if (!placed_ || !has_data_ || !position.allFinite()) return std::nullopt;
+  std::lock_guard<std::mutex> lock(esdf_lock_.mutex);
+  ensureEsdf();
+  return sampleEsdf3D(esdf_, static_cast<int>(dims_[0]),
+                      static_cast<int>(dims_[1]), static_cast<int>(dims_[2]),
+                      window().min(), resolution_, position);
+}
+
 }  // namespace mgg

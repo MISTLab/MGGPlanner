@@ -921,3 +921,46 @@ TEST(RollingVoxelMap, TheBodyMeetsWallReturnsNotTheirWholeVoxels) {
   EXPECT_EQ(map.getStaticCellStatus({0.1, 0.3, 0.5}, 0.1, true, true, middle),
             VoxelStatus::kOccupied);
 }
+
+TEST(RollingVoxelMap, DistanceAndGradientTracksWallsScrollingAndReset) {
+  RollingWindowParams params;
+  params.window_size_m = Eigen::Vector3d(8.0, 8.0, 4.0);
+  params.resolution = 0.2;
+  params.follow_vertical = true;
+  RollingVoxelMap map(params);
+
+  // Unplaced / empty map returns nullopt.
+  EXPECT_FALSE(map.distanceAndGradient({0.0, 0.0, 1.0}));
+
+  // Insert a vertical wall at x = 2.1 (voxel [2.0, 2.2]), spanning y, z.
+  std::vector<Eigen::Vector3d> wall;
+  for (double y = -2.0; y <= 2.0 + 1e-9; y += 0.1)
+    for (double z = 0.0; z <= 2.4 + 1e-9; z += 0.1)
+      wall.emplace_back(2.1, y, z);
+  const Eigen::Vector3d sensor(0.0, 0.0, 1.2);
+  map.insertScan(wall, sensor, sensor);
+
+  // Query at x = 0.9 (1.1 m from wall face at x = 2.0): distance ~ 1.1 m, -x gradient.
+  const auto free_dg = map.distanceAndGradient({0.9, 0.0, 1.2});
+  ASSERT_TRUE(free_dg);
+  EXPECT_NEAR(free_dg->distance, 1.1, 0.05);
+  EXPECT_LT(free_dg->gradient.x(), -0.9);
+  EXPECT_NEAR(free_dg->gradient.y(), 0.0, 0.1);
+  EXPECT_NEAR(free_dg->gradient.z(), 0.0, 0.1);
+
+  // Inside wall voxel center x = 2.1: negative distance.
+  const auto wall_dg = map.distanceAndGradient({2.1, 0.0, 1.2});
+  ASSERT_TRUE(wall_dg);
+  EXPECT_LT(wall_dg->distance, 0.0);
+
+  // Scroll the window forward by 1.0 m: ESDF stays exact in world coordinates.
+  map.recenter({1.0, 0.0, 1.2});
+  const auto scrolled_dg = map.distanceAndGradient({0.9, 0.0, 1.2});
+  ASSERT_TRUE(scrolled_dg);
+  EXPECT_NEAR(scrolled_dg->distance, 1.1, 0.05);
+  EXPECT_LT(scrolled_dg->gradient.x(), -0.9);
+
+  // Reset forgets everything -> returns nullopt again until next scan.
+  map.reset({1.0, 0.0, 1.2});
+  EXPECT_FALSE(map.distanceAndGradient({0.9, 0.0, 1.2}));
+}

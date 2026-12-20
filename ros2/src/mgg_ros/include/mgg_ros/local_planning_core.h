@@ -128,7 +128,7 @@ struct LocalPlanningParams {
   /// Ground recheck budget after each map change and before each plan.
   double ground_recheck_s = 0.02;
   /// An odometry step longer than this resets map, ground, cache and track.
-  double reset_jump_m = 1.0;
+  double reset_jump_m = 2.5;
   /// The standing disk's radius (StandingStart), the planner node's
   /// hanging_root_edge_length_max: the lidar's ground blind radius. Each
   /// planning cycle centres the disk on the robot. 0 turns it off.
@@ -247,6 +247,9 @@ class LocalPlanningCore {
   std::uint64_t guidanceSequenceId() const {
     return guidance_ ? guidance_->sequence_id : 0;
   }
+  bool hasActiveRouteGuidance() const {
+    return last_route_guidance_ && !last_route_guidance_->route.empty();
+  }
   /// Progress along acknowledgedSequenceId(), as the executor reported it.
   double progress() const { return progress_; }
   std::uint64_t executingSequenceId() const { return executing_sequence_; }
@@ -345,6 +348,7 @@ class LocalPlanningCore {
   LocalMode mode_ = LocalMode::kIdle;
   LocalModeRequest request_;
   std::optional<LocalGuidance> guidance_;
+  std::optional<LocalGuidance> last_route_guidance_;
   std::optional<LocalGuidance> early_guidance_;
   std::optional<StandingStart> standing_;
   /// Where the robot stood when the local map last began, and whether it

@@ -397,6 +397,7 @@ void LocalPlanningCore::clearSession() {
   progress_ = 0;
   speed_mps_ = 0;
   guidance_.reset();
+  last_route_guidance_.reset();
 }
 
 LocalModeResponse LocalPlanningCore::setMode(const LocalModeRequest& request) {
@@ -426,8 +427,12 @@ LocalModeResponse LocalPlanningCore::setMode(const LocalModeRequest& request) {
   mode_ = request.mode;
   request_ = request;
   if (!continuation && early_guidance_ &&
-      early_guidance_->session_id == session_id_)
+      early_guidance_->session_id == session_id_) {
     guidance_ = early_guidance_;
+    if (early_guidance_->kind == GuidanceKind::kTarget &&
+        !early_guidance_->route.empty())
+      last_route_guidance_ = early_guidance_;
+  }
   early_guidance_.reset();
   response.accepted = true;
   response.reason = continuation ? "session continued" : "session started";
@@ -442,6 +447,8 @@ void LocalPlanningCore::setGuidance(const LocalGuidance& guidance) {
     return;
   }
   guidance_ = guidance;
+  if (guidance.kind == GuidanceKind::kTarget && !guidance.route.empty())
+    last_route_guidance_ = guidance;
 }
 
 void LocalPlanningCore::setNoGoZones(const NoGoZones& zones,
@@ -705,10 +712,18 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     if (!T) return blocked();
     in.target = *T * request_.goal;
     in.goal_tolerance_m = request_.tolerance_m;
-    // The guidance planner's current route to the objective, else the
-    // route the request carried.
-    in.coarse_route = guided ? transformed(*guidance_T, guidance_->route)
-                             : transformed(*T, request_.route);
+    // The guidance planner's current route to the objective, else its last
+    // valid route for this session (surviving transient NONE / restarts),
+    // else the route the request carried.
+    if (guided && !guidance_->route.empty()) {
+      in.coarse_route = transformed(*guidance_T, guidance_->route);
+    } else if (last_route_guidance_ && !last_route_guidance_->route.empty()) {
+      const auto route_T = resolve(last_route_guidance_->frame_id, failed);
+      if (!route_T) return blocked();
+      in.coarse_route = transformed(*route_T, last_route_guidance_->route);
+    } else {
+      in.coarse_route = transformed(*T, request_.route);
+    }
   } else if (guided) {
     in.target = *guidance_T * guidance_->target;
     in.coarse_route = transformed(*guidance_T, guidance_->route);

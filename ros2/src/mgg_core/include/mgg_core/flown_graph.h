@@ -19,9 +19,11 @@ class FlownGraph {
 
   void add(const Eigen::Vector3d& position);
   /// Append an external trail (e.g. a lifted ground robot's trail) without
-  /// joining across separate trails, bridging nodes within `bridge_m` in 3D
-  /// onto pre-existing nodes of this graph.
-  void addTrail(const std::vector<Eigen::Vector3d>& trail, double bridge_m = 2.5);
+  /// joining across separate trails, linking consecutive trail points within
+  /// `max_step_m` and bridging nodes within `bridge_m` in 3D onto pre-existing
+  /// nodes of this graph.
+  void addTrail(const std::vector<Eigen::Vector3d>& trail,
+                double bridge_m = 3.0, double max_step_m = 5.0);
   void clear();
   bool empty() const { return nodes_.empty(); }
   const std::vector<Eigen::Vector3d>& nodes() const { return nodes_; }
@@ -29,6 +31,10 @@ class FlownGraph {
   /// node nearest `to`, both included. Empty when they are not joined.
   std::vector<Eigen::Vector3d> route(const Eigen::Vector3d& from,
                                      const Eigen::Vector3d& to) const;
+  /// The shortest way from the node nearest `from` to the reachable node
+  /// nearest `to`, both included. Never returns empty when non-empty.
+  std::vector<Eigen::Vector3d> routeClosestReachable(
+      const Eigen::Vector3d& from, const Eigen::Vector3d& to) const;
   /// The length of each node's shortest way along flown space from the
   /// node nearest `from` (infinite where not joined).
   std::vector<double> distances(const Eigen::Vector3d& from) const;

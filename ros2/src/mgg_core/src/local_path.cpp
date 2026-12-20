@@ -104,6 +104,26 @@ bool extensionCrossesPrefix(const LocalPathPlan& prefix,
   }
   return false;
 }
+bool pathHasAmbiguousLoop(const std::vector<StateVec>& poses, double window_m) {
+  if (poses.size() < 4 || !(window_m > 0.0)) return false;
+  for (size_t i = 0; i + 2 < poses.size(); ++i) {
+    const Eigen::Vector2d pi = poses[i].head<2>();
+    double arc_xy = 0.0;
+    double max_d = 0.0;
+    for (size_t j = i + 1; j < poses.size(); ++j) {
+      arc_xy += (poses[j].head<2>() - poses[j - 1].head<2>()).norm();
+      if (arc_xy > window_m) break;
+      const double d = (poses[j].head<2>() - pi).norm();
+      if (d > max_d) {
+        max_d = d;
+      } else if (max_d > 0.65 && d < 0.70 * max_d && d < max_d - 0.35 &&
+                 d < 1.1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 LocalPathPlan splicePath(const LocalPathPlan& prefix,
                          const LocalPathPlan& extension) {
   if (prefix.poses.empty()) return extension;

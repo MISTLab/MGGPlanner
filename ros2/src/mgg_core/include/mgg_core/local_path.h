@@ -50,6 +50,11 @@ LocalPathPlan remainingCommitment(const LocalPathPlan& path, double progress_m);
 // edge within 0.6 m of that endpoint may not head back along the prefix.
 bool extensionCrossesPrefix(const LocalPathPlan& prefix,
                             const StateVec& from, const StateVec& to);
+// Whether `poses` contains a short-range 2D XY lasso/hairpin (moves > 0.65 m
+// away from an earlier pose and loops back closer within `window_m` XY arc),
+// which would trigger AmbiguousRouteProgress on monotone route-progress trackers.
+bool pathHasAmbiguousLoop(const std::vector<StateVec>& poses,
+                          double window_m = 3.2);
 LocalPathPlan splicePath(const LocalPathPlan& prefix,
                          const LocalPathPlan& extension);
 }  // namespace mgg

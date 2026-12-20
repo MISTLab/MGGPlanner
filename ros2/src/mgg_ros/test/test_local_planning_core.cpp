@@ -2136,3 +2136,352 @@ TEST(LocalPlanningCoreAerial, CommitExtendsAheadOfDroneWhenAtPrefixEnd) {
   EXPECT_EQ(result.path->kind, mgg::LocalPathKind::kExtend);
   EXPECT_GT(result.path->commit_length_m, 5.5);
 }
+
+TEST(LocalPlanningCore, FollowRouteKeepsLastValidGuidanceRouteOnTransientNone) {
+  mgg_test::Corridor corridor;
+  const StateVec base = basePose(0.1, 0.1);
+  LocalPlanningCore core(mgg_test::sceneParams());
+  observe(core, corridor, base);
+  ASSERT_TRUE(
+      core.setMode(follow("s1", "r1", drivingPoint(14.1, 0.1))).accepted);
+  LocalGuidance target;
+  target.session_id = "s1";
+  target.sequence_id = 1;
+  target.kind = GuidanceKind::kTarget;
+  target.target = drivingPoint(14.1, 0.1);
+  target.route = {drivingPoint(0.1, 0.1), drivingPoint(3.1, 0.9),
+                  drivingPoint(14.1, 0.1)};
+  core.setGuidance(target);
+  EXPECT_TRUE(core.hasActiveRouteGuidance());
+  // Transient global-route refusal sends NONE with an empty route; FOLLOW_ROUTE
+  // must retain the last valid corridor route instead of beelining to target.
+  LocalGuidance none;
+  none.session_id = "s1";
+  none.sequence_id = 2;
+  none.kind = GuidanceKind::kNone;
+  core.setGuidance(none);
+  EXPECT_TRUE(core.hasActiveRouteGuidance());
+  const auto result = core.plan(soon());
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_GT(result.path->poses.back().y(), 0.45);
+}
+
+TEST(LocalPlanningCore, AerialUnknown3DTargetBehindWallDetoursTo3DFrontier) {
+  // Drone hovering at (0, 0, 1.5) inside a known 3D chamber x in [-4, 0.6],
+  // y in [-2, 2], z in [0.5, 2.5], with a solid wall at x = 0.6 blocking direct
+  // progress toward an unknown 3D target at (10, 0, 3.5). Unknown air borders
+  // the chamber's rear/sides, so AerialLocalPlanner must route to a 3D frontier
+  // instead of returning blocked.
+  const auto p = droneParams();
+  mgg::RollingVoxelMap map(p.window);
+  std::vector<Eigen::Vector3d> pts;
+  // Rays terminating at x = 0.6 (wall) and y = ±2.0 (side walls) carve free 3D
+  // interior while leaving x < -3.0 and z > 2.4 unknown frontiers.
+  const Eigen::Vector3d origin(0.0, 0.0, 1.5);
+  for (double y = -2.0; y <= 2.01; y += 0.2)
+    for (double z = 0.6; z <= 2.41; z += 0.2)
+      pts.emplace_back(0.6, y, z);
+  for (double x = -3.0; x <= 0.61; x += 0.2)
+    for (double z = 0.6; z <= 2.41; z += 0.2) {
+      pts.emplace_back(x, -2.0, z);
+      pts.emplace_back(x, 2.0, z);
+    }
+  for (double x = -3.0; x <= 0.61; x += 0.2)
+    for (double y = -2.0; y <= 2.01; y += 0.2)
+      pts.emplace_back(x, y, 0.4);
+  for (int i = 0; i < 3; ++i) map.insertScan(pts, origin, origin);
+
+  mgg::AerialLocalPlanner planner(map, p.planning, p.robot);
+  mgg::LocalPlanInputs in;
+  in.session_id = "drone-s1";
+  in.request_id = "drone-r1";
+  in.epoch = 1;
+  in.sequence_id = 1;
+  in.pose = StateVec(0.0, 0.0, 1.5, 0.0);
+  in.target = Eigen::Vector3d(10.0, 0.0, 3.5);
+  in.speed_mps = 0.0;
+  in.braking.deceleration_mps2 = 1.5;
+  in.deadline = soon();
+  ASSERT_EQ(map.getVoxelStatus(*in.target), mgg::VoxelStatus::kUnknown);
+  const auto result = planner.plan(in);
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_EQ(result.status, mgg::LocalStatus::kMoving);
+  EXPECT_GT((result.path->poses.back().head<3>() - origin).norm(), 0.3);
+}
+
+TEST(LocalPlanningCore, AerialLocalPlannerFollowsCoarseRouteAroundWallEvenWhenTargetInsideWindow) {
+  // Drone at (0, 0, 1.5), wall along y = 1.0 blocking direct travel to target
+  // (0, 3.0, 1.5) which is inside the 20x20x8 window. Coarse route goes east
+  // along y = 0 out to x = 14 (outside window) and comes back at y = 3.0.
+  // AerialLocalPlanner must fly east along coarse_route instead of straight
+  // north into the wall.
+  const auto p = droneParams();
+  mgg::RollingVoxelMap map(p.window);
+  const Eigen::Vector3d origin(0.0, 0.0, 1.5);
+  std::vector<Eigen::Vector3d> pts;
+  for (double x = -3.0; x <= 6.01; x += 0.2)
+    for (double z = 0.6; z <= 2.41; z += 0.2) {
+      pts.emplace_back(x, 1.0, z);
+      pts.emplace_back(x, -2.0, z);
+    }
+  for (double y = -2.0; y <= 1.01; y += 0.2)
+    for (double z = 0.6; z <= 2.41; z += 0.2) {
+      pts.emplace_back(-3.0, y, z);
+      pts.emplace_back(6.0, y, z);
+    }
+  for (double x = -3.0; x <= 6.01; x += 0.2)
+    for (double y = -2.0; y <= 1.01; y += 0.2)
+      pts.emplace_back(x, y, 0.4);
+  for (int i = 0; i < 3; ++i) map.insertScan(pts, origin, origin);
+
+  mgg::AerialLocalPlanner planner(map, p.planning, p.robot);
+  mgg::LocalPlanInputs in;
+  in.session_id = "drone-wall-s1";
+  in.request_id = "drone-wall-r1";
+  in.epoch = 1;
+  in.sequence_id = 1;
+  in.pose = StateVec(0.0, 0.0, 1.5, 0.0);
+  in.target = Eigen::Vector3d(0.0, 3.0, 1.5);
+  in.coarse_route = {
+      {0.0, 0.0, 1.5},  {2.0, 0.0, 1.5},  {4.0, 0.0, 1.5},
+      {8.0, 0.0, 1.5},  {14.0, 0.0, 1.5}, {14.0, 3.0, 1.5},
+      {0.0, 3.0, 1.5},
+  };
+  in.speed_mps = 0.0;
+  in.braking.deceleration_mps2 = 1.5;
+  in.deadline = soon();
+  const auto result = planner.plan(in);
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_EQ(result.status, mgg::LocalStatus::kMoving);
+  EXPECT_GT(result.path->poses.back().x(), 2.0);
+}
+
+TEST(LocalPlanningCore, AerialLocalPlannerSmoothsAndCenters3DCorridorWithEsdf) {
+  auto p = droneParams();
+  p.window.window_size_m = Eigen::Vector3d(16.0, 16.0, 6.0);
+  p.window.resolution = 0.2;
+  p.window.follow_vertical = true;
+  p.planning.v_max = 3.0;
+  mgg::RollingVoxelMap map(p.window);
+
+  // Carve an L-shaped 3D corridor: +x leg (x in [-2, 5.5], y in [-1.5, 1.5],
+  // z in [0.6, 3.6]) turning +y into (x in [2.5, 5.5], y in [-1.5, 6.0],
+  // z in [0.6, 4.2]), with an inner corner block at x <= 2.3, y >= 1.5.
+  std::vector<Eigen::Vector3d> pts;
+  const Eigen::Vector3d sensor_a(0.0, 0.0, 1.8);
+  const Eigen::Vector3d sensor_b(4.0, 0.0, 2.0);
+  const Eigen::Vector3d sensor_c(4.0, 3.5, 2.4);
+  for (double x = -2.0; x <= 5.61; x += 0.2) {
+    for (double y = -1.6; y <= 6.01; y += 0.2) {
+      const bool in_leg1 = (x >= -2.0 && x <= 5.5 && y >= -1.5 && y <= 1.5);
+      const bool in_leg2 = (x >= 2.5 && x <= 5.5 && y >= -1.5 && y <= 6.0);
+      if (in_leg1 || in_leg2) {
+        pts.emplace_back(x, y, 0.4);   // floor
+        pts.emplace_back(x, y, 4.2);   // ceiling
+      } else {
+        for (double z = 0.4; z <= 4.21; z += 0.2) pts.emplace_back(x, y, z);
+      }
+    }
+  }
+  for (const auto& origin : {sensor_a, sensor_b, sensor_c}) {
+    for (int k = 0; k < 2; ++k) map.insertScan(pts, origin, sensor_b);
+  }
+  map.recenter(sensor_a);
+  map.insertScan(pts, sensor_a, sensor_a);
+
+  mgg::AerialLocalPlanner planner(map, p.planning, p.robot);
+  mgg::LocalPlanInputs in;
+  in.session_id = "drone-esdf-s1";
+  in.request_id = "drone-esdf-r1";
+  in.epoch = 1;
+  in.sequence_id = 1;
+  in.pose = StateVec(0.0, 0.0, 1.8, 0.0);
+  in.target = Eigen::Vector3d(4.0, 5.0, 2.8);
+  in.speed_mps = 1.0;
+  in.braking.deceleration_mps2 = 2.5;
+  in.deadline = soon();
+  const auto result = planner.plan(in);
+  ASSERT_TRUE(result.path) << result.reason;
+  EXPECT_EQ(result.status, mgg::LocalStatus::kMoving);
+  EXPECT_TRUE(planner.pathStillCertified(*result.path, 0.0)) << planner.lastRefusal();
+  EXPECT_GT(result.path->poses.back().y(), 4.0);
+  EXPECT_GT(result.path->poses.back().z(), 2.3);
+  // Smooth 3D bend should trigger curvature/clearance speed regulation below v_max.
+  EXPECT_GT(result.path->speed_cap_mps, 0.0);
+  EXPECT_LT(result.path->speed_cap_mps, p.planning.v_max);
+  // Every interior pose stays clear of obstacles via 3D ESDF centering.
+  for (std::size_t i = 1; i + 1 < result.path->poses.size(); ++i) {
+    const auto dg = map.distanceAndGradient(result.path->poses[i].head<3>());
+    ASSERT_TRUE(dg);
+    EXPECT_GT(dg->distance, 0.45);
+  }
+}
+
+TEST(LocalPlanningCore, AerialLocalPlannerSmoothsSpliceElbowWithoutSharpBend) {
+  // Drone executing a straight +x prefix; target shifts 50 deg north-east.
+  // Verify C^2 splice smoothing eliminates the sharp elbow right at prefix.back().
+  auto p = droneParams();
+  p.window.window_size_m = Eigen::Vector3d(16.0, 16.0, 6.0);
+  p.window.resolution = 0.2;
+  p.window.follow_vertical = true;
+  p.planning.v_max = 3.0;
+  mgg::RollingVoxelMap map(p.window);
+
+  // Carve an open 12x12x4 m room (floor z=0.4, ceiling z=4.2, perimeter walls
+  // at x=-3/9 and y=-3/9 so lidar rays carve the full z=2.0 flight plane).
+  std::vector<Eigen::Vector3d> pts;
+  for (double x = -3.0; x <= 9.01; x += 0.2) {
+    for (double y = -3.0; y <= 9.01; y += 0.2) {
+      pts.emplace_back(x, y, 0.4);
+      pts.emplace_back(x, y, 4.2);
+      if (x <= -2.9 || x >= 8.9 || y <= -2.9 || y >= 8.9) {
+        for (double z = 0.6; z <= 4.01; z += 0.2) pts.emplace_back(x, y, z);
+      }
+    }
+  }
+  const Eigen::Vector3d origin(0.0, 0.0, 2.0);
+  for (const auto& s : {origin, Eigen::Vector3d(5.0, 0.0, 2.0),
+                        Eigen::Vector3d(5.0, 4.0, 2.0)}) {
+    for (int k = 0; k < 2; ++k) map.insertScan(pts, s, origin);
+  }
+
+  mgg::AerialLocalPlanner planner(map, p.planning, p.robot);
+  mgg::LocalPlanInputs in1;
+  in1.session_id = "drone-elbow-s1";
+  in1.request_id = "drone-elbow-r1";
+  in1.epoch = 1;
+  in1.sequence_id = 1;
+  in1.pose = StateVec(0.0, 0.0, 2.0, 0.0);
+  in1.target = Eigen::Vector3d(7.0, 0.0, 2.0);
+  in1.speed_mps = 1.5;
+  in1.braking.deceleration_mps2 = 2.5;
+  in1.deadline = soon();
+  const auto r1 = planner.plan(in1);
+  ASSERT_TRUE(r1.path) << r1.reason;
+
+  mgg::LocalPlanInputs in2 = in1;
+  in2.sequence_id = 2;
+  in2.pose = StateVec(0.5, 0.0, 2.0, 0.0);
+  in2.progress_m = 0.5;
+  in2.executing_path = *r1.path;
+  in2.target = Eigen::Vector3d(6.5, 5.5, 2.2);
+  in2.deadline = soon();
+  const auto r2 = planner.plan(in2);
+  ASSERT_TRUE(r2.path) << r2.reason;
+  ASSERT_EQ(r2.path->kind, mgg::LocalPathKind::kExtend);
+  ASSERT_GE(r2.path->prefix_length, 2u);
+  ASSERT_GT(r2.path->poses.size(), r2.path->prefix_length + 1);
+  const std::size_t j = r2.path->prefix_length - 1;
+  const Eigen::Vector3d v1 = (r2.path->poses[j] - r2.path->poses[j - 1]).head<3>().normalized();
+  const Eigen::Vector3d v2 = (r2.path->poses[j + 1] - r2.path->poses[j]).head<3>().normalized();
+  const double turn_deg = std::acos(std::clamp(v1.dot(v2), -1.0, 1.0)) * 180.0 / M_PI;
+  EXPECT_LT(turn_deg, 25.0);
+}
+
+TEST(LocalPlanningCore, AerialLocalPlannerSnapsCeilingTargetInsteadOfStalling) {
+  // Reproduces a 3D click whose z landed inside/above a corridor ceiling while
+  // far ahead along the corridor (x=6, z=3.4 when ceiling is at z=3.2).
+  // AerialLocalPlanner must snap aim.z down into clear corridor air instead of
+  // exhausting its search budget against the ceiling.
+  auto p = droneParams();
+  p.window.window_size_m = Eigen::Vector3d(16.0, 16.0, 6.0);
+  p.window.resolution = 0.2;
+  p.window.follow_vertical = true;
+  mgg::RollingVoxelMap map(p.window);
+
+  std::vector<Eigen::Vector3d> pts;
+  for (double x = -2.0; x <= 7.01; x += 0.2) {
+    for (double y = -2.0; y <= 2.01; y += 0.2) {
+      pts.emplace_back(x, y, 0.4);
+      pts.emplace_back(x, y, 3.2);  // solid ceiling
+      if (x <= -1.9 || x >= 6.9 || y <= -1.9 || y >= 1.9) {
+        for (double z = 0.6; z <= 3.01; z += 0.2) pts.emplace_back(x, y, z);
+      }
+    }
+  }
+  const Eigen::Vector3d origin(0.0, 0.0, 1.8);
+  for (const auto& s : {origin, Eigen::Vector3d(4.0, 0.0, 1.8)}) {
+    for (int k = 0; k < 2; ++k) map.insertScan(pts, s, origin);
+  }
+
+  mgg::AerialLocalPlanner planner(map, p.planning, p.robot);
+  for (const double target_z : {3.3, 3.8}) {
+    mgg::LocalPlanInputs in;
+    in.session_id = "drone-ceil-s1";
+    in.request_id = "drone-ceil-r1";
+    in.epoch = 1;
+    in.sequence_id = 1;
+    in.pose = StateVec(0.0, 0.0, 1.8, 0.0);
+    in.target = Eigen::Vector3d(6.0, 0.0, target_z);  // inside/above ceiling!
+    in.speed_mps = 0.0;
+    in.braking.deceleration_mps2 = 2.5;
+    in.deadline = soon();
+    const auto result = planner.plan(in);
+    ASSERT_TRUE(result.path) << "target_z=" << target_z << ": " << result.reason;
+    EXPECT_EQ(result.status, mgg::LocalStatus::kMoving);
+    EXPECT_GT(result.path->poses.back().x(), 4.0);
+    EXPECT_LT(result.path->poses.back().z(), 2.9);
+  }
+}
+
+TEST(LocalPlanningCore, AerialLocalPlannerExtensionNeverCrossesPrefixOnReversal) {
+  // Drone flying east along a committed prefix when target flips 180 deg behind
+  // it. Any published kExtend tail must never cross or fold back over prefix
+  // (which triggers AmbiguousRouteProgress on the executor).
+  auto p = droneParams();
+  p.window.window_size_m = Eigen::Vector3d(16.0, 16.0, 6.0);
+  p.window.resolution = 0.2;
+  p.window.follow_vertical = true;
+  p.planning.v_max = 3.0;
+  mgg::RollingVoxelMap map(p.window);
+
+  std::vector<Eigen::Vector3d> pts;
+  for (double x = -5.0; x <= 7.01; x += 0.2) {
+    for (double y = -5.0; y <= 5.01; y += 0.2) {
+      pts.emplace_back(x, y, 0.4);
+      pts.emplace_back(x, y, 4.2);
+      if (x <= -4.9 || x >= 6.9 || y <= -4.9 || y >= 4.9) {
+        for (double z = 0.6; z <= 4.01; z += 0.2) pts.emplace_back(x, y, z);
+      }
+    }
+  }
+  const Eigen::Vector3d origin(0.0, 0.0, 2.0);
+  for (const auto& s : {origin, Eigen::Vector3d(3.0, 0.0, 2.0),
+                        Eigen::Vector3d(-2.0, 0.0, 2.0),
+                        Eigen::Vector3d(2.0, 2.5, 2.0)}) {
+    for (int k = 0; k < 2; ++k) map.insertScan(pts, s, origin);
+  }
+
+  mgg::AerialLocalPlanner planner(map, p.planning, p.robot);
+  mgg::LocalPlanInputs in1;
+  in1.session_id = "drone-rev-s1";
+  in1.request_id = "drone-rev-r1";
+  in1.epoch = 1;
+  in1.sequence_id = 1;
+  in1.pose = StateVec(0.0, 0.0, 2.0, 0.0);
+  in1.target = Eigen::Vector3d(5.0, 0.0, 2.0);
+  in1.speed_mps = 1.5;
+  in1.braking.deceleration_mps2 = 2.5;
+  in1.deadline = soon();
+  const auto r1 = planner.plan(in1);
+  ASSERT_TRUE(r1.path) << r1.reason;
+
+  mgg::LocalPlanInputs in2 = in1;
+  in2.sequence_id = 2;
+  in2.pose = StateVec(0.5, 0.0, 2.0, 0.0);
+  in2.progress_m = 0.5;
+  in2.executing_path = *r1.path;
+  in2.target = Eigen::Vector3d(-3.5, 0.0, 2.0);  // 180-deg behind!
+  in2.deadline = soon();
+  const auto r2 = planner.plan(in2);
+  if (r2.path && r2.path->kind == mgg::LocalPathKind::kExtend) {
+    ASSERT_GE(r2.path->prefix_length, 2u);
+    mgg::LocalPathPlan prefix = *r2.path;
+    prefix.poses.resize(r2.path->prefix_length);
+    for (std::size_t i = r2.path->prefix_length; i < r2.path->poses.size(); ++i) {
+      EXPECT_FALSE(mgg::extensionCrossesPrefix(
+          prefix, r2.path->poses[i - 1], r2.path->poses[i]))
+          << "Extension segment " << (i - 1) << "->" << i << " crossed prefix!";
+    }
+  }
+}

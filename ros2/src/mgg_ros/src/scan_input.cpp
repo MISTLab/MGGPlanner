@@ -23,22 +23,56 @@ bool hasFloatField(const sensor_msgs::msg::PointCloud2& cloud,
 std::optional<sensor_msgs::msg::PointCloud2> depthCloud(
     const sensor_msgs::msg::Image& image,
     const sensor_msgs::msg::CameraInfo& info, bool body_frame) {
-  // Simulation's native depth format; hardware is qualified separately.
-  if (image.encoding != "32FC1" || image.header.frame_id.empty() ||
+  const bool is_32f = image.encoding == "32FC1";
+  const bool is_16u = image.encoding == "16UC1";
+  if ((!is_32f && !is_16u) || image.header.frame_id.empty() ||
       image.header.frame_id != info.header.frame_id ||
       image.width != info.width || image.height != info.height ||
       image.width == 0 || image.height == 0 ||
-      static_cast<std::uint64_t>(image.width) * image.height > 1920 * 1080 ||
-      image.step < static_cast<std::uint64_t>(image.width) * sizeof(float) ||
+      static_cast<std::uint64_t>(image.width) * image.height > 1920 * 1080)
+    return std::nullopt;
+  const std::size_t elem_size = is_32f ? sizeof(float) : sizeof(std::uint16_t);
+  if (image.step < static_cast<std::uint64_t>(image.width) * elem_size ||
       image.data.size() != static_cast<std::uint64_t>(image.step) * image.height)
     return std::nullopt;
-  for (double d : info.d)
-    if (d != 0) return std::nullopt;
-  for (double k : info.k)
-    if (!std::isfinite(k)) return std::nullopt;
-  if (info.k[0] <= 0 || info.k[4] <= 0 || info.k[1] != 0 ||
-      info.k[3] != 0 || info.k[6] != 0 || info.k[7] != 0 || info.k[8] != 1)
-    return std::nullopt;
+  double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
+  if (is_32f) {
+    // Simulation 32FC1 depth requires undistorted pinhole intrinsics (d == 0).
+    for (double d : info.d)
+      if (d != 0) return std::nullopt;
+    for (double k : info.k)
+      if (!std::isfinite(k)) return std::nullopt;
+    if (info.k[0] <= 0 || info.k[4] <= 0 || info.k[1] != 0 ||
+        info.k[3] != 0 || info.k[6] != 0 || info.k[7] != 0 || info.k[8] != 1)
+      return std::nullopt;
+    fx = info.k[0];
+    fy = info.k[4];
+    cx = info.k[2];
+    cy = info.k[5];
+  } else {
+    // Hardware stereo 16UC1 depth (millimeters, e.g. OAK-D) is rectified onto P
+    // even when CameraInfo still carries lens distortion coefficients in d.
+    bool p_finite = true;
+    for (double p : info.p)
+      if (!std::isfinite(p)) p_finite = false;
+    if (p_finite && info.p[0] > 0 && info.p[5] > 0 && info.p[1] == 0 &&
+        info.p[4] == 0 && info.p[8] == 0 && info.p[9] == 0 && info.p[10] == 1) {
+      fx = info.p[0];
+      fy = info.p[5];
+      cx = info.p[2];
+      cy = info.p[6];
+    } else {
+      for (double k : info.k)
+        if (!std::isfinite(k)) return std::nullopt;
+      if (info.k[0] <= 0 || info.k[4] <= 0 || info.k[1] != 0 ||
+          info.k[3] != 0 || info.k[6] != 0 || info.k[7] != 0 || info.k[8] != 1)
+        return std::nullopt;
+      fx = info.k[0];
+      fy = info.k[4];
+      cx = info.k[2];
+      cy = info.k[5];
+    }
+  }
   const std::uint16_t endian_probe = 1;
   const bool host_big = *reinterpret_cast<const std::uint8_t*>(&endian_probe) == 0;
   sensor_msgs::msg::PointCloud2 cloud;
@@ -49,18 +83,30 @@ std::optional<sensor_msgs::msg::PointCloud2> depthCloud(
   modifier.resize(((image.width + stride - 1) / stride) *
                   ((image.height + stride - 1) / stride));
   sensor_msgs::PointCloud2Iterator<float> x(cloud, "x"), y(cloud, "y"), z(cloud, "z");
+  const float min_depth = is_32f ? 0.05f : 0.25f;
+  const float max_depth = is_32f ? 8.0f : 6.0f;
   std::size_t count = 0;
   for (std::uint32_t row = 0; row < image.height; row += stride) {
     for (std::uint32_t col = 0; col < image.width; col += stride) {
-      const auto* bytes = image.data.data() + static_cast<std::size_t>(row) * image.step + col * sizeof(float);
-      std::uint8_t ordered[sizeof(float)];
-      for (std::size_t i = 0; i < sizeof(float); ++i)
-        ordered[i] = bytes[bool(image.is_bigendian) == host_big ? i : sizeof(float) - 1 - i];
-      float forward;
-      std::memcpy(&forward, ordered, sizeof(float));
-      if (!std::isfinite(forward) || forward < 0.05f || forward > 8.0f) continue;
-      const float right = (col - info.k[2]) * forward / info.k[0];
-      const float down = (row - info.k[5]) * forward / info.k[4];
+      const auto* bytes =
+          image.data.data() + static_cast<std::size_t>(row) * image.step + col * elem_size;
+      float forward = 0.0f;
+      if (is_32f) {
+        std::uint8_t ordered[sizeof(float)];
+        for (std::size_t i = 0; i < sizeof(float); ++i)
+          ordered[i] = bytes[bool(image.is_bigendian) == host_big ? i : sizeof(float) - 1 - i];
+        std::memcpy(&forward, ordered, sizeof(float));
+      } else {
+        std::uint8_t ordered[sizeof(std::uint16_t)];
+        for (std::size_t i = 0; i < sizeof(std::uint16_t); ++i)
+          ordered[i] = bytes[bool(image.is_bigendian) == host_big ? i : sizeof(std::uint16_t) - 1 - i];
+        std::uint16_t mm = 0;
+        std::memcpy(&mm, ordered, sizeof(std::uint16_t));
+        forward = static_cast<float>(mm) * 0.001f;
+      }
+      if (!std::isfinite(forward) || forward < min_depth || forward > max_depth) continue;
+      const float right = static_cast<float>((col - cx) * forward / fx);
+      const float down = static_cast<float>((row - cy) * forward / fy);
       *x = body_frame ? forward : right;
       *y = body_frame ? -right : down;
       *z = body_frame ? -down : forward;

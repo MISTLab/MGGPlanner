@@ -105,7 +105,8 @@ int addEdges(GraphManager& graph, const GraphExchange& incoming, int robot_id,
       ++unresolved;
       continue;
     }
-    if (!climbable(*source, *target, platform)) {
+    if (platform.type != RobotType::kAerialRobot &&
+        !climbable(*source, *target, platform)) {
       ++too_steep;
       continue;
     }
@@ -254,6 +255,7 @@ MergeResult mergeNeighbourGraph(GraphManager& global_graph,
 
   const double driving_height = platform.driving_height;
 
+  const Eigen::Vector3d new_up = t_ours_theirs.linear() * Eigen::Vector3d::UnitZ();
   const bool aerial_refresh = platform.type == RobotType::kAerialRobot &&
                               placement != global_graph.neighbour_placements_.end() &&
                               placement->second.aerial_connection_announced;
@@ -262,12 +264,18 @@ MergeResult mergeNeighbourGraph(GraphManager& global_graph,
         global_graph, neighbour_id, placement->second, t_ours_theirs,
         driving_height);
     if (result.vertices_replaced > 0) {
-      // Every edge was judged where its vertices stood before: the links
-      // joining its roadmap to the rest against this robot's map, its own
-      // edges against this robot's step and grade limits, which a tilted
-      // transform changes. All are dropped; the rendezvous is looked for
-      // again and its edges re-read from this complete snapshot.
-      global_graph.cutNeighbourEdges(neighbour_id);
+      const bool tilt_changed =
+          !placement->second.has_placed_up ||
+          (new_up - placement->second.placed_up).norm() > 1e-6;
+      if (tilt_changed || platform.type == RobotType::kAerialRobot) {
+        // Tilt changed (or aerial): every edge was judged under the old gravity
+        // direction or static sweep, so drop all edges and re-read from snapshot.
+        global_graph.cutNeighbourEdges(neighbour_id);
+      } else {
+        // Pure rigid translation / yaw drift: keep the peer's internal roadmap
+        // edges intact and only re-judge cross-robot rendezvous bridge edges.
+        global_graph.cutNeighbourBridgeEdges(neighbour_id);
+      }
       global_graph.merged_graphs_[neighbour_id] = false;
     } else if (platform.type == RobotType::kAerialRobot) {
       global_graph.cutMergeOwnedEdges(neighbour_id);
@@ -338,8 +346,10 @@ MergeResult mergeNeighbourGraph(GraphManager& global_graph,
   global_graph.releaseNeighbourGraph(neighbour_id);
 
   // Connected: take everything else the neighbour knows.
-  auto& sent_states =
-      global_graph.neighbour_placements_[neighbour_id].sent_states;
+  auto& placement_record = global_graph.neighbour_placements_[neighbour_id];
+  placement_record.placed_up = new_up;
+  placement_record.has_placed_up = true;
+  auto& sent_states = placement_record.sent_states;
   for (const GraphExchangeVertex& v : incoming.vertices) {
     Vertex* existing = findNeighbourVertex(global_graph, v.robot_id, v.id);
     if (existing == nullptr) {

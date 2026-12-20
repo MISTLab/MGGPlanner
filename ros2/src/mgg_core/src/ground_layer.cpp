@@ -90,6 +90,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
       retained_dependency_drift_ = 0;
       width_ = height_ = 0;
       seed_ = -1;
+      esdf_dirty_ = true;
       return;
     }
     origin = bounds->min().head<2>();
@@ -118,6 +119,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
   width_ = width;
   height_ = height;
   columns_.assign(width_ * height_, Column{});
+  esdf_dirty_ = true;
   pending_count_ = static_cast<int>(columns_.size());
   refused_count_ = 0;
   std::vector<int> remap(old.size(), -1);
@@ -201,6 +203,7 @@ void GroundLayer::refreshUnsupportedSeed() {
 }
 
 void GroundLayer::replaceColumn(int i, const Column& checked) {
+  if (columns_[i].verdict != checked.verdict) esdf_dirty_ = true;
   pending_count_ += int(checked.dirty) - int(columns_[i].dirty);
   refused_count_ += int(refused(checked.verdict)) - int(refused(columns_[i].verdict));
   columns_[i] = checked;
@@ -209,8 +212,10 @@ void GroundLayer::markPending(int i) {
   auto& column = columns_[i];
   if (!column.dirty) ++pending_count_;
   column.dirty = true;
-  if (column.verdict == GroundVerdict::kAdmitted)
+  if (column.verdict == GroundVerdict::kAdmitted) {
     column.verdict = GroundVerdict::kPending;
+    esdf_dirty_ = true;
+  }
 }
 void GroundLayer::markChanged(int i) {
   columns_[i].measured = false;
@@ -378,6 +383,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         if (refused(drop.verdict)) --refused_count_;
         drop.verdict = GroundVerdict::kUnknown;
         drop.measured = false;
+        esdf_dirty_ = true;
       }
     });
   };
@@ -573,8 +579,14 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         if (!admissible) verdict = GroundVerdict::kRefusedStepGrade;
       }
       const auto own_root = standingRoot(xy, checked.ground_z);
-      const Eigen::Vector3d body_band(resolution_ - 1e-6, resolution_ - 1e-6,
-                                      planning_.max_ground_height - planning_.max_step_height);
+      const Eigen::Vector3d psize = robot_params_.getPlanningSize();
+      const double band_top = std::max(
+          psize.z(),
+          planning_.max_ground_height + robot_params_.center_offset.z() +
+              psize.z() / 2);
+      const Eigen::Vector3d body_band(
+          resolution_ - 1e-6, resolution_ - 1e-6,
+          std::max(0.0, band_top - planning_.max_step_height));
       for (const auto& direction : kDirections) {
         // Two native cells retain the certified step-AND-grade denominator;
         // serialization and diagonal pose spacing never substitute for it.
@@ -627,8 +639,11 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
         const VoxelStatus body = map_.getBoxStatus(
             {xy.x(), xy.y(), (low + high) / 2},
             {column_size, column_size, std::max(0.0, high - low)}, !blind_band);
-        if (body == VoxelStatus::kOccupied) verdict = GroundVerdict::kRefusedOverhang;
-        else if (body == VoxelStatus::kUnknown) verdict = GroundVerdict::kUnknown;
+        if (body == VoxelStatus::kOccupied) {
+          verdict = GroundVerdict::kRefusedOverhang;
+        } else if (body == VoxelStatus::kUnknown) {
+          verdict = GroundVerdict::kUnknown;
+        }
       }
       planningCheckpoint();
       if (verdict != GroundVerdict::kUnknown || !refused(checked.verdict))
@@ -648,7 +663,10 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
       column.standing = false;
       column.evaluated = false;
       column.measured = false;
-      if (!refused(column.verdict)) column.verdict = GroundVerdict::kUnknown;
+      if (!refused(column.verdict)) {
+        if (column.verdict != GroundVerdict::kUnknown) esdf_dirty_ = true;
+        column.verdict = GroundVerdict::kUnknown;
+      }
     }
   } catch (const PlanningInterrupted&) {
     if (parent_cancelled && (*parent_cancelled)()) throw;
@@ -689,7 +707,9 @@ bool GroundLayer::bodySupported(int i, const BodyThere& there) const {
   // The body rested on its tracks tilted `there.tilt`: ground under it lies
   // that slope off its floor at the column's offset, and no step lower.
   const double slope = (center(i) - there.centre).norm() * std::tan(there.tilt);
-  return column.ground_z >= there.floor - slope - planning_.max_footprint_step;
+  const double step_tol = planning_.max_footprint_step > 0.0
+      ? planning_.max_footprint_step : planning_.max_step_height;
+  return column.ground_z >= there.floor - slope - step_tol;
 }
 
 bool GroundLayer::refusedUnder(const Eigen::Vector2d& at, double heading,
@@ -837,6 +857,62 @@ std::vector<int8_t> GroundLayer::occupancy() const {
                      column.verdict == GroundVerdict::kAdmitted ? 0 : -1);
   }
   return result;
+}
+void GroundLayer::ensureEsdf() const {
+  if (!esdf_dirty_ && esdf_.size() == columns_.size()) return;
+  const int n = width_ * height_;
+  if (n <= 0 || columns_.size() != static_cast<std::size_t>(n)) {
+    esdf_.clear();
+    esdf_dirty_ = false;
+    return;
+  }
+  std::vector<std::uint8_t> occ(static_cast<std::size_t>(n), 0);
+  const Eigen::Vector3d psize = robot_params_.getPlanningSize();
+  const double band_low_off =
+      std::max(planning_.max_step_height, 0.5 * resolution_) + 1e-4;
+  const double band_high_off = std::max(
+      psize.z(),
+      planning_.max_ground_height + robot_params_.center_offset.z() +
+          0.5 * psize.z());
+  const double band_h = std::max(0.0, band_high_off - band_low_off);
+  const double col_xy = std::max(1e-4, resolution_ - 1e-6);
+  static constexpr int kCard[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+  for (int y = 0; y < height_; ++y) {
+    for (int x = 0; x < width_; ++x) {
+      const int i = y * width_ + x;
+      const auto v = columns_[i].verdict;
+      if (refused(v)) {
+        occ[i] = 1;
+        continue;
+      }
+      if (v != GroundVerdict::kUnknown || band_h <= 0.0) continue;
+      // Also catch sheer walls bordering admitted ground whose columns stayed
+      // unknown because no floor return fell below them.
+      for (const auto& d : kCard) {
+        const int nx = x + d[0], ny = y + d[1];
+        if (nx < 0 || nx >= width_ || ny < 0 || ny >= height_) continue;
+        const auto& nb = columns_[ny * width_ + nx];
+        if (nb.verdict != GroundVerdict::kAdmitted || !nb.observed) continue;
+        const Eigen::Vector2d xy = center(i);
+        const double z_mid = nb.ground_z + 0.5 * (band_low_off + band_high_off);
+        if (map_.getBoxStatus({xy.x(), xy.y(), z_mid},
+                              {col_xy, col_xy, band_h}, false) ==
+            VoxelStatus::kOccupied) {
+          occ[i] = 1;
+        }
+        break;
+      }
+    }
+  }
+  computeSignedEdt2D(occ, width_, height_, resolution_, esdf_);
+  esdf_dirty_ = false;
+}
+std::optional<DistanceGradient> GroundLayer::distanceAndGradient(
+    const Eigen::Vector2d& position) const {
+  if (width_ <= 0 || height_ <= 0 || columns_.empty()) return std::nullopt;
+  std::lock_guard<std::mutex> lock(esdf_lock_.mutex);
+  ensureEsdf();
+  return sampleEsdf2D(esdf_, width_, height_, origin_, resolution_, position);
 }
 GroundLayer::ColumnState GroundLayer::columnState(int i) const {
   const auto& column = columns_.at(i);

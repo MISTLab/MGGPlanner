@@ -96,3 +96,23 @@ TEST(LocalPath, TrailingDuplicatePrefixPoseStillAllowsDeparture) {
   // Turning back at the end is a cusp, though it crosses nothing.
   EXPECT_TRUE(extensionCrossesPrefix(prefix, prefix.poses.back(), StateVec(.5, 1, .5, 0)));
 }
+
+TEST(LocalPath, AmbiguousLoopDetectorCatchesLassoAndAllowsSmoothCorners) {
+  // Smooth 90-deg corner: monotone XY distance, not ambiguous.
+  std::vector<StateVec> corner = {
+      StateVec(0.0, 0.0, 2.0, 0), StateVec(0.8, 0.0, 2.0, 0),
+      StateVec(1.6, 0.2, 2.0, 0), StateVec(2.2, 0.8, 2.0, 0),
+      StateVec(2.4, 1.6, 2.0, 0), StateVec(2.4, 2.4, 2.0, 0)};
+  EXPECT_FALSE(pathHasAmbiguousLoop(corner));
+
+  // Recorded live SubT urban 360-deg drone lasso returning 0.16 m from earlier pose.
+  std::vector<StateVec> lasso = {
+      StateVec(-24.52, 39.87, 8.98, 0), StateVec(-24.78, 39.84, 9.02, 0),
+      StateVec(-25.05, 39.71, 8.83, 0), StateVec(-25.32, 39.56, 8.65, 0),
+      StateVec(-25.57, 39.40, 8.60, 0), StateVec(-25.74, 39.18, 8.71, 0),
+      StateVec(-25.89, 38.95, 8.98, 0), StateVec(-25.62, 38.67, 8.96, 0),
+      StateVec(-25.32, 38.43, 8.91, 0), StateVec(-25.20, 38.73, 8.87, 0),
+      StateVec(-25.09, 39.06, 8.86, 0), StateVec(-24.99, 39.39, 8.90, 0),
+      StateVec(-24.90, 39.74, 8.98, 0)};
+  EXPECT_TRUE(pathHasAmbiguousLoop(lasso));
+}

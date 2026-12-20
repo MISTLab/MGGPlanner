@@ -183,6 +183,48 @@ int GraphManager::cutNeighbourEdges(int robot_id) {
   return cut;
 }
 
+int GraphManager::cutNeighbourBridgeEdges(int robot_id) {
+  const auto found = vertex_by_robot_id_.find(robot_id);
+  if (found == vertex_by_robot_id_.end()) return 0;
+  int cut = 0;
+  std::set<std::pair<int, int>> cut_pairs;
+  for (const auto& entry : found->second) {
+    Vertex* vertex = entry.second;
+    if (vertex == nullptr) continue;
+    const auto edges_it = edge_map_.find(vertex->id);
+    if (edges_it == edge_map_.end()) continue;
+    auto& edges = edges_it->second;
+    for (auto it = edges.begin(); it != edges.end();) {
+      const int other = it->first;
+      const auto other_v = vertices_map_.find(other);
+      const bool same_robot = other_v != vertices_map_.end() &&
+                              other_v->second != nullptr &&
+                              other_v->second->robot_id == robot_id;
+      if (same_robot) {
+        ++it;
+        continue;
+      }
+      graph_->removeEdge(vertex->id, other);
+      auto& back = edge_map_[other];
+      back.erase(std::remove_if(back.begin(), back.end(),
+                                [vertex](const auto& e) {
+                                  return e.first == vertex->id;
+                                }),
+                 back.end());
+      cut_pairs.insert(std::minmax(vertex->id, other));
+      it = edges.erase(it);
+      ++cut;
+    }
+  }
+  if (!cut_pairs.empty()) {
+    for (auto& entry : neighbour_placements_) {
+      auto& owned = entry.second.merge_owned_edges;
+      for (const auto& pair : cut_pairs) owned.erase(pair);
+    }
+  }
+  return cut;
+}
+
 int GraphManager::cutMergeOwnedEdges(int robot_id) {
   const auto found = neighbour_placements_.find(robot_id);
   if (found == neighbour_placements_.end()) return 0;

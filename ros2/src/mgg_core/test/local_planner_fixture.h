@@ -17,8 +17,9 @@ inline auto localFloor() {
 }
 class LocalMap : public TerrainFixture {
  public:
-  explicit LocalMap(std::map<std::pair<std::int64_t, std::int64_t>, double> tops = localFloor())
-      : TerrainFixture(0.2, std::move(tops)) {}
+  explicit LocalMap(std::map<std::pair<std::int64_t, std::int64_t>, double> tops = localFloor(),
+                    double resolution = 0.2)
+      : TerrainFixture(resolution, std::move(tops)) {}
   std::optional<Eigen::AlignedBox3d> windowBounds() const override {
     return Eigen::AlignedBox3d(Eigen::Vector3d(-8, -8, -2),
                                Eigen::Vector3d(8, 8, 4));
@@ -191,8 +192,10 @@ struct LocalScene {
   mgg::RobotParams robot = localRobot();
   mgg::GroundLayer layer{map, planning, robot};
   mgg::CertificationCache cache{mgg::dependencyHalos(robot, planning, 0.2, 5)};
-  explicit LocalScene(std::map<std::pair<std::int64_t, std::int64_t>, double> tops = localFloor())
-      : map(std::move(tops)) {
+  explicit LocalScene(std::map<std::pair<std::int64_t, std::int64_t>, double> tops = localFloor(),
+                      double resolution = 0.2)
+      : map(std::move(tops), resolution),
+        cache(mgg::dependencyHalos(robot, planning, resolution, 5)) {
     layer.reset({0, 0, 0.5}, 0);
     layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
   }

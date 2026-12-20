@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include "mgg_core/departure.h"
+#include "mgg_core/path_smoother.h"
 #include "mgg_core/rolling_ground_search.h"
 #include "mgg_core/local_route.h"
 #include "mgg_core/trajectory.h"
@@ -226,28 +227,53 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
   ctx.robot_box_size = robot_.getPlanningSize();
   ctx.stop_at_unknown = true;
   GraphManager graph;
-  auto room = cache_.turnRoom([&](const StateVec& p) {
+  auto cached_room = cache_.turnRoom([&](const StateVec& p) {
     return roomToTurn(map_, robot_, planning_, p,
                       standing_ ? &*standing_ : nullptr,
                       StandingTurnBody::kWholeCellInDisk);
   });
+  auto room = [&](const StateVec& p) {
+    if (!standing_ && current_robot_pose_ &&
+        (p.head<2>() - current_robot_pose_->head<2>()).norm() <=
+            map_.getResolution() + 1e-6) {
+      return roomToTurnAt(p);
+    }
+    return cached_room(p);
+  };
   const bool reversing = path.reverse.front();
   for (bool r : path.reverse)
     if (r != reversing) return refuse("mixed_direction");
   if (turnOnSpot(path)) {
-    // Room to turn there, and the body clear and off refused terrain at
-    // both ends of the turn.
-    if (!room(path.poses.front())) return refuse("turn");
-    for (const auto& p : path.poses) {
-      if (!footprintOffRefusedTerrain(p.head<3>(), p[3], 0, &path.poses.front()))
-        return refuse("footprint_on_refused_terrain");
-      auto at = path;
-      at.poses = {p};
-      at.reverse = {false};
-      if (!certify(at, zones)) return refuse("turn");
+    // Room to turn there (full 360 degree circle or true chassis-centered
+    // swept arc from start to end heading), clear and off refused terrain.
+    const char* room_refusal = nullptr;
+    if (room(path.poses.front())) {
+      bool ok = true;
+      for (const auto& p : path.poses) {
+        if (!footprintOffRefusedTerrain(p.head<3>(), p[3], 0, &path.poses.front())) {
+          room_refusal = "footprint_on_refused_terrain";
+          ok = false;
+          break;
+        }
+        auto at = path;
+        at.poses = {p};
+        at.reverse = {false};
+        if (!certify(at, zones)) {
+          room_refusal = "turn";
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        path.edge_dependencies.clear();
+        return true;
+      }
     }
-    path.edge_dependencies.clear();
-    return true;
+    if (sweptTurnClear(path.poses.front(), path.poses.back()[3])) {
+      path.edge_dependencies.clear();
+      return true;
+    }
+    return refuse(room_refusal ? room_refusal : "turn");
   }
   PathTurnCheck turns(graph, robot_, room, reversing,
                       [&](const StateVec& a, const StateVec& b) {
@@ -437,12 +463,59 @@ bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
                               robot_.getPlanningSize().head<2>(), drop_margin,
                               under ? &*under : nullptr, &footprint_refusal_.column);
 }
+bool LocalPlanner::roomToTurnAt(const StateVec& p) const {
+  if (standing_) {
+    return roomToTurn(map_, robot_, planning_, p, &*standing_,
+                      StandingTurnBody::kWholeCellInDisk);
+  }
+  if (current_robot_pose_ &&
+      (p.head<2>() - current_robot_pose_->head<2>()).norm() <=
+          map_.getResolution() + 1e-6) {
+    const StandingStart self_disk{
+        current_robot_pose_->head<2>(),
+        robot_.turningRadius() + map_.getResolution()};
+    return roomToTurn(map_, robot_, planning_, p, &self_disk,
+                      StandingTurnBody::kCellCentreInDisk);
+  }
+  return roomToTurn(map_, robot_, planning_, p, nullptr,
+                    StandingTurnBody::kWholeCellInDisk);
+}
 std::optional<DrivenPoses::Pose> LocalPlanner::bodyHasBeenAt(const Eigen::Vector2d& position,
                                                              double heading) const {
-  if (!(planning_.max_footprint_tilt > 0)) return std::nullopt;
+  const double max_tilt = planning_.max_footprint_tilt > 0.0
+      ? planning_.max_footprint_tilt
+      : (planning_.max_inclination > 0.0 ? planning_.max_inclination : M_PI);
   return driven_poses_.near(footprintCentre(StateVec(position.x(), position.y(), 0, heading)),
-                            heading, planning_.max_footprint_tilt);
+                            heading, max_tilt);
 }
+bool LocalPlanner::sweptTurnClear(const StateVec& from, double target_yaw) const {
+  if (layer_.verdict(from.head<2>()) != GroundVerdict::kAdmitted) return false;
+  if (layer_.pending(dependency(from, from))) return false;
+  // Skid-steer tracks pivot about the chassis geometric center (turnCenter),
+  // not the offset LiDAR origin. Keep pivot_center fixed while heading rotates.
+  const Eigen::Vector3d pivot_center =
+      from.head<3>() + robot_.offsetForHeading(from[3]);
+  const double delta = std::remainder(target_yaw - from[3], 2.0 * M_PI);
+  const int steps = std::max(2, static_cast<int>(std::ceil(std::abs(delta) / 0.18)));
+  OrientedBox body;
+  body.size = robot_.getPlanningSize();
+  for (int k = 0; k <= steps; ++k) {
+    planningCheckpoint();
+    const double h = from[3] + delta * (static_cast<double>(k) / steps);
+    const Eigen::Vector3d pose_h = pivot_center - robot_.offsetForHeading(h);
+    body.heading = h;
+    if (orientedBoxPathStatus(map_, pivot_center, pivot_center, body, true, nullptr) !=
+        VoxelStatus::kFree)
+      return false;
+    // orientedBoxPathStatus above already certifies the exact oriented 3D body
+    // against walls and overhangs; still refuse drops and step/grade cliffs.
+    if (!footprintOffRefusedTerrain(pose_h, h, 0.0, &from) &&
+        footprint_refusal_.column.verdict != GroundVerdict::kRefusedOverhang)
+      return false;
+  }
+  return true;
+}
+
 bool LocalPlanner::footprintsOffRefusedTerrain(
     const LocalPathPlan& path) const {
   if (path.poses.empty()) return true;
@@ -580,6 +653,8 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
   zones_ = in.no_go_zones;
   track_.add(in.pose);
   standing_pose_.reset();
+  current_robot_pose_.reset();
+  if (in.pose.allFinite()) current_robot_pose_ = in.pose;
   if (in.pose.allFinite() && std::abs(in.speed_mps) < kStoppedSpeedMps) standing_pose_ = in.pose;
   LocalPlanResult result;
   LocalPlanProfile profile;
@@ -653,8 +728,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   };
   // in.target placed on the local ground, for linking and terminal checks;
   // unset where the local map has no ground for it.
-  const std::optional<Eigen::Vector3d> target =
+  std::optional<Eigen::Vector3d> target =
       in.target ? onLocalGround(*in.target) : std::nullopt;
+  const bool explore_target_already_within_tolerance =
+      in.explore && target &&
+      (in.pose.head<3>() - *target).norm() <= in.goal_tolerance_m + 1e-9;
+  if (explore_target_already_within_tolerance) {
+    target.reset();
+  }
   LocalPathPlan identity;
   identity.session_id = in.session_id;
   identity.request_id = in.request_id;
@@ -670,7 +751,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   LocalPathPlan prefix;
   if (same && !in.executing_invalid &&
       in.executing_path->reverse.size() == in.executing_path->poses.size()) {
-    prefix = committedPrefix(*in.executing_path, in.progress_m, commit);
+    // Never shrink prefix short of the executing path's existing commitment
+    // (e.g. when a curvature/clearance speed cap slows the robot down): the
+    // executor rejects any EXTEND splice that stops before commit_length_m.
+    const double remain_commit =
+        std::max(0.0, in.executing_path->commit_length_m - in.progress_m);
+    prefix = committedPrefix(*in.executing_path, in.progress_m,
+                             std::max(commit, remain_commit));
     if (!timed_certify(prefix, in.no_go_zones)) {
       // The executor is held to the path's own commitment, not to this
       // cycle's horizon. When only what lies beyond it lost certification,
@@ -710,7 +797,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // Ground the robot has driven is a place it may stop.
     if (path.poses.size() > 1 && !turnOnSpot(path) &&
         !layer_.driven(path.poses.back().head<2>()) &&
-        !standingArrivalAdmissible(path.poses.back(), in.goal_tolerance_m))
+        !standingArrivalAdmissible(path.poses.back(),
+                                   in.explore ? 0.15 : in.goal_tolerance_m))
       return false;
     if (!timed_certify(path, in.no_go_zones)) return false;
     certify_refusal_ = "stopping_distance";
@@ -730,7 +818,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     path.commit_length_m = std::min(length, commit);
     if (!stationary_terminal && !prefix.poses.empty())
       path.commit_length_m = std::max(path.commit_length_m, pathLength(prefix));
-    // A turn on the spot and a stop drive nothing over a crest.
+    // A turn on the spot and a stop drive nothing over a crest or curved bend.
     if (!stationary_terminal && !turnOnSpot(path)) {
       ProfileScope timed(&profile.crest_cap);
       if (const auto start = crestStart(path, in.pose.head<3>(),
@@ -738,6 +826,43 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
                                         robot_.getPlanningSize())) {
         path.speed_cap_mps = kCrestSpeedMps;
         path.speed_cap_from_m = *start;
+      }
+      if (!path.reverse.front() && path.poses.size() >= 3) {
+        const auto pts = points(path);
+        SpeedProfileOptions sp;
+        sp.v_max_mps = std::max(0.4, planning_.v_max);
+        sp.max_lateral_accel_mps2 = 0.75;
+        sp.max_yaw_rate_radps = kTurnRateRadps;
+        sp.min_curve_speed_mps = 0.35;
+        sp.clearance_min_dist_m = 0.5 * robot_.getPlanningSize().y();
+        sp.clearance_slowdown_dist_m = sp.clearance_min_dist_m + 0.20;
+        sp.min_clearance_speed_mps = 0.75;
+        sp.braking_decel_mps2 = in.braking.deceleration_mps2;
+        sp.curvature_window_m = 0.5;
+        sp.planar = true;
+        sp.deadband_mps = 0.12;
+        const EsdfQueryFn ground_esdf = [this](const Eigen::Vector3d& p) {
+          return layer_.distanceAndGradient(p.head<2>());
+        };
+        if (const auto cap = computeSpeedProfileCap(
+                pts, path.commit_length_m, sp, ground_esdf)) {
+          if (path.speed_cap_mps <= 0.0) {
+            path.speed_cap_mps = cap->speed_cap_mps;
+            path.speed_cap_from_m = cap->speed_cap_from_m;
+          } else {
+            const double a = std::max(0.1, in.braking.deceleration_mps2);
+            const double cur_entry = std::sqrt(
+                path.speed_cap_mps * path.speed_cap_mps +
+                2.0 * a * std::max(0.0, path.speed_cap_from_m));
+            const double new_entry = std::sqrt(
+                cap->speed_cap_mps * cap->speed_cap_mps +
+                2.0 * a * std::max(0.0, cap->speed_cap_from_m));
+            if (new_entry + 1e-6 < cur_entry) {
+              path.speed_cap_mps = cap->speed_cap_mps;
+              path.speed_cap_from_m = cap->speed_cap_from_m;
+            }
+          }
+        }
       }
     }
     if (path.prefix_length == 0) {
@@ -784,11 +909,19 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // current pose with BREAK instead of attempting a mixed-direction splice.
     prefix = LocalPathPlan{};
   }
-  auto room = cache_.turnRoom([&](const StateVec& p) {
+  auto cached_room = cache_.turnRoom([&](const StateVec& p) {
     return roomToTurn(map_, robot_, planning_, p,
                       standing_ ? &*standing_ : nullptr,
                       StandingTurnBody::kWholeCellInDisk);
   });
+  auto room = [&](const StateVec& p) {
+    if (!standing_ && current_robot_pose_ &&
+        (p.head<2>() - current_robot_pose_->head<2>()).norm() <=
+            map_.getResolution() + 1e-6) {
+      return roomToTurnAt(p);
+    }
+    return cached_room(p);
+  };
   // Where it has room to turn round, its track reaches back at least to
   // here (RecentTrack::markRefuge): the way out of a dead end it drove into.
   if (planning_.departure_reverse_allowed && room(in.pose)) track_.markRefuge();
@@ -833,36 +966,42 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // off the rail (the real track ends' geometry), and the way on, planned
   // again from there, turned or arced it into the same jam for up to 15
   // minutes (integ12, 2026-11-21); driven straight it crosses the rail.
+  const auto straight_step = [&](bool back, double max_len,
+                                 const char* reason_text) -> bool {
+    if (back && !planning_.departure_reverse_allowed) return false;
+    const double heading = in.pose[3] + (back ? M_PI : 0.0);
+    const auto end = onLocalGround(
+        in.pose.head<3>() +
+        max_len * Eigen::Vector3d(std::cos(heading), std::sin(heading), 0));
+    result.straight_attempt += back ? " back:" : " ahead:";
+    if (!end) {
+      result.straight_attempt += "no_ground";
+      return false;
+    }
+    auto path = identity;
+    path.poses = {in.pose};
+    const int steps = std::max(1, static_cast<int>(std::ceil(max_len / 0.25)));
+    for (int k = 1; k <= steps; ++k) {
+      StateVec p = in.pose;
+      p.head<3>() += (*end - in.pose.head<3>()) * (double(k) / steps);
+      path.poses.push_back(p);
+    }
+    path.reverse.assign(path.poses.size(), back);
+    path.reaches_goal = target && (*end - *target).norm() <= in.goal_tolerance_m;
+    if (publish(path)) {
+      result.reason = reason_text;
+      result.straight_attempt = back ? "back" : "ahead";
+      straight_from_ = in.pose.head<2>();
+      return true;
+    }
+    result.straight_attempt += certify_refusal_;
+    return false;
+  };
   const auto straight_out = [&]() -> bool {
     result.straight_attempt = "refused";
     for (const bool back : {false, true}) {
-      if (back && !planning_.departure_reverse_allowed) break;
-      const double heading = in.pose[3] + (back ? M_PI : 0.0);
-      const auto end = onLocalGround(
-          in.pose.head<3>() +
-          robot_.size.x() * Eigen::Vector3d(std::cos(heading), std::sin(heading), 0));
-      result.straight_attempt += back ? " back:" : " ahead:";
-      if (!end) {
-        result.straight_attempt += "no_ground";
-        continue;
-      }
-      auto path = identity;
-      path.poses = {in.pose};
-      const int steps = static_cast<int>(std::ceil(robot_.size.x() / 0.25));
-      for (int k = 1; k <= steps; ++k) {
-        StateVec p = in.pose;
-        p.head<3>() += (*end - in.pose.head<3>()) * (double(k) / steps);
-        path.poses.push_back(p);
-      }
-      path.reverse.assign(path.poses.size(), back);
-      path.reaches_goal = target && (*end - *target).norm() <= in.goal_tolerance_m;
-      if (publish(path)) {
-        result.reason = "straight out of where it did not move";
-        result.straight_attempt = back ? "back" : "ahead";
-        straight_from_ = in.pose.head<2>();
+      if (straight_step(back, robot_.size.x(), "straight out of where it did not move"))
         return true;
-      }
-      result.straight_attempt += certify_refusal_;
     }
     return false;
   };
@@ -909,8 +1048,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // Global guidance owns destination selection. A route waypoint can lead
   // away from the final goal to get around an obstacle beyond this window.
   // Otherwise even an out-of-window target directly guides the local grid.
-  std::optional<Eigen::Vector3d> aim = in.target;
-  if (!in.target || !interior(window, *in.target)) {
+  std::optional<Eigen::Vector3d> aim =
+      explore_target_already_within_tolerance ? std::nullopt : in.target;
+  if (!explore_target_already_within_tolerance && !in.coarse_route.empty()) {
     // Only the route ahead: the waypoints before the one nearest the robot,
     // and that one too once the robot is past it, are behind; aiming at
     // them walks the robot back along its own trail.
@@ -922,11 +1062,143 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     if (ahead + 1 < way.size() &&
         (root.head<2>() - way[ahead].head<2>()).dot(
             (way[ahead + 1] - way[ahead]).head<2>()) > 0) ++ahead;
-    for (auto p = way.rbegin(); p != way.rend() - ahead; ++p) {
-      if (p->allFinite() && interior(window, *p) &&
-          (p->head<2>() - root.head<2>()).norm() > in.goal_tolerance_m) {
-        aim = *p;
+    const double step = map_.getResolution();
+    const auto los_clear = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+      const double dist = (b.head<2>() - a.head<2>()).norm();
+      if (dist <= step) return true;
+      const double start_r = std::max(step, 0.5 * robot_.size.x());
+      const Eigen::Vector3d probe(step, step, robot_.size.z());
+      for (double r = start_r; r <= dist; r += step) {
+        const Eigen::Vector3d pt = a + (b - a) * (r / dist);
+        if (map_.getBoxStatus(pt, probe, false) == VoxelStatus::kOccupied)
+          return false;
+      }
+      return true;
+    };
+    const auto spot_open = [&](const Eigen::Vector3d& pt) {
+      const auto v = layer_.verdict(pt.head<2>());
+      if (v == GroundVerdict::kRefusedStepGrade ||
+          v == GroundVerdict::kRefusedOverhang ||
+          v == GroundVerdict::kRefusedDrop) {
+        return false;
+      }
+      const Eigen::Vector3d probe(std::max(step, 0.5 * robot_.size.x()),
+                                  std::max(step, 0.5 * robot_.size.y()),
+                                  robot_.size.z());
+      return map_.getBoxStatus(pt, probe, false) != VoxelStatus::kOccupied;
+    };
+    std::optional<Eigen::Vector3d> first_in_window;
+    std::optional<Eigen::Vector3d> first_open_in_window;
+    std::optional<Eigen::Vector3d> first_open_after_block;
+    std::optional<Eigen::Vector3d> farthest_los;
+    std::optional<size_t> farthest_los_idx;
+    std::optional<size_t> last_in_idx;
+    bool los_blocked = false;
+    bool saw_in_window = false;
+    for (size_t i = ahead; i < way.size(); ++i) {
+      const auto& pt = way[i];
+      if (!pt.allFinite()) continue;
+      if (!interior(window, pt)) {
+        if (saw_in_window) break;
+        continue;
+      }
+      saw_in_window = true;
+      last_in_idx = i;
+      if ((pt.head<2>() - root.head<2>()).norm() <= in.goal_tolerance_m &&
+          i + 1 < way.size()) {
+        continue;
+      }
+      if (!first_in_window) first_in_window = pt;
+      const bool open = spot_open(pt);
+      if (open && !first_open_in_window) first_open_in_window = pt;
+      if (!los_blocked) {
+        if (los_clear(root.head<3>(), pt)) {
+          farthest_los = pt;
+          farthest_los_idx = i;
+        } else {
+          los_blocked = true;
+          if (open && !first_open_after_block) first_open_after_block = pt;
+        }
+      } else if (open && !first_open_after_block) {
+        first_open_after_block = pt;
+      }
+    }
+    // Only project the exiting global leg onto the rolling window boundary when
+    // no unblocked intermediate in-window waypoint still needs to be visited
+    // (preventing route_exit from skipping an earlier corridor turn or obstacle
+    // detour and oscillating back and forth).
+    const bool allow_route_exit =
+        !saw_in_window ||
+        (last_in_idx && !los_blocked &&
+         (!farthest_los_idx || *farthest_los_idx == *last_in_idx)) ||
+        (!first_open_in_window && last_in_idx && *last_in_idx + 1 < way.size());
+    std::optional<Eigen::Vector3d> route_exit;
+    if (allow_route_exit) {
+      const double margin =
+          std::max(0.5 * robot_.getPlanningSize().head<2>().maxCoeff(),
+                   2.0 * map_.getResolution());
+      const Eigen::Vector2d lo = window.min().head<2>().array() + margin;
+      const Eigen::Vector2d hi = window.max().head<2>().array() - margin;
+      const auto inside_xy = [&](const Eigen::Vector3d& p) {
+        return lo.x() < hi.x() && lo.y() < hi.y() &&
+               p.x() >= lo.x() && p.x() <= hi.x() &&
+               p.y() >= lo.y() && p.y() <= hi.y();
+      };
+      std::vector<Eigen::Vector3d> legs{root.head<3>()};
+      const size_t start_i = last_in_idx ? (*last_in_idx + 1) : ahead;
+      if (last_in_idx &&
+          (way[*last_in_idx].head<2>() - root.head<2>()).norm() >
+              in.goal_tolerance_m) {
+        legs.push_back(way[*last_in_idx]);
+      }
+      for (size_t i = start_i; i < way.size(); ++i) {
+        if (way[i].allFinite()) legs.push_back(way[i]);
+      }
+      for (size_t k = 1; k < legs.size(); ++k) {
+        const Eigen::Vector3d& a = legs[k - 1];
+        const Eigen::Vector3d& b = legs[k];
+        if (!inside_xy(a)) break;
+        if (inside_xy(b)) continue;
+        const Eigen::Vector2d d = (b - a).head<2>();
+        double t = 1.0;
+        for (int axis = 0; axis < 2; ++axis) {
+          if (d[axis] > 1e-9)
+            t = std::min(t, (hi[axis] - a[axis]) / d[axis]);
+          else if (d[axis] < -1e-9)
+            t = std::min(t, (lo[axis] - a[axis]) / d[axis]);
+        }
+        t = std::clamp(t, 0.0, 1.0);
+        const Eigen::Vector3d exit_pt = a + t * (b - a);
+        if ((exit_pt.head<2>() - root.head<2>()).norm() > in.goal_tolerance_m)
+          route_exit = exit_pt;
         break;
+      }
+    }
+    if (farthest_los) {
+      const double los_dist = (farthest_los->head<2>() - root.head<2>()).norm();
+      if (route_exit && los_dist < 3.0 &&
+          los_clear(root.head<3>(), *route_exit)) {
+        aim = *route_exit;
+      } else if (los_blocked && los_dist < 1.5 && first_open_after_block) {
+        // Don't pull back to a nearby pre-obstacle waypoint when a free
+        // waypoint lies ahead on the route beyond a local obstacle/peer.
+        aim = *first_open_after_block;
+      } else {
+        aim = *farthest_los;
+      }
+    } else if (first_open_in_window) {
+      aim = *first_open_in_window;
+    } else if (route_exit) {
+      aim = *route_exit;
+    } else if (first_in_window) {
+      aim = *first_in_window;
+    } else if (!in.target || !interior(window, *in.target)) {
+      for (auto p = way.rbegin(); p != way.rend() - ahead; ++p) {
+        if (p->allFinite() && interior(window, *p) &&
+            (p->head<2>() - root.head<2>()).norm() > in.goal_tolerance_m) {
+          aim = *p;
+          break;
+        }
       }
     }
   }
@@ -939,6 +1211,96 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // makes the measured map/ground cycle incomplete.
     result.checks_complete = layer_.pendingCount() == 0;
     return result;
+  }
+  const auto forward_probe_clear = [&](const StateVec& from, double heading,
+                                       double len) -> bool {
+    const Eigen::Vector3d pivot_center =
+        from.head<3>() + robot_.offsetForHeading(from[3]);
+    const Eigen::Vector3d pose_h = pivot_center - robot_.offsetForHeading(heading);
+    const Eigen::Vector3d step(len * std::cos(heading), len * std::sin(heading), 0.0);
+    const auto end_g = onLocalGround(pose_h + step);
+    if (!end_g) return false;
+    const Eigen::Vector3d mid_pose = pose_h + 0.5 * (*end_g - pose_h);
+    if (!footprintOffRefusedTerrain(mid_pose, heading, 0.0, &from)) return false;
+    if (!footprintOffRefusedTerrain(*end_g, heading, 0.0, &from)) return false;
+    OrientedBox body;
+    body.heading = heading;
+    body.size = robot_.getPlanningSize();
+    const Eigen::Vector3d end_center = *end_g + robot_.offsetForHeading(heading);
+    return orientedBoxPathStatus(map_, pivot_center, end_center, body, true,
+                                 nullptr) == VoxelStatus::kFree;
+  };
+  // Unified chassis-centered turn-on-the-spot primitive for non-Ackermann
+  // ground robots. Tries a small heading fan around `desired_yaw`, preferring
+  // headings with certified forward clearance into the departing corridor.
+  const auto try_turn_on_spot = [&](double desired_yaw, double min_yaw_diff,
+                                    bool require_probe, bool allow_fallback,
+                                    const char* probe_tag,
+                                    bool* swept_blocked_out = nullptr) -> bool {
+    if (swept_blocked_out) *swept_blocked_out = false;
+    if (std::abs(std::remainder(desired_yaw - in.pose[3], 2 * M_PI)) <=
+        min_yaw_diff) {
+      result.pivot_attempt = "skipped:aligned";
+      return false;
+    }
+    const double fan[5] = {desired_yaw, desired_yaw + 0.18, desired_yaw - 0.18,
+                           desired_yaw + 0.35, desired_yaw - 0.35};
+    std::optional<double> fallback_yaw;
+    bool any_swept = false;
+    for (const double cand_yaw : fan) {
+      if (std::abs(std::remainder(cand_yaw - in.pose[3], 2 * M_PI)) <= 0.18)
+        continue;
+      if (!(room(in.pose) || sweptTurnClear(in.pose, cand_yaw))) continue;
+      any_swept = true;
+      if (!fallback_yaw) fallback_yaw = cand_yaw;
+      if (forward_probe_clear(in.pose, cand_yaw, 0.40)) {
+        auto turn_path = identity;
+        StateVec turned = in.pose;
+        turned[3] = cand_yaw;
+        turn_path.poses = {in.pose, turned};
+        turn_path.reverse = {false, false};
+        if (publish(turn_path)) {
+          result.reason = "turn on spot toward target";
+          result.pivot_attempt = probe_tag;
+          return true;
+        }
+      }
+    }
+    if (!require_probe && allow_fallback && fallback_yaw) {
+      auto turn_path = identity;
+      StateVec turned = in.pose;
+      turned[3] = *fallback_yaw;
+      turn_path.poses = {in.pose, turned};
+      turn_path.reverse = {false, false};
+      if (publish(turn_path)) {
+        result.reason = "turn on spot toward target";
+        result.pivot_attempt = "published:fallback";
+        return true;
+      }
+      result.pivot_attempt = "refused:certify";
+      return false;
+    }
+    if (!any_swept) {
+      result.pivot_attempt = "refused:swept_turn_blocked";
+      if (swept_blocked_out) *swept_blocked_out = true;
+    }
+    return false;
+  };
+  // First-class turn-on-the-spot before running a full lattice search when a
+  // stopped robot lacks full 360-degree turning room (e.g. corridor corner or
+  // beside a wall) and its aim departs sharply off-heading into clear space.
+  if (!roam && aim && !blocked_here && prefix.poses.empty() &&
+      std::abs(in.speed_mps) < kStoppedSpeedMps && !room(in.pose) &&
+      footprintOffRefusedTerrain(in.pose.head<3>(), in.pose[3], 0.0, nullptr) &&
+      Clock::now() < deadline) {
+    const Eigen::Vector2d to_aim = aim->head<2>() - in.pose.head<2>();
+    if (to_aim.norm() > std::max(in.goal_tolerance_m, 0.25)) {
+      const double aim_yaw = std::atan2(to_aim.y(), to_aim.x());
+      if (try_turn_on_spot(aim_yaw, M_PI / 3.0, /*require_probe=*/true,
+                           /*allow_fallback=*/false, "published:first_class")) {
+        return result;
+      }
+    }
   }
   ExpandContext ctx;
   ctx.map = &map_;
@@ -971,11 +1333,22 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   ctx.projected_edge_admissible =
       [&](const std::vector<Eigen::Vector3d>& edge) {
         ProfileScope timed(in.profile_grid ? &profile.edge_admissibility : nullptr);
-        if (!zones_open(edge)) return false;
         for (size_t i = 1; i < edge.size(); ++i) {
+          const Eigen::Vector3d step = edge[i] - edge[i - 1];
+          const double heading = step.head<2>().squaredNorm() < 1e-18
+              ? in.pose[3] : std::atan2(step.y(), step.x());
+          // edge is the ground-projected body-center polyline (already shifted
+          // by robot_.offsetForHeading(heading) in localGridEdgeTraversable).
+          // Subtract offset before calling base-pose checks so center_offset
+          // is not applied twice.
+          const Eigen::Vector3d offset = robot_.offsetForHeading(heading);
+          const Eigen::Vector3d a_pose = edge[i - 1] - offset;
+          const Eigen::Vector3d b_pose = edge[i] - offset;
+          if (in.no_go_zones.blocksEdge(a_pose, b_pose, in.pose.head<3>()))
+            return false;
           StateVec a, b;
-          a << edge[i - 1], 0;
-          b << edge[i], 0;
+          a << a_pose, 0;
+          b << b_pose, 0;
           {
             ProfileScope timed_pending(in.profile_grid ? &profile.edge_pending_queries : nullptr);
             if (layer_.pending(dependency(a, b))) return false;
@@ -983,20 +1356,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
           // Routes keep the body off refused terrain, as certification
           // does, so the search goes round a refused ring; what lies under
           // the robot where it stands refuses no way off it.
-          const Eigen::Vector3d step = edge[i] - edge[i - 1];
-          const double heading = std::atan2(step.y(), step.x());
           const int samples = std::max(
               1, static_cast<int>(std::ceil(step.head<2>().norm() / 0.2)));
           for (int k = i == 1 ? 0 : 1; k <= samples; ++k) {
             ProfileScope timed_footprint(in.profile_grid ? &profile.edge_refused_footprints : nullptr);
-            const Eigen::Vector3d sample_pt = edge[i - 1] + step * (double(k) / samples);
+            const Eigen::Vector3d pose_pt = a_pose + step * (double(k) / samples);
             const bool is_endpoint =
                 !checking_root_edge && i + 1 == edge.size() && k == samples;
             const double margin = is_endpoint ? search_drop_margin : 0.0;
             const StateVec& standing = is_endpoint ? terrain_start : in.pose;
-            if (!footprintOffRefusedTerrain(sample_pt, heading, margin, &standing)) {
+            if (!footprintOffRefusedTerrain(pose_pt, heading, margin, &standing)) {
               if (!is_endpoint) return false;
-              const auto there = bodyHasBeenAt(sample_pt.head<2>(), heading);
+              const auto there = bodyHasBeenAt(pose_pt.head<2>(), heading);
               if (!there ||
                   !footprintOffRefusedTerrain(there->pose.head<3>(), there->pose[3],
                                               margin, &standing, &*there))
@@ -1010,6 +1381,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // buildLocalGraph make it: one edge out of the root may cross the blind
   // disk to observed ground, through the body band its lidar cannot see.
   const bool hanging_root = hangingRoot(root);
+  ctx.root_is_robot = prefix.poses.empty();
   if (hanging_root) {
     ctx.hanging_root_edge_length_max = standing_->radius;
     ctx.hanging_root_unknown_body_disk = standing_;
@@ -1042,13 +1414,24 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     options.heuristic_target = aim->head<2>();
     options.stop_after_goal_settled = 24;
     options.deadline = std::min(
-        deadline,
-        budgetDeadline(std::chrono::milliseconds(prefix.poses.empty() ? 170 : 100)));
+        deadline - std::chrono::milliseconds(40),
+        budgetDeadline(std::chrono::milliseconds(
+            prefix.poses.empty()
+                ? (in.grid_resolution_m <= map_.getResolution() + 1e-9 ? 90 : 120)
+                : (std::abs(in.speed_mps) < kStoppedSpeedMps ? 80 : 100))));
   } else {
-    options.deadline = std::min(deadline, budgetDeadline(std::chrono::milliseconds(170)));
+    options.deadline = std::min(
+        deadline - std::chrono::milliseconds(40),
+        budgetDeadline(std::chrono::milliseconds(120)));
   }
+  const double base_root_radius =
+      (!roam && !prefix.poses.empty())
+          ? 0.85
+          : ((!roam && in.grid_resolution_m <= map_.getResolution() + 1e-9)
+                 ? std::min(0.65, std::max(0.45, 3.25 * map_.getResolution()))
+                 : 0.6);
   options.root_connection_radius_m = hanging_root
-      ? std::max(0.6, standing_->radius) : 0.6;
+      ? std::max(base_root_radius, standing_->radius) : base_root_radius;
   // Off the grid, the robot's first step went to its nearest grid point and
   // turned there, 96 degrees by the turn check, in a SubT tube (2026-10-26).
   // From a prefix's end, a nudged cell a few cm nearer an aim behind it
@@ -1064,7 +1447,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // and a SubT fleet spent 16 % of its time turning on the spot, half of it
   // to a new path's start (fleet6-integ7-r2, 2026-11-20). Costing the first
   // turn alone sent routes to a goal behind forward round a loop instead.
-  options.turn_cost_m_per_rad = planning_.v_max / kTurnRateRadps;
+  options.turn_cost_m_per_rad = roam ? (planning_.v_max / 0.6) : (0.5 * planning_.v_max / kTurnRateRadps);
   bool prefix_rejected_edge = false;
   const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                 bool root_edge) -> std::optional<double> {
@@ -1300,6 +1683,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // over standing still: a cell a few cm nearer the goal, reached by a step
   // back and one forward, is no reason to back out).
   bool turn_round_refused = false;
+  std::optional<double> first_turn_refused_yaw;
   // Candidates refused at their certificate for refused terrain under
   // their footprint, and for anything else but their turn.
   std::size_t refused_for_terrain = 0, refused_otherwise = 0;
@@ -1364,7 +1748,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // after another (70 of them on a ramp) still gets to them all, and
   // certification gets its time. Returns the indices of the route's
   // vertices kept.
-  const Clock::time_point leap_deadline =
+  // Compute a per-admitted-candidate straightening budget (25 ms, capped 50 ms
+  // before the cycle deadline) so refused candidates on a ramp do not starve
+  // straightening of the first admitted candidate and leave raw 45-deg lattice
+  // elbows.
+  Clock::time_point leap_deadline =
       std::min(deadline - std::chrono::milliseconds(50),
                budgetDeadline(std::chrono::milliseconds(30)));
   const auto straighten = [&](const std::vector<Eigen::Vector3d>& points) {
@@ -1429,6 +1817,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
       ++refusals.unrouted;
       turn_round_refused |= sets_off_behind(route);
+      if (!first_turn_refused_yaw && route.size() >= 2 && prefix.poses.empty()) {
+        const auto rt = pathTurns(route_points, root[3], turns.window());
+        if (!rt.empty() && rt[0] > kSharpTurnRad + 1e-9) {
+          const Eigen::Vector2d dep = (route[1] - route[0]).head<2>();
+          if (dep.norm() > 1e-6)
+            first_turn_refused_yaw = std::atan2(dep.y(), dep.x());
+        }
+      }
       continue;
     }
     auto lattice_path = build(route, std::vector<bool>(route.size(), false));
@@ -1438,9 +1834,15 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       continue;
     }
     // A route is straightened once its lattice path is certified: refused
-    // candidates cost no leaps.
+    // candidates cost no leaps. Refresh leap_deadline on the first admitted
+    // candidate so earlier ramp refusals don't force raw lattice elbows.
     const bool lattice_admitted = admissible(*lattice_path);
     std::optional<LocalPathPlan> straight;
+    if (lattice_admitted) {
+      leap_deadline = std::min(
+          deadline - std::chrono::milliseconds(50),
+          Clock::now() + std::chrono::milliseconds(25));
+    }
     if (lattice_admitted && Clock::now() < leap_deadline) {
       PhaseTimer timer{profile.certification_ms};
       const auto kept = straighten(route_points);
@@ -1456,10 +1858,202 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
           straight.reset();
       }
     }
-    // The straightened path, else the lattice's as it came.
+    // The straightened path, else the lattice's as it came; then ESDF-guided
+    // 2.5D curvature smoothing verified by full certification.
     const bool straight_admitted = straight && admissible(*straight);
     if (straight_admitted || lattice_admitted) {
-      emit(straight_admitted ? std::move(*straight) : std::move(*lattice_path));
+      LocalPathPlan chosen =
+          straight_admitted ? std::move(*straight) : std::move(*lattice_path);
+      const std::size_t tail_start =
+          prefix.poses.empty() ? 0 : prefix.poses.size() - 1;
+      if (chosen.poses.size() > tail_start + 2 &&
+          Clock::now() + std::chrono::milliseconds(15) < deadline) {
+        std::vector<Eigen::Vector3d> tail_pts;
+        tail_pts.reserve(chosen.poses.size() - tail_start);
+        for (std::size_t i = tail_start; i < chosen.poses.size(); ++i)
+          tail_pts.push_back(chosen.poses[i].head<3>());
+        const double desired_clearance =
+            0.5 * robot_.getPlanningSize().y() + 0.45;
+        const double wall_hug_thresh =
+            0.5 * robot_.getPlanningSize().y() + 0.25;
+        double tail_len = 0.0;
+        for (std::size_t i = 1; i < tail_pts.size(); ++i)
+          tail_len += (tail_pts[i] - tail_pts[i - 1]).head<2>().norm();
+        bool near_obstacle = false;
+        for (std::size_t i = 1; i + 1 < tail_pts.size(); ++i) {
+          if (const auto dg = layer_.distanceAndGradient(tail_pts[i].head<2>())) {
+            if (std::isfinite(dg->distance) && dg->distance < wall_hug_thresh) {
+              near_obstacle = true;
+              break;
+            }
+          }
+        }
+        // Extract stable incoming tangent from the immutable prefix so splice
+        // elbows (where tail itself is straight but turns sharply off prefix)
+        // are always detected and C^2-smoothed across the junction.
+        std::optional<Eigen::Vector2d> prefix_tin;
+        if (prefix.poses.size() >= 2) {
+          Eigen::Vector2d tin = Eigen::Vector2d::Zero();
+          for (std::size_t k = prefix.poses.size() - 1; k > 0; --k) {
+            const Eigen::Vector2d d =
+                (prefix.poses.back() - prefix.poses[k - 1]).head<2>();
+            if (d.norm() >= 0.20) {
+              tin = d.normalized();
+              break;
+            }
+          }
+          if (tin.norm() < 0.5) {
+            const Eigen::Vector2d d =
+                (prefix.poses.back() - prefix.poses[prefix.poses.size() - 2]).head<2>();
+            if (d.norm() > 1e-6) tin = d.normalized();
+          }
+          if (tin.norm() > 0.5) prefix_tin = tin;
+        }
+        const auto junctionTurn = [&](const std::vector<Eigen::Vector3d>& pts) {
+          if (!prefix_tin || pts.size() < 2) return 0.0;
+          const Eigen::Vector2d tout = (pts[1] - pts[0]).head<2>();
+          const double d = tout.norm();
+          if (!(d > 1e-9)) return 0.0;
+          return std::acos(std::clamp(prefix_tin->dot(tout / d), -1.0, 1.0));
+        };
+        const double base_junction_turn = junctionTurn(tail_pts);
+        const double spacing_m = 0.25;
+        const bool couple_prefix =
+            prefix_tin.has_value() && !(hanging_root && standing_);
+        const auto withPrefixCtx = [&](const std::vector<Eigen::Vector3d>& pts) {
+          std::vector<Eigen::Vector3d> out;
+          if (couple_prefix && !pts.empty()) {
+            out.reserve(pts.size() + 1);
+            out.emplace_back(pts[0].x() - spacing_m * prefix_tin->x(),
+                             pts[0].y() - spacing_m * prefix_tin->y(),
+                             pts[0].z());
+          } else {
+            out.reserve(pts.size());
+          }
+          out.insert(out.end(), pts.begin(), pts.end());
+          return out;
+        };
+        const auto base_combined = withPrefixCtx(tail_pts);
+        const std::size_t ctx_offset = couple_prefix ? 1 : 0;
+        const std::size_t base_lock_count = 1 + ctx_offset;
+        const auto resampled =
+            resamplePolyline(base_combined, spacing_m, base_lock_count);
+        const double base_curv = maxPathCurvature(resampled, 0.5, true);
+        const bool curved = base_curv > 0.08 || base_junction_turn > 0.14;
+        if (tail_len >= 1.5 && (curved || near_obstacle)) {
+          SmoothPathOptions sopt;
+          sopt.sample_spacing_m = spacing_m;
+          sopt.desired_clearance_m = desired_clearance;
+          sopt.w_smooth = 0.65;
+          sopt.w_obstacle = 0.25;
+          sopt.w_anchor = 0.05;
+          sopt.max_displacement_m = couple_prefix ? 0.65 : 0.45;
+          sopt.splice_blend_m = 2.2;
+          sopt.step_size = 0.12;
+          sopt.max_step_m = 0.06;
+          sopt.iterations = 45;
+          sopt.lock_end = true;
+          sopt.planar = true;
+          sopt.lock_start_count = base_lock_count;
+          if (!couple_prefix && hanging_root && standing_) {
+            while (sopt.lock_start_count < tail_pts.size() &&
+                   (tail_pts[sopt.lock_start_count] - chosen.poses.front().head<3>())
+                           .norm() <= standing_->radius + 1e-6) {
+              ++sopt.lock_start_count;
+            }
+          }
+          const EsdfQueryFn ground_esdf = [this](const Eigen::Vector3d& p) {
+            return layer_.distanceAndGradient(p.head<2>());
+          };
+          const TerrainProjectFn ground_z =
+              [&](const Eigen::Vector2d& xy) -> std::optional<double> {
+            const auto floor = layer_.observedGroundHeight(xy);
+            if (!floor) return std::nullopt;
+            return *floor + planning_.max_ground_height;
+          };
+          const auto buildSmoothed =
+              [&](const std::vector<Eigen::Vector3d>& smoothed_full)
+                  -> std::optional<LocalPathPlan> {
+            if (smoothed_full.size() <= ctx_offset + 1) return std::nullopt;
+            std::vector<Eigen::Vector3d> smoothed_tail(
+                smoothed_full.begin() + ctx_offset, smoothed_full.end());
+            // Reject smoothing that introduces a sharper splice kink or
+            // worsens combined curvature (measured on identically resampled
+            // polylines WITH prefix context).
+            if (junctionTurn(smoothed_tail) > base_junction_turn + 0.08)
+              return std::nullopt;
+            if (!near_obstacle &&
+                maxPathCurvature(smoothed_full, 0.5, true) > base_curv + 0.05)
+              return std::nullopt;
+            auto tail = identity;
+            tail.poses.reserve(smoothed_tail.size());
+            tail.poses.push_back(root);
+            for (std::size_t i = 1; i < smoothed_tail.size(); ++i) {
+              StateVec pose;
+              const Eigen::Vector2d step =
+                  (smoothed_tail[i] - smoothed_tail[i - 1]).head<2>();
+              const double yaw = step.norm() > 1e-6
+                                     ? std::atan2(step.y(), step.x())
+                                     : tail.poses.back()[3];
+              pose << smoothed_tail[i], yaw;
+              if (!prefix.poses.empty() &&
+                  extensionCrossesPrefix(prefix, tail.poses.back(), pose))
+                return std::nullopt;
+              tail.poses.push_back(pose);
+            }
+            tail.reverse.assign(tail.poses.size(), false);
+            if (!prefix.poses.empty()) tail = splicePath(prefix, tail);
+            if (pathLength(tail) > kMaxPathM) return std::nullopt;
+            tail.reaches_goal =
+                target && (tail.poses.back().head<3>() - *target).norm() <=
+                              in.goal_tolerance_m + 1e-9;
+            if (!tail.reaches_goal && pathLength(tail) + 1e-9 < commit)
+              return std::nullopt;
+            return tail;
+          };
+          const auto resampled_blend =
+              (sopt.lock_start_count == base_lock_count)
+                  ? resampled
+                  : resamplePolyline(base_combined, sopt.sample_spacing_m,
+                                     sopt.lock_start_count);
+          const auto smoothed_pts =
+              smoothPath(base_combined, sopt, ground_esdf, ground_z);
+          bool adopted = false;
+          static constexpr double kBlends[4] = {1.0, 0.70, 0.40, 0.20};
+          for (const double alpha : kBlends) {
+            if (adopted) break;
+            if (alpha < 0.99 && smoothed_pts.size() != resampled_blend.size()) break;
+            std::vector<Eigen::Vector3d> cand_pts;
+            if (alpha >= 0.99) {
+              cand_pts = smoothed_pts;
+            } else {
+              cand_pts.resize(smoothed_pts.size());
+              bool blend_ok = true;
+              for (std::size_t i = 0; i < smoothed_pts.size(); ++i) {
+                if (i < sopt.lock_start_count || i + 1 == smoothed_pts.size()) {
+                  cand_pts[i] = resampled_blend[i];
+                  continue;
+                }
+                cand_pts[i] = alpha * smoothed_pts[i] + (1.0 - alpha) * resampled_blend[i];
+                if (const auto z = ground_z(cand_pts[i].head<2>()))
+                  cand_pts[i].z() = *z;
+                else {
+                  blend_ok = false;
+                  break;
+                }
+              }
+              if (!blend_ok) continue;
+            }
+            if (auto candidate_smooth = buildSmoothed(cand_pts)) {
+              if (admissible(*candidate_smooth)) {
+                chosen = std::move(*candidate_smooth);
+                adopted = true;
+              }
+            }
+          }
+        }
+      }
+      emit(std::move(chosen));
       result.refusals = refusals;
       if (roam) {
         const auto& node = lattice.nodes[candidate.id];
@@ -1515,14 +2109,35 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       refused_for_terrain > 0 && refused_otherwise == 0;
   // Not one edge out of where the robot stands was admitted.
   bool boxed_in = prefix.poses.empty() && lattice.admitted_edges == 0;
+  // When stopped without full 360-degree room to turn, try a certified
+  // chassis-centered swept turn toward the refused route departure (or aim)
+  // before spending remaining cycle budget on a fine-grid retry.
+  if (!roam && aim && !blocked_here && !result.stands_on_refused_terrain &&
+      prefix.poses.empty() && std::abs(in.speed_mps) < kStoppedSpeedMps &&
+      !room(in.pose) && Clock::now() < deadline) {
+    const double target_yaw =
+        std::atan2(aim->y() - in.pose.y(), aim->x() - in.pose.x());
+    if (first_turn_refused_yaw &&
+        try_turn_on_spot(*first_turn_refused_yaw, 0.30, /*require_probe=*/true,
+                         /*allow_fallback=*/false, "published:swept_route")) {
+      return result;
+    }
+    if (try_turn_on_spot(target_yaw, 0.30, /*require_probe=*/true,
+                         /*allow_fallback=*/false, "published:swept_corner")) {
+      return result;
+    }
+  }
   // Stopped with no way on, once more at the map's own resolution near the
   // robot: 0.4 m cells and 45 degree steps missed a SubT tube bend's lane,
   // 0.1 to 0.2 m wide, that 0.2 m cells follow (2026-10-26).
-  if (!roam && !prefix_rejected_edge && in.grid_resolution_m > map_.getResolution() + 1e-9 &&
+  const double fine_res =
+      hanging_root ? std::max(0.20, map_.getResolution()) : map_.getResolution();
+  if (!roam && !prefix_rejected_edge && in.grid_resolution_m > fine_res + 1e-9 &&
       std::abs(in.speed_mps) < kStoppedSpeedMps && !lattice.hit_limit &&
-      layer_.pendingCount() == 0 && Clock::now() < deadline) {
+      layer_.pendingCount() == 0 &&
+      Clock::now() + std::chrono::milliseconds(60) < deadline) {
     auto fine = in;
-    fine.grid_resolution_m = map_.getResolution();
+    fine.grid_resolution_m = fine_res;
     auto retry = search(fine, deadline, profile);
     if (retry.path) return retry;
     boxed_in = boxed_in && retry.blocked_cause == "boxed_in";
@@ -1537,9 +2152,213 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // to go it stands and reports why.
   // A robot with room to turn but no certified turn (its nose over a drop)
   // stands on refused terrain (above): the driver has it backed out.
-  if (planning_.departure_reverse_allowed && !blocked_here &&
-      turn_round_refused && !room(in.pose) && back_out())
+  if (!blocked_here && !result.stands_on_refused_terrain && refusals.terrain_here == 0 && !lattice.hit_limit && !roam &&
+      prefix.poses.empty() && aim &&
+      std::abs(in.speed_mps) < kStoppedSpeedMps) {
+    const double cur_dist = (in.pose.head<2>() - aim->head<2>()).norm();
+    const double goal_yaw =
+        std::atan2(aim->y() - in.pose.y(), aim->x() - in.pose.x());
+    const double min_step = std::max(0.40, commit);
+    if (cur_dist > in.goal_tolerance_m + 0.35 &&
+        std::abs(std::remainder(goal_yaw - in.pose[3], 2 * M_PI)) <= 1.31) {
+      const double headings[8] = {
+          goal_yaw, in.pose[3],
+          in.pose[3] + 0.12, in.pose[3] - 0.12,
+          in.pose[3] + 0.28, in.pose[3] - 0.28,
+          in.pose[3] + 0.45, in.pose[3] - 0.45};
+      const double max_step =
+          hanging_root ? std::max(1.0, standing_->radius + 0.50) : 1.0;
+      const double long_len = std::min(max_step, std::max(min_step, cur_dist));
+      const double lengths[3] = {long_len, std::min(0.60, long_len), std::min(0.40, long_len)};
+      int angled_tried = 0;
+      std::string last_angled_refusal;
+      for (const double step_len : lengths) {
+        if (step_len + 1e-9 < min_step) continue;
+        for (const double h : headings) {
+          const auto end = onLocalGround(
+              in.pose.head<3>() +
+              step_len * Eigen::Vector3d(std::cos(h), std::sin(h), 0.0));
+          if (!end) continue;
+          const double next_dist = (end->head<2>() - aim->head<2>()).norm();
+          if (next_dist >= cur_dist - 0.15) continue;
+          auto path = identity;
+          path.poses = {in.pose};
+          const int steps = std::max(1, static_cast<int>(std::ceil(step_len / 0.20)));
+          for (int k = 1; k <= steps; ++k) {
+            StateVec p = in.pose;
+            p.head<3>() += (*end - in.pose.head<3>()) * (double(k) / steps);
+            p[3] = h;
+            path.poses.push_back(p);
+          }
+          path.reverse.assign(path.poses.size(), false);
+          path.reaches_goal =
+              target && (*end - *target).norm() <= in.goal_tolerance_m;
+          ++angled_tried;
+          if (publish(path)) {
+            result.reason = "certified angled forward step";
+            return result;
+          }
+          last_angled_refusal = *certify_refusal_ ? certify_refusal_ : "admission";
+          if (last_angled_refusal == "footprint_on_refused_terrain") {
+            const auto& met = footprint_refusal_;
+            const char* v = met.column.verdict == GroundVerdict::kRefusedDrop ? "drop"
+                : met.column.verdict == GroundVerdict::kRefusedOverhang ? "overhang"
+                : "step_grade";
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "footprint_on_refused_terrain(%s,along=%.2f,margin=%d,xy=%.2f,%.2f)",
+                          v, met.along_m, met.column.margin ? 1 : 0,
+                          met.column.centre.x(), met.column.centre.y());
+            last_angled_refusal = buf;
+          }
+        }
+      }
+      if (angled_tried > 0) {
+        result.angled_attempt =
+            "tried=" + std::to_string(angled_tried) + " last=" + last_angled_refusal;
+      }
+    }
+  }
+  // When navigating toward a genuinely unobserved target (clicked outside the
+  // known map) and no strict-descent path or dead-end escape exists, detour to
+  // the closest local frontier biased toward the target instead of stalling.
+  const bool target_unobserved =
+      !roam && aim && in.target && !blocked_here && prefix.poses.empty() &&
+      (!standing_ || !standing_->covers(in.target->head<2>())) &&
+      (!window.contains(*in.target) ||
+       (!groundObserved(ground, *in.target) &&
+        (in.target->head<2>() - root.head<2>()).norm() > 3.0)) &&
+      map_.getVoxelStatus(*in.target) != VoxelStatus::kOccupied;
+  const bool turning_in_progress =
+      !prefix.poses.empty() && turnOnSpot(prefix);
+  bool pivot_blocked_for_reposition = false;
+  if (!roam && aim) {
+    if (blocked_here) {
+      result.pivot_attempt = "skipped:blocked_here";
+    } else if (result.stands_on_refused_terrain) {
+      result.pivot_attempt = "skipped:refused_terrain";
+    } else if (Clock::now() >= deadline) {
+      result.pivot_attempt = "skipped:budget";
+    } else if (turning_in_progress) {
+      result.pivot_attempt = "skipped:turning";
+    } else if (!(boxed_in || turn_round_refused ||
+                 (prefix.poses.empty() && std::abs(in.speed_mps) < kStoppedSpeedMps))) {
+      result.pivot_attempt = "skipped:moving";
+    } else {
+      const double target_yaw =
+          std::atan2(aim->y() - in.pose.y(), aim->x() - in.pose.x());
+      const double desired_yaw =
+          first_turn_refused_yaw ? *first_turn_refused_yaw : target_yaw;
+      const double min_yaw_diff = boxed_in ? 0.22 : 0.30;
+      // Only allow a blind fallback turn (without forward clearance) when no
+      // unobserved-target frontier detour is available, preventing spin loops
+      // facing a wall that blocks an out-of-window target.
+      const bool allow_fallback = !target_unobserved;
+      if (try_turn_on_spot(desired_yaw, min_yaw_diff,
+                           /*require_probe=*/!allow_fallback, allow_fallback,
+                           "published:probe_clear", &pivot_blocked_for_reposition)) {
+        return result;
+      }
+    }
+  }
+  const Eigen::Vector2d ahead_vec(std::cos(in.pose[3]), std::sin(in.pose[3]));
+  const bool goal_ahead =
+      aim && ahead_vec.dot(aim->head<2>() - in.pose.head<2>()) > 0.0;
+  if (!blocked_here && !roam && boxed_in) {
+    const bool can_reposition_reverse =
+        pivot_blocked_for_reposition && planning_.departure_reverse_allowed &&
+        aim && !straight_from_ &&
+        std::abs(in.speed_mps) < kStoppedSpeedMps;
+    result.straight_attempt = "refused";
+    if (goal_ahead) {
+      const double step_len = std::min(
+          robot_.size.x(), std::max(0.35, (aim->head<2>() - in.pose.head<2>()).norm()));
+      if (straight_step(false, step_len, "straight ahead out of tight spot"))
+        return result;
+      if (can_reposition_reverse &&
+          straight_step(true, 0.35, "short reverse reposition for alignment"))
+        return result;
+    } else {
+      if (can_reposition_reverse &&
+          straight_step(true, 0.45, "short reverse reposition for alignment"))
+        return result;
+      if (planning_.departure_reverse_allowed && back_out()) return result;
+      if (straight_step(true, robot_.size.x(), "straight back out of tight spot"))
+        return result;
+      if (straight_step(false, robot_.size.x(), "straight ahead out of tight spot"))
+        return result;
+    }
+  } else if (!roam && planning_.departure_reverse_allowed &&
+             !blocked_here && turn_round_refused && !room(in.pose) && back_out()) {
     return result;
+  }
+  if (target_unobserved) {
+    std::vector<Candidate> frontier_candidates;
+    for (int id = 1; id < static_cast<int>(lattice.nodes.size()); ++id) {
+      planningCheckpoint();
+      const auto& node = lattice.nodes[id];
+      if (!node.settled || node.parent < 0 || !std::isfinite(node.distance) ||
+          !interior(window, node.state.head<3>())) continue;
+      if ((node.state.head<2>() - root.head<2>()).norm() < robot_.size.x()) continue;
+      double fresh = 0.0;
+      const double seen = gain(node.state.head<3>(), &fresh);
+      if (!(fresh >= kMinGain || (fresh == 0.0 && seen > 0.0))) continue;
+      const double frontier_score =
+          (node.state.head<2>() - in.target->head<2>()).norm() +
+          0.5 * node.distance - 0.15 * seen;
+      frontier_candidates.push_back({id, frontier_score, node.distance, fresh == 0.0});
+    }
+    std::sort(frontier_candidates.begin(), frontier_candidates.end(),
+              [](const auto& a, const auto& b) {
+                return std::tie(a.gap, a.cost, a.id) < std::tie(b.gap, b.cost, b.id);
+              });
+    for (const auto& candidate : frontier_candidates) {
+      planningCheckpoint();
+      const auto route = lattice.route(candidate.id);
+      std::vector<Eigen::Vector3d> route_points;
+      for (const auto& state : route) route_points.push_back(state.head<3>());
+      if (route.size() < 2 || !turns.admissible(route_points, root[3])) continue;
+      auto lattice_path = build(route, std::vector<bool>(route.size(), false));
+      if (!lattice_path) continue;
+      if (!lattice_path->reaches_goal && pathLength(*lattice_path) + 1e-9 < commit)
+        continue;
+      if (admissible(*lattice_path)) {
+        emit(std::move(*lattice_path));
+        result.refusals = refusals;
+        result.reason = "goal-biased frontier detour toward unknown target";
+        return result;
+      }
+    }
+  }
+  if (same && !in.executing_invalid && !prefix.poses.empty() &&
+      !prefix.reverse.front() && !blocked_here &&
+      std::abs(in.speed_mps) >= kStoppedSpeedMps) {
+    const auto remaining = committedPrefix(
+        *in.executing_path, in.progress_m, pathLength(*in.executing_path));
+    const double rem_len = pathLength(remaining);
+    const double pre_len = pathLength(prefix);
+    const bool reaches =
+        target && !remaining.poses.empty() &&
+        (remaining.poses.back().head<3>() - *target).norm() <=
+            in.goal_tolerance_m + 1e-9;
+    const bool progresses_to_aim =
+        !aim || remaining.poses.empty() ||
+        (remaining.poses.back().head<2>() - aim->head<2>()).norm() <
+            (prefix.poses.back().head<2>() - aim->head<2>()).norm() + 0.10;
+    if (remaining.poses.size() > 1 && progresses_to_aim &&
+        (reaches || rem_len > pre_len + 0.05)) {
+      auto continuation = identity;
+      continuation.kind = LocalPathKind::kExtend;
+      continuation.poses = remaining.poses;
+      continuation.reverse = remaining.reverse;
+      continuation.prefix_length = prefix.poses.size();
+      continuation.reaches_goal = reaches;
+      if (publish(continuation)) {
+        result.reason = "continued certified executing path";
+        return result;
+      }
+    }
+  }
   // The moving executor still owns its commitment. Once measured stopped,
   // one fresh-root BREAK may replace a prefix that prevented extension.
   // Reuse this cycle's absolute deadline and identity; no prefix on the

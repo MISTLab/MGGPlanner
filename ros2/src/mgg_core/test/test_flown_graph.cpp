@@ -84,4 +84,28 @@ TEST(FlownGraph, AddTrailBridgesSameLevelCorridorAndKeepsDifferentLevelsApart) {
   graph.addTrail(lower_level);
   EXPECT_TRUE(graph.route({0, 0, 1.5}, {20, 0, -3.5}).empty());
 }
+
+TEST(FlownGraph, AddTrailHandlesSparsePeerStepsAndRouteClosestReachableIgnoresDisconnected) {
+  FlownGraph graph;
+  fly(graph, {0, 0, 9.0}, {10, 0, 9.0});
+  // Sparse ground trail (3.5 m consecutive steps, matching coverage_visited_
+  // sampling) descending down a ramp from z=9.0 to z=2.0.
+  std::vector<Eigen::Vector3d> ramp_trail{
+      {10.5, 0.5, 9.0}, {14.0, 0.5, 8.2}, {17.5, 0.5, 7.0},
+      {21.0, 0.5, 5.5}, {24.5, 0.5, 3.8}, {28.0, 0.5, 2.2}};
+  // Disconnected component closer to a far target must not break reachability.
+  std::vector<Eigen::Vector3d> island{{40.0, 0.5, 2.2}, {43.5, 0.5, 2.2}};
+  graph.addTrail(island);
+  graph.addTrail(ramp_trail);
+
+  const auto to_bottom = graph.routeClosestReachable({0, 0, 9.0}, {28.2, 0.5, 2.2});
+  ASSERT_GE(to_bottom.size(), 5u);
+  EXPECT_LT((to_bottom.back() - Vector3d(28.0, 0.5, 2.2)).norm(), 0.5);
+
+  // Target near the disconnected island still routes to the farthest reachable
+  // node at (28.0, 0.5, 2.2) instead of returning empty.
+  const auto to_island = graph.routeClosestReachable({0, 0, 9.0}, {42.0, 0.5, 2.2});
+  ASSERT_GE(to_island.size(), 5u);
+  EXPECT_LT((to_island.back() - Vector3d(28.0, 0.5, 2.2)).norm(), 0.5);
+}
 }  // namespace

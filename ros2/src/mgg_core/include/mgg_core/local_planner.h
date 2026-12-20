@@ -25,7 +25,7 @@ inline constexpr double kLocalPlanningBudgetS = 0.3;
 inline constexpr double kMaxPathM = 10;
 /// The ground controller's turn rate cap: SwarmDeck's RPP turns on the spot
 /// at it and never faster while driving (faster turns tipped Bunkers).
-inline constexpr double kTurnRateRadps = 0.6;
+inline constexpr double kTurnRateRadps = 0.85;
 /// Unknown ground this near a robot's trail is not new: its lidar covered it.
 /// The local planner's gain ignores it, and global ground targets begin past it.
 inline constexpr double kTrailSeenM = 6.0;
@@ -172,6 +172,11 @@ struct LocalPlanResult {
   // block since a straight drive, in its body's circle where the drive set
   // off). Empty when not judged.
   std::string straight_attempt;
+  // Attribution only: summary of failed angled_forward_step attempts (last
+  // certification refusal and, if footprint_on_refused_terrain, offending column).
+  std::string angled_attempt;
+  std::string pivot_attempt;
+  std::string fresh_root_attempt;
   // A stopped robot with somewhere to go and refused terrain under its
   // footprint on every way there: every candidate refused at its
   // certificate was refused for that (footprint_on_refused_terrain), or for
@@ -268,6 +273,7 @@ class LocalPlanner {
   /// poses are the track's, headings as it drove) the body is at the poses'
   /// headings, not turned along the segment. Cells inside the robot's own
   /// body where it stands, while it stands, are passed over (standing_pose_).
+  bool roomToTurnAt(const StateVec& p) const;
   bool drivenEdgeClear(const StateVec& from, const StateVec& to, bool own_track = false) const;
   /// The pose the robot's body has been in whose footprint lies within
   /// DrivenPoses' tolerance of the body's at `position` facing `heading`,
@@ -302,6 +308,7 @@ class LocalPlanner {
   /// facing away from its travel, whichever end of it is nearer the first
   /// pose's heading.
   bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
+  bool sweptTurnClear(const StateVec& from, double target_yaw) const;
   Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
   /// Whether a root at `pose` departs as a hanging root: in the standing
   /// start's disk, where the lidar sees neither the ground nor the body
@@ -322,6 +329,7 @@ class LocalPlanner {
   /// speed): what the map holds inside its body there is its own returns or
   /// the ground it rests on (drivenEdgeClear).
   std::optional<StateVec> standing_pose_;
+  std::optional<StateVec> current_robot_pose_;
   /// Margin kept from refused drop cells beside the planning footprint.
   /// 0.30 m (1.5 map cells) protects against pit lips while letting Bunkers
   /// enter 1.5-1.9 m corridors and approach downward ramp crests.

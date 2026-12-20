@@ -147,6 +147,18 @@ LocalPlanningParams LocalPlannerNode::loadParameters() {
   }
   params.window.resolution = mgg_ros::declareOrGet<double>(
       this, "local_map.resolution", params.window.resolution);
+  const auto window_size = mgg_ros::declareOrGet<std::vector<double>>(
+      this, "local_map.window_size_m", std::vector<double>{});
+  if (window_size.size() == 3 &&
+      window_size[0] > 0.0 && window_size[1] > 0.0 && window_size[2] > 0.0) {
+    params.window.window_size_m =
+        Eigen::Vector3d(window_size[0], window_size[1], window_size[2]);
+  }
+  const double local_step = mgg_ros::declareOrGet<double>(
+      this, "local_map.max_step_height", 0.0);
+  if (local_step > 0.0) {
+    params.planning.max_step_height = local_step;
+  }
   // A drone's window climbs and descends with it.
   params.window.follow_vertical = params.robot.type == RobotType::kAerialRobot;
   params.ground_recheck_s = mgg_ros::declareOrGet<double>(
@@ -287,10 +299,18 @@ void LocalPlannerNode::onFeedback(const mgg_msgs::msg::LocalPathFeedback& msg) {
 void LocalPlannerNode::onGuidance(const mgg_msgs::msg::GlobalGuidance& msg) {
   const std::lock_guard<std::mutex> lock(mutex_);
   const InputTimer input(*this);
+  const bool had_route = core_.hasActiveRouteGuidance();
   try {
     core_.setGuidance(fromGuidanceMsg(msg));
   } catch (const std::invalid_argument& error) {
     RCLCPP_WARN(get_logger(), "ignoring guidance: %s", error.what());
+    return;
+  }
+  if (core_.hasActiveRouteGuidance() &&
+      (follow_needs_guidance_ ||
+       (!had_route && core_.mode() == LocalMode::kFollowRoute))) {
+    follow_needs_guidance_ = false;
+    runPlan();
   }
 }
 
@@ -345,6 +365,15 @@ void LocalPlannerNode::onSetMode(const SetMode::Request& request,
   response.reason = result.reason;
   response.epoch = result.epoch;
   if (!result.accepted) return;
+  if (mode.mode == LocalMode::kFollowRoute && mode.route.empty()) {
+    follow_goal_ = mode.goal;
+    follow_goal_frame_ = mode.frame_id;
+    follow_needs_guidance_ = !core_.hasActiveRouteGuidance() && guidance_sub_ &&
+                             guidance_sub_->get_publisher_count() > 0;
+    follow_requested_at_ = std::chrono::steady_clock::now();
+  } else {
+    follow_needs_guidance_ = false;
+  }
   // Requests are service calls, not recorded topics: replay re-issues these.
   // Losslessly: a route too long for one log line is split into parts that
   // share the request's identity, pose and stamp.
@@ -385,7 +414,31 @@ void LocalPlannerNode::runPlan() {
 void LocalPlannerNode::planAndPublish(double input_callbacks_ms) {
   const auto deadline =
       budgetDeadline(std::chrono::duration<double>(planning_budget_s_));
-  auto result = core_.plan(deadline);
+  LocalPlanResult result;
+  bool waiting_for_global_route = false;
+  if (follow_needs_guidance_ && core_.mode() == LocalMode::kFollowRoute && base_) {
+    const double wait_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      follow_requested_at_)
+            .count();
+    if (wait_s >= 0.15) {
+      follow_needs_guidance_ = false;
+    } else {
+      std::optional<Eigen::Vector2d> goal_xy;
+      if (follow_goal_frame_.empty() || follow_goal_frame_ == odom_frame_) {
+        goal_xy = follow_goal_.head<2>();
+      } else if (const auto T = lookup(follow_goal_frame_)) {
+        goal_xy = (*T * follow_goal_).head<2>();
+      }
+      if (!goal_xy || (*goal_xy - base_->head<2>()).norm() > 5.5) {
+        waiting_for_global_route = true;
+        result.status = LocalStatus::kNoLocalTarget;
+        result.reason = "waiting for global route";
+        result.checks_complete = true;
+      }
+    }
+  }
+  if (!waiting_for_global_route) result = core_.plan(deadline);
   if (result.path) {
     result.path->frame_id = odom_frame_;
     result.path->stamp_ns = static_cast<std::uint64_t>(now().nanoseconds());

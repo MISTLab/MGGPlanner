@@ -80,6 +80,9 @@ class GraphManager {
   /// Removes every edge touching a neighbour's merged vertices, its own and
   /// those joining it to other robots' vertices. Returns how many.
   int cutNeighbourEdges(int robot_id);
+  /// Removes only cross-robot bridge edges joining `robot_id`'s vertices to
+  /// other robots' vertices, keeping `robot_id`'s internal roadmap edges intact.
+  int cutNeighbourBridgeEdges(int robot_id);
   /// Removes only edges installed by an aerial merge, not this robot's
   /// independently checked connections to the neighbour's vertices.
   int cutMergeOwnedEdges(int robot_id);
@@ -198,6 +201,10 @@ class GraphManager {
     /// Connection announcement survives a temporarily inadmissible refresh;
     /// retiring the neighbour's old run resets it with the placement.
     bool aerial_connection_announced = false;
+    /// Last gravity-up axis under the neighbour's transform, so rigid planar/yaw
+    /// drift preserves internal peer edges while tilt changes still re-check grade.
+    Eigen::Vector3d placed_up = Eigen::Vector3d::UnitZ();
+    bool has_placed_up = false;
   };
   std::unordered_map<int, NeighbourPlacement> neighbour_placements_;
 

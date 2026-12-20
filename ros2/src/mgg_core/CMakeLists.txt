@@ -35,6 +35,7 @@ add_library(${PROJECT_NAME}
   src/graph_manager.cpp
   src/graph_merge.cpp
   src/params.cpp
+  src/distance_transform.cpp
   src/ground_projection.cpp
   src/ground_layer.cpp
   src/plan_profile.cpp
@@ -54,6 +55,7 @@ add_library(${PROJECT_NAME}
   src/gain.cpp
   src/trajectory.cpp
   src/path_selection.cpp
+  src/path_smoother.cpp
   src/path_turns.cpp
   src/no_go_zones.cpp
   src/trail_route.cpp
@@ -136,6 +138,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_trajectory ${PROJECT_NAME})
   ament_add_gtest(test_path_selection test/test_path_selection.cpp)
   target_link_libraries(test_path_selection ${PROJECT_NAME})
+  ament_add_gtest(test_path_smoother test/test_path_smoother.cpp)
+  target_link_libraries(test_path_smoother ${PROJECT_NAME})
   ament_add_gtest(test_no_go_zones test/test_no_go_zones.cpp)
   target_link_libraries(test_no_go_zones ${PROJECT_NAME})
   ament_add_gtest(test_trail_route test/test_trail_route.cpp)

@@ -384,6 +384,36 @@ std::vector<mgg::Trail> PlannerNode::groundTrails() const {
   return trails;
 }
 
+std::vector<mgg::Trail> PlannerNode::dronePeerTrails() const {
+  std::vector<mgg::Trail> trails;
+  if (!coverage_attempts_ || !coverage_) return trails;
+  const double ground_lift =
+      aerial_home_height_m_ > 0.0 ? aerial_home_height_m_ : 1.0;
+  for (const auto& [source, peer] : coverage_attempts_->peers) {
+    if (peer.snapshot.value("deployment_frame", std::string{}) !=
+        coverage_->revision().deployment_frame) continue;
+    const bool peer_aerial = peer.snapshot.value("robot_type", 0u) == 3u;
+    const auto trail = peer.snapshot.find("trail");
+    if (trail == peer.snapshot.end() || !trail->is_array() ||
+        trail->size() > kTrailPoints) continue;
+    const auto heights = peer.snapshot.find("trail_z");
+    if (heights == peer.snapshot.end() || !heights->is_array() ||
+        heights->size() != trail->size()) continue;
+    mgg::Trail out;
+    out.reserve(trail->size());
+    const double lift = peer_aerial ? 0.0 : ground_lift;
+    for (std::size_t i = 0; i < trail->size(); ++i) {
+      const auto point = pointFrom((*trail)[i]);
+      if (!point || !(*heights)[i].is_number()) continue;
+      const double z = (*heights)[i].get<double>();
+      if (!std::isfinite(z)) continue;
+      out.emplace_back(point->x(), point->y(), z + lift);
+    }
+    if (!out.empty()) trails.push_back(std::move(out));
+  }
+  return trails;
+}
+
 PlannerNode::FleetRoutes PlannerNode::fleetRoutes(const Eigen::Vector3d& here) const {
   FleetRoutes fleet{mgg::TrailGraph(groundTrails(), kVisitedStepM), here, {}, {}};
   fleet.own = fleet.graph.lengthsFrom(here, kTrailReachM);

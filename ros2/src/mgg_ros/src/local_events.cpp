@@ -112,6 +112,9 @@ nlohmann::json localPlanPayload(const LocalPlanResult& result,
                            {"dy", (*result.explore_choice)[2]},
                            {"points_with_gain", (*result.explore_choice)[3]}};
   if (!result.straight_attempt.empty()) j["straight_attempt"] = result.straight_attempt;
+  if (!result.angled_attempt.empty()) j["angled_attempt"] = result.angled_attempt;
+  if (!result.pivot_attempt.empty()) j["pivot_attempt"] = result.pivot_attempt;
+  if (!result.fresh_root_attempt.empty()) j["fresh_root_attempt"] = result.fresh_root_attempt;
   if (!result.blocked_cause.empty()) {
     j["blocked_cause"] = result.blocked_cause;
     if (!result.reverse_attempt.empty()) j["reverse_attempt"] = result.reverse_attempt;

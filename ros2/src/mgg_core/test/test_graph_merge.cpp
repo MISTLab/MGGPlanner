@@ -516,4 +516,29 @@ TEST(GraphMerge, TinyGraphsAreIgnored) {
   EXPECT_FALSE(r.merged);
 }
 
+TEST(GraphMerge, PlanarDriftPreservesInternalPeerEdgesWhenBridgeFails) {
+  GraphManager gm;
+  buildOwnGraph(gm);
+  StaticPoseSource poses;
+  poses.setOffset(2, 0.0, 1.0);
+  ASSERT_TRUE(
+      mergeNeighbourGraph(gm, neighbourGraph(), poses, kAlwaysAdmissible).merged);
+  Vertex* p0 = gm.getNeighbourVertex(0, 2);
+  Vertex* p1 = gm.getNeighbourVertex(1, 2);
+  Vertex* p2 = gm.getNeighbourVertex(2, 2);
+  ASSERT_TRUE(gm.graph_->edgeExists(p0->id, p1->id));
+  ASSERT_TRUE(gm.graph_->edgeExists(p1->id, p2->id));
+
+  // Pure horizontal drift (> kNeighbourReplaceToleranceM) without tilt change:
+  // even if the cross-robot bridge is momentarily refused, the peer's internal
+  // roadmap edges stay intact instead of fragmenting to zero edges.
+  poses.setOffset(2, 0.0, 3.0);
+  const auto r =
+      mergeNeighbourGraph(gm, neighbourGraph(), poses, kNeverAdmissible);
+  EXPECT_EQ(r.vertices_replaced, 3);
+  EXPECT_FALSE(r.merged);
+  EXPECT_TRUE(gm.graph_->edgeExists(p0->id, p1->id));
+  EXPECT_TRUE(gm.graph_->edgeExists(p1->id, p2->id));
+}
+
 }  // namespace

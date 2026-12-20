@@ -1877,6 +1877,7 @@ void PlannerNode::refreshMapRevision() {
     }
     if (other_map) {
       global_graph_->reset();
+      keyframe_chains_.clear();
       flown_trail_ = mgg::FlownTrail{};
       local_graph_->reset();
       global_graph_->setRobotId(static_cast<int>(planning_params_.robot_id));
@@ -1929,6 +1930,9 @@ void PlannerNode::followMapCorrection(const Eigen::Isometry3d& delta) {
   const int moved = mgg::transformRoadmap(*global_graph_, own, delta);
   mgg::transformFlownTrail(flown_trail_, delta);
   robot_state_hist_.transform(delta);
+  for (auto& chain : keyframe_chains_) {
+    for (auto& pt : chain) pt = delta * pt;
+  }
   // Neighbours' roadmaps are placed by their own transforms, and their
   // links to this robot's vertices were checked where those stood: cut
   // and merged again, with fresh links, when their transform or roadmap
@@ -2683,25 +2687,57 @@ mgg::MergeResult PlannerNode::mergeNeighbourRoadmap(
     }
   }
   // Peers occupy the roadmap only at search time, as for keyframe rebuilds.
-  // The merge asks whether the robot could actually drive between two graphs
-  // before joining them; that judgement needs the map, so it is injected.
-  const auto admissible = [this, &ctx](const Eigen::Vector3d& from,
-                                       const Eigen::Vector3d& to) {
-    if (robot_params_.type == mgg::RobotType::kAerialRobot) {
-      return map_->getStaticStrictPathStatus(from + robot_params_.center_offset,
-                                              to + robot_params_.center_offset,
-                                              ctx.robot_box_size) ==
-             mgg::VoxelStatus::kFree;
+  // For v2 ground and non-MOLA aerial roadmaps, topological merging must work
+  // even when full 3D maps are NOT shared across robots: reject known occupied
+  // walls/obstacles and out-of-band floor jumps, but admit unknown space so
+  // peer roadmaps join immediately upon receiving a relative transform.
+  const double rendezvous_radius = aerial ? (mola_map_ ? 5.0 : 8.0) : 5.0;
+  const auto admissible = [this, &ctx, aerial, rendezvous_radius](
+                              const Eigen::Vector3d& from,
+                              const Eigen::Vector3d& to) {
+    if (aerial) {
+      if (mola_map_) {
+        return map_->getStaticStrictPathStatus(from + robot_params_.center_offset,
+                                                to + robot_params_.center_offset,
+                                                ctx.robot_box_size) ==
+               mgg::VoxelStatus::kFree;
+      }
+      if ((to - from).norm() > rendezvous_radius + 1e-6) return false;
+      return map_->getPathStatus(from + robot_params_.center_offset,
+                                 to + robot_params_.center_offset,
+                                 ctx.robot_box_size,
+                                 /*stop_at_unknown_voxel=*/false) !=
+             mgg::VoxelStatus::kOccupied;
     }
     std::vector<Eigen::Vector3d> projected;
-    return ground_->getProjectedEdgeStatus(from, to, ctx.robot_box_size, true,
-                                           projected, false) ==
-           mgg::ProjectedEdgeStatus::kAdmissible;
+    const auto status = ground_->getProjectedEdgeStatus(
+        from, to, ctx.robot_box_size, true, projected, false);
+    if (status == mgg::ProjectedEdgeStatus::kAdmissible) return true;
+    // Map-independent graph sharing: when the floor between two robots has not
+    // been observed by this robot (maps not shared), allow local topological
+    // merge (<= 3.5 m planar, same floor level) across unknown space as long as
+    // no known occupied obstacle blocks the body.
+    const bool unmapped =
+        status == mgg::ProjectedEdgeStatus::kUnknown ||
+        status == mgg::ProjectedEdgeStatus::kHanging ||
+        status == mgg::ProjectedEdgeStatus::kGroundUnobserved;
+    if (unmapped &&
+        (to.head<2>() - from.head<2>()).norm() <= 3.5 + 1e-6 &&
+        std::abs(to.z() - from.z()) <= 1.5 &&
+        map_->getPathStatus(from + robot_params_.center_offset,
+                            to + robot_params_.center_offset,
+                            ctx.robot_box_size,
+                            /*stop_at_unknown_voxel=*/false) !=
+            mgg::VoxelStatus::kOccupied) {
+      return true;
+    }
+    return false;
   };
 
   const int edges_before = global_graph_->getNumEdges();
   const mgg::MergeResult r = mgg::mergeNeighbourGraph(
-      *global_graph_, incoming, *poses_, admissible, 5.0, receiverPlatform());
+      *global_graph_, incoming, *poses_, admissible, rendezvous_radius,
+      receiverPlatform());
   if (r.vertices_added > 0 || global_graph_->getNumEdges() != edges_before ||
       r.vertices_replaced > 0 ||
       r.neighbour_restarted) {
@@ -2744,9 +2780,13 @@ void PlannerNode::onNeighbourGraph(mgg_msgs::msg::Graph::ConstSharedPtr msg) {
 
   const mgg::GraphExchange incoming = fromGraphMsg(*msg);
   neighbour_roadmaps_[sender] = incoming;
-  // Ground coordinates cannot be aerial rendezvous: never import a sender's
-  // edges into the aerial roadmap.
-  if (robot_params_.type == mgg::RobotType::kAerialRobot) return;
+  // Ground coordinates cannot be aerial rendezvous, so an aerial robot ignores
+  // ground peers; aerial peers share their 3D roadmaps with other aerial robots.
+  const bool sender_is_aerial =
+      std::find(aerial_peer_robot_ids_.begin(), aerial_peer_robot_ids_.end(),
+                sender) != aerial_peer_robot_ids_.end();
+  if (robot_params_.type == mgg::RobotType::kAerialRobot && !sender_is_aerial)
+    return;
   const mgg::MergeResult r = mergeNeighbourRoadmap(incoming);
   if (r.merged && !global_graph_->isQuarantined(sender)) {
     roadmaps_to_readmit_.erase(sender);
@@ -3002,6 +3042,43 @@ bool PlannerNode::rebuildGlobalGraphFromKeyframes(
   if (home_seeded_landed_ && !keyframes.empty()) {
     keyframes.front().pose[2] += aerial_home_height_m_;
   }
+  // Keep continuous non-tipped keyframe polylines in navigation frame so fast
+  // topological guidance never splits into islands when voxel quantization
+  // refuses an edge along a ramp or doorway the robot already drove through.
+  {
+    keyframe_chains_.clear();
+    const bool check_tilt =
+        robot_params_.type == mgg::RobotType::kGroundRobot &&
+        planning_params_.max_footprint_tilt > 0.0;
+    std::vector<Eigen::Vector3d> chain;
+    for (std::size_t i = 0; i < keyframes.size(); ++i) {
+      const auto& kf = keyframes[i];
+      const Eigen::Vector3d pos = kf.pose.head<3>();
+      const bool tipped =
+          check_tilt &&
+          std::hypot(kf.roll, kf.pitch) > planning_params_.max_footprint_tilt;
+      if (!pos.allFinite() || tipped) {
+        if (!chain.empty()) {
+          keyframe_chains_.push_back(std::move(chain));
+          chain.clear();
+        }
+        continue;
+      }
+      if (chain.empty()) {
+        chain.push_back(pos);
+        continue;
+      }
+      const double step = (pos - chain.back()).norm();
+      if (step > 4.0) {
+        keyframe_chains_.push_back(std::move(chain));
+        chain.clear();
+        chain.push_back(pos);
+      } else if (step >= 0.4 || i + 1 == keyframes.size()) {
+        chain.push_back(pos);
+      }
+    }
+    if (!chain.empty()) keyframe_chains_.push_back(std::move(chain));
+  }
 
   auto rebuilt = std::make_shared<mgg::GraphManager>();
   rebuilt->setRobotId(static_cast<int>(planning_params_.robot_id));
@@ -3185,11 +3262,80 @@ void PlannerNode::ingestOdometryIntoGlobalGraph() {
   // until then the root is a landmark no edge may attach to.
   if (add_state && global_root_supported_ && map_->getStatus()) {
     mgg::StateVec state = current_state_;
+    bool linked = false;
     if (projectToDrivingHeight(state)) {
       mgg::Vertex new_vertex(-1, state);
       mgg::ExpandGraphReport rep;
       mgg::expandGraph(*global_graph_, new_vertex, rep, makeGlobalContext());
-      if (rep.status == mgg::ExpandGraphStatus::kSuccess) ++graph_revision_;
+      if (rep.status == mgg::ExpandGraphStatus::kSuccess) {
+        linked = true;
+        ++graph_revision_;
+      }
+    }
+    // In v2 guidance modes (ground and full 3D drone), keep the global
+    // topological backbone continuous along the physically traversed odometry
+    // trail during active guidance sessions or over observed floor even when
+    // sparse observations cause expandGraph() to refuse an edge. Never bridge
+    // teleports (> 2.5 m) or known occupied obstacles.
+    if (!linked && (objectiveRouteIsGuidance() || droneExplorationV2())) {
+      mgg::StateVec topo_state = current_state_;
+      const bool ground_robot =
+          robot_params_.type == mgg::RobotType::kGroundRobot;
+      const bool floor_observed =
+          !ground_robot || projectToDrivingHeight(topo_state);
+      const bool active_guidance = !guidance_.mode().session_id.empty();
+      if (floor_observed || active_guidance) {
+        if (ground_robot && !floor_observed) {
+          topo_state = physicalAnchorAtDrivingHeight(current_state_);
+        }
+        const int own = static_cast<int>(planning_params_.robot_id);
+        std::vector<std::pair<double, mgg::Vertex*>> nearby_own;
+        const auto own_it = global_graph_->vertex_by_robot_id_.find(own);
+        if (own_it != global_graph_->vertex_by_robot_id_.end()) {
+          for (const auto& [vid, v] : own_it->second) {
+            (void)vid;
+            if (v == nullptr || !global_graph_->inService(*v)) continue;
+            const double d = (v->state.head<3>() - topo_state.head<3>()).norm();
+            if (d <= 2.5 && (!ground_robot ||
+                             std::abs(v->state[2] - topo_state[2]) <= 1.2)) {
+              nearby_own.emplace_back(d, v);
+            }
+          }
+        }
+        std::sort(nearby_own.begin(), nearby_own.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        const Eigen::Vector3d probe_box =
+            Eigen::Vector3d::Constant(std::max(0.05, map_->getResolution()));
+        if (!nearby_own.empty() && nearby_own.front().first >= 0.35 &&
+            map_->getPathStatus(nearby_own.front().second->state.head<3>(),
+                                topo_state.head<3>(), probe_box,
+                                /*stop_at_unknown_voxel=*/false) !=
+                mgg::VoxelStatus::kOccupied) {
+          mgg::Vertex* parent_v = nearby_own.front().second;
+          const double step_d = nearby_own.front().first;
+          auto* v = new mgg::Vertex(global_graph_->generateVertexID(), topo_state);
+          v->robot_id = own;
+          v->type = mgg::VertexType::kVisited;
+          v->parent = parent_v;
+          v->distance = parent_v->distance + step_d;
+          parent_v->children.push_back(v);
+          global_graph_->addVertex(v);
+          global_graph_->addEdge(parent_v, v, step_d);
+          // Close topological loops to up to 3 other nearby own vertices <= 2.0 m.
+          int extra = 0;
+          for (std::size_t i = 1; i < nearby_own.size() && extra < 3; ++i) {
+            if (nearby_own[i].first > 2.0) break;
+            mgg::Vertex* other = nearby_own[i].second;
+            if (map_->getPathStatus(other->state.head<3>(), topo_state.head<3>(),
+                                    probe_box, /*stop_at_unknown_voxel=*/false) !=
+                mgg::VoxelStatus::kOccupied) {
+              global_graph_->addEdge(other, v, nearby_own[i].first);
+              ++extra;
+            }
+          }
+          ++graph_revision_;
+        }
+      }
     }
   }
   if (add_state) last_state_marker_ = current_state_;

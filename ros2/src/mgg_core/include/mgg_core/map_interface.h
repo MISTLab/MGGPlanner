@@ -34,6 +34,7 @@
 
 #include <Eigen/Dense>
 
+#include "mgg_core/distance_transform.h"
 #include "mgg_core/types.h"
 
 namespace mgg {
@@ -96,6 +97,15 @@ class MapInterface {
   /// Current finite rolling window, when the backend has one. Unbounded
   /// backends leave this unset; consumers supply their own explicit extent.
   virtual std::optional<Eigen::AlignedBox3d> windowBounds() const {
+    return std::nullopt;
+  }
+
+  /// Continuous 3D signed distance (metres) to the nearest occupied voxel
+  /// surface and its analytic spatial gradient pointing away from obstacles.
+  /// Backends without a distance field return std::nullopt.
+  virtual std::optional<DistanceGradient> distanceAndGradient(
+      const Eigen::Vector3d& position) const {
+    (void)position;
     return std::nullopt;
   }
 

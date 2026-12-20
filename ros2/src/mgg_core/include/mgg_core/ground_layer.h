@@ -3,6 +3,7 @@
 #define MGG_CORE_GROUND_LAYER_H_
 
 #include <map>
+#include <mutex>
 #include <set>
 #include <utility>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "mgg_core/dirty_region.h"
+#include "mgg_core/distance_transform.h"
 #include "mgg_core/ground_projection.h"
 
 namespace mgg {
@@ -125,6 +127,12 @@ class GroundLayer {
                     RefusedColumn* why = nullptr, const BodyThere* there = nullptr) const;
   /// Row-major, x fastest: admitted 0, refused 100, unknown/pending -1.
   std::vector<int8_t> occupancy() const;
+  /// Continuous 2D signed distance (metres) and planar gradient (z = 0) to
+  /// the nearest refused terrain column (or bordering body-height wall),
+  /// rebuilt lazily when terrain verdicts change. Returns std::nullopt outside
+  /// the grid or before placement.
+  std::optional<DistanceGradient> distanceAndGradient(
+      const Eigen::Vector2d& position) const;
   Eigen::Vector2d origin() const { return origin_; }
   /// Diagnostics only (mgg_local_replay --ground-dump): a column as the
   /// flood left it. `parent` is the column its floor was judged from (the
@@ -197,6 +205,16 @@ class GroundLayer {
   // Bound their accumulated XY displacement without adding a spatial index.
   double retained_dependency_drift_ = 0;
   std::vector<Column> columns_;
+  void ensureEsdf() const;
+  struct EsdfLock {
+    std::mutex mutex;
+    EsdfLock() = default;
+    EsdfLock(const EsdfLock&) {}
+    EsdfLock& operator=(const EsdfLock&) { return *this; }
+  };
+  mutable EsdfLock esdf_lock_;
+  mutable bool esdf_dirty_ = true;
+  mutable std::vector<float> esdf_;
   // withdrawDescendants' scratch, kept to spare an allocation per change:
   // each column's children (child_begin_ ranges into children_) and the
   // columns withdrawn.
