@@ -624,7 +624,12 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
             support_top = std::max(support_top,
                                     support_voxel.z() + 0.5 * resolution_);
         }
-        const double low = support_top + 1e-6;
+        const double floor_band =
+            resolution_ < 0.15
+                ? std::min(planning_.max_step_height, 1.5 * resolution_)
+                : 0.5 * resolution_;
+        const double low =
+            std::max(support_top, checked.ground_z + floor_band) + 1e-6;
         const double high = checked.ground_z + std::max(size.z(),
             planning_.max_ground_height + robot_params_.center_offset.z() + size.z() / 2);
         // The costmap carries terrain per column; Nav2 applies its own

@@ -1410,6 +1410,12 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   GroundGridSearch::Options options;
   options.resolution_m = in.grid_resolution_m;
+  options.sixteen_connected = !roam;
+  const double knight_reach = std::hypot(2.0, 1.0) * options.resolution_m + 0.05;
+  options.connection_radius_m =
+      roam ? 0.6 : std::max(0.6, knight_reach);
+  const bool is_fine_grid =
+      in.grid_resolution_m < GroundGridSearchOptions{}.resolution_m - 1e-9;
   if (!roam && aim) {
     options.heuristic_target = aim->head<2>();
     options.stop_after_goal_settled = 24;
@@ -1417,7 +1423,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         deadline - std::chrono::milliseconds(40),
         budgetDeadline(std::chrono::milliseconds(
             prefix.poses.empty()
-                ? (in.grid_resolution_m <= map_.getResolution() + 1e-9 ? 90 : 120)
+                ? (is_fine_grid ? 90 : 120)
                 : (std::abs(in.speed_mps) < kStoppedSpeedMps ? 80 : 100))));
   } else {
     options.deadline = std::min(
@@ -1425,11 +1431,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         budgetDeadline(std::chrono::milliseconds(120)));
   }
   const double base_root_radius =
-      (!roam && !prefix.poses.empty())
-          ? 0.85
-          : ((!roam && in.grid_resolution_m <= map_.getResolution() + 1e-9)
-                 ? std::min(0.65, std::max(0.45, 3.25 * map_.getResolution()))
-                 : 0.6);
+      roam
+          ? 0.6
+          : (!prefix.poses.empty()
+                 ? std::max(0.85, knight_reach)
+                 : (is_fine_grid
+                        ? std::min(0.65, std::max(0.65, knight_reach))
+                        : std::max(0.6, knight_reach)));
   options.root_connection_radius_m = hanging_root
       ? std::max(base_root_radius, standing_->radius) : base_root_radius;
   // Off the grid, the robot's first step went to its nearest grid point and
@@ -2127,11 +2135,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       return result;
     }
   }
-  // Stopped with no way on, once more at the map's own resolution near the
-  // robot: 0.4 m cells and 45 degree steps missed a SubT tube bend's lane,
-  // 0.1 to 0.2 m wide, that 0.2 m cells follow (2026-10-26).
-  const double fine_res =
-      hanging_root ? std::max(0.20, map_.getResolution()) : map_.getResolution();
+  // Stopped with no way on, once more at a finer lattice near the robot:
+  // 0.4 m cells missed a SubT tube bend's lane, 0.1 to 0.2 m wide, that 0.2 m
+  // cells follow (2026-10-26). Floor at 0.20 m even on 0.10 m voxel maps so
+  // the fine retry does not spend its entire 90 ms budget on 500+ root cells.
+  const double fine_res = std::max(0.20, map_.getResolution());
   if (!roam && !prefix_rejected_edge && in.grid_resolution_m > fine_res + 1e-9 &&
       std::abs(in.speed_mps) < kStoppedSpeedMps && !lattice.hit_limit &&
       layer_.pendingCount() == 0 &&
@@ -2141,6 +2149,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     auto retry = search(fine, deadline, profile);
     if (retry.path) return retry;
     boxed_in = boxed_in && retry.blocked_cause == "boxed_in";
+    if (!retry.checks_complete) search_complete = false;
   }
   // Only where the robot cannot turn, and only to reach somewhere behind
   // it: a candidate that sets off behind it, refused for the turn it has no
@@ -2370,7 +2379,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     stopped.sequence_id = identity.sequence_id;
     return search(stopped, deadline, profile);
   }
-  result.checks_complete = !lattice.hit_limit && layer_.pendingCount() == 0;
+  result.checks_complete = search_complete && !lattice.hit_limit && layer_.pendingCount() == 0;
   // Unknown support, synthetic standing starts and excluded aims are not
   // completed operational reach failures. Do not add any extra search.
   if (!result.checks_complete) {

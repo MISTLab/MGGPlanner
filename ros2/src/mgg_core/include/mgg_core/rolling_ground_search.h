@@ -15,6 +15,11 @@ struct GroundGridSearchOptions {
   double resolution_m = 0.4;
   double connection_radius_m = 0.6;
   double root_connection_radius_m = 0.6;
+  /// When true and sqrt(5)*resolution_m <= connection_radius_m, also expand
+  /// the 8 knight's-move neighbours (±2, ±1) and (±1, ±2). Halves the worst-
+  /// case heading quantization error (22.5° -> 11.25°) so rectangular bodies
+  /// can thread narrow corridors at arbitrary map orientations.
+  bool sixteen_connected = false;
   /// Whether root edges' cells are nudged too (see GroundGridSearch). Not
   /// from a hanging root: they crossed unseen volume past its disk.
   bool nudge_root_edges = true;

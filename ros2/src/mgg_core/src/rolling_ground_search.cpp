@@ -102,7 +102,7 @@ GroundGridSearchResult GroundGridSearch::search(
     ++result.admitted_edges;
     return cost;
   };
-  const auto relax = [&](int from, int to, bool root_edge) {
+  const auto relax = [&](int from, int to, bool root_edge, bool allow_nudge) {
     if (to < 0 || result.nodes[to].settled) return;
     auto& node = result.nodes[to];
     auto cost = check(from, node.state, root_edge);
@@ -111,7 +111,8 @@ GroundGridSearchResult GroundGridSearch::search(
     // grid, and the robot stopped at a SubT tube's mouth (2026-10-25).
     // Steps of an eighth: a bend's lane missed by 1 cm at a quarter
     // (2026-10-26).
-    if (!cost && node.parent < 0 && (!root_edge || options.nudge_root_edges) &&
+    if (!cost && allow_nudge && node.parent < 0 &&
+        (!root_edge || options.nudge_root_edges) &&
         !(result.exact_goal_id && to == *result.exact_goal_id) &&
         (node.state - root).head<2>().norm() <= options.nudge_radius_m) {
       const Eigen::Vector2d along =
@@ -164,6 +165,13 @@ GroundGridSearchResult GroundGridSearch::search(
   };
   constexpr int neighbours[8][2] = {
       {-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+  constexpr int knight_neighbours[8][2] = {
+      {-2, -1}, {-2, 1}, {2, -1}, {2, 1}, {-1, -2}, {1, -2}, {-1, 2}, {1, 2}};
+  const bool use_knights =
+      options.sixteen_connected &&
+      std::hypot(2.0, 1.0) * resolution <= options.connection_radius_m + 1e-9;
+  const bool nudge_cells = resolution > 0.15 + 1e-9;
+  const double root_nudge_radius = std::max(0.65, 1.5 * resolution);
   bool goal_settled = false;
   std::size_t settled_after_goal = 0;
   while (!queue.empty()) {
@@ -202,14 +210,22 @@ GroundGridSearchResult GroundGridSearch::search(
         for (int x = x0; x < x1; ++x) {
           if (stopped()) break;
           const int to = cell(x, y);
-          if (to >= 0 && (result.nodes[to].state - root).head<3>().norm() <= radius + 1e-9)
-            relax(0, to, true);
+          if (to < 0) continue;
+          const double d = (result.nodes[to].state - root).head<3>().norm();
+          if (d <= radius + 1e-9)
+            relax(0, to, true, nudge_cells && d <= root_nudge_radius + 1e-9);
         }
     } else {
       const int x = (id - 1) % width, y = (id - 1) / width;
       for (const auto& direction : neighbours) {
         if (stopped()) break;
-        relax(id, cell(x + direction[0], y + direction[1]), false);
+        relax(id, cell(x + direction[0], y + direction[1]), false, nudge_cells);
+      }
+      if (use_knights && !result.hit_limit) {
+        for (const auto& direction : knight_neighbours) {
+          if (stopped()) break;
+          relax(id, cell(x + direction[0], y + direction[1]), false, false);
+        }
       }
     }
     if (result.hit_limit) break;
@@ -218,7 +234,7 @@ GroundGridSearchResult GroundGridSearch::search(
       const double radius = id == 0 ? options.root_connection_radius_m
                                     : options.connection_radius_m;
       if ((result.nodes[goal_id].state - current.state).head<3>().norm() <= radius + 1e-9)
-        relax(id, goal_id, id == 0);
+        relax(id, goal_id, id == 0, false);
     }
   }
   return result;

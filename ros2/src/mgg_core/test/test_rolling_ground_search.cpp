@@ -208,3 +208,42 @@ TEST(GroundGridSearch, UsesActiveFloorHeightsOnARamp) {
   EXPECT_LT(result.nodes[at(result, -.8, 0)].state.z(),
             result.nodes[at(result, .8, 0)].state.z());
 }
+
+TEST(GroundGridSearch, SixteenConnectedThreadsNarrowRotatedCorridor) {
+  // Edges only pass when travel heading is within 10 deg of 21.2 deg (or
+  // once past x >= 1.2 m). Eight-neighbor headings (0/45 deg) are >= 21 deg
+  // off axis, whereas knight's moves (2,1) at 26.6 deg pass cleanly.
+  mgg_test::LocalScene scene;
+  GroundGridSearch search(scene.layer, .5);
+  const double corridor_yaw = 21.2 * M_PI / 180.0;
+  const auto corridor_edge = [&](const StateVec& a, const StateVec& b,
+                                 bool) -> std::optional<double> {
+    const Eigen::Vector2d d = (b - a).head<2>();
+    if (d.norm() < 1e-6) return 0.0;
+    const double h = std::atan2(d.y(), d.x());
+    const double err = std::abs(std::remainder(h - corridor_yaw, 2 * M_PI));
+    if (a.x() < 1.2 && err > 10.0 * M_PI / 180.0) return std::nullopt;
+    return d.norm();
+  };
+  const StateVec root(0.0, 0.0, 0.5, corridor_yaw);
+  const StateVec goal(1.6, 0.8, 0.5, corridor_yaw);
+
+  GroundGridSearchOptions opt8;
+  opt8.resolution_m = 0.4;
+  opt8.connection_radius_m = 0.6;
+  opt8.root_connection_radius_m = 0.6;
+  opt8.nudge_radius_m = 0.0;
+  opt8.sixteen_connected = false;
+  const auto res8 = search.search(window(-0.8, 2.4), root, goal, corridor_edge, opt8);
+  ASSERT_TRUE(res8.exact_goal_id);
+  EXPECT_FALSE(res8.nodes[*res8.exact_goal_id].settled);
+
+  GroundGridSearchOptions opt16 = opt8;
+  opt16.sixteen_connected = true;
+  opt16.connection_radius_m = 0.95;
+  opt16.root_connection_radius_m = 0.95;
+  const auto res16 = search.search(window(-0.8, 2.4), root, goal, corridor_edge, opt16);
+  ASSERT_TRUE(res16.exact_goal_id);
+  EXPECT_TRUE(res16.nodes[*res16.exact_goal_id].settled);
+  expectSettledRoutes(res16);
+}

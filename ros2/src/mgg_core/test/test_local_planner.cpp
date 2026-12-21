@@ -3334,3 +3334,67 @@ TEST(LocalPlanner, HangingRootBoxedInAtFineResolutionDoesNotRecurseInfinitely) {
   EXPECT_EQ(res.status, LocalStatus::kBlocked);
   EXPECT_LT(res.cycle_ms, 80.0);
 }
+
+TEST(LocalPlanner, BunkerMiniThreadsRotatedCorridorAndTurnsLeftAtTJunction) {
+  // Exact real-world Aslan geometry (2026-12-21): Bunker Mini (0.68x0.60x0.25m,
+  // lidar center_offset=[-0.12,0,0], size_extension=0.01m) on a 0.10m voxel
+  // grid in a 0.94m corridor rotated +21.2 deg off map axes that opens left at
+  // bx=+0.45m with a dead-end wall at bx=+1.75m and goal around the left turn
+  // at (bx=+1.04m, by=+2.35m).
+  const double yaw = 21.2 * M_PI / 180.0;
+  const double cy = std::cos(yaw), sy = std::sin(yaw);
+  const auto bodyToWorld = [&](double bx, double by) {
+    return Eigen::Vector2d(cy * bx - sy * by, sy * bx + cy * by);
+  };
+
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -50; x <= 50; ++x)
+    for (int y = -50; y <= 50; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s;
+  s.map = mgg_test::LocalMap(std::move(tops), 0.10);
+  const auto addWallVoxel = [&](double bx, double by) {
+    const Eigen::Vector2d w = bodyToWorld(bx, by);
+    const double gx = std::floor(w.x() / 0.10) * 0.10;
+    const double gy = std::floor(w.y() / 0.10) * 0.10;
+    s.map.solids.push_back(Eigen::AlignedBox3d(
+        Eigen::Vector3d(gx, gy, 0.05), Eigen::Vector3d(gx + 0.10, gy + 0.10, 1.2)));
+  };
+  // Left wall of throat (by = +0.50m) ending at bx = +0.15m where left hall opens.
+  for (double bx = -1.6; bx <= 0.15; bx += 0.08) addWallVoxel(bx, 0.50);
+  // Right wall along entire throat + T-junction (by = -0.50m).
+  for (double bx = -1.6; bx <= 1.75; bx += 0.08) addWallVoxel(bx, -0.50);
+  // Front wall across T-junction (bx = +1.75m).
+  for (double by = -0.50; by <= 3.0; by += 0.08) addWallVoxel(1.75, by);
+
+  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
+  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
+  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
+  s.planning.max_ground_height = 0.63;
+  s.planning.max_step_height = 0.16;
+  s.planning.max_footprint_tilt = 22.0 * M_PI / 180.0;
+  s.planning.max_footprint_step = 0.16;
+  s.planning.max_footprint_cell_rise = 0.18;
+  s.planning.path_clearance_margin = 0.25;
+  s.planning.v_max = 1.5;
+
+  GroundLayerParams gparams;
+  gparams.window_size_m = {9.0, 9.0};
+  GroundLayer layer(s.map, s.planning, s.robot, gparams);
+  layer.reset({0.0, 0.0, 0.63}, 0.0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = StateVec(0.0, 0.0, 0.63, yaw);
+  in.speed_mps = 0.0;
+  in.grid_resolution_m = 0.40;
+  const Eigen::Vector2d goal_xy = bodyToWorld(1.04, 2.35);
+  in.target = Eigen::Vector3d(goal_xy.x(), goal_xy.y(), 0.63);
+  in.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+
+  const auto res = planner.plan(in, {});
+  ASSERT_TRUE(res.path) << res.reason << " / " << res.blocked_cause;
+  EXPECT_EQ(res.status, LocalStatus::kMoving);
+  EXPECT_GT(pathLength(*res.path), 0.5);
+  EXPECT_LT(res.cycle_ms, 120.0);
+}
