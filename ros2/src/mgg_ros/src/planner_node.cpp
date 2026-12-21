@@ -1086,6 +1086,7 @@ void PlannerNode::setTourClusterAside(const mgg::FrontierCluster& cluster,
                                       double retry_s) {
   tour_set_aside_[cluster.id] = TourSetAside{
       current_state_.head<3>(), cluster.gain, now().seconds(), retry_s};
+  discovery_committed_.reset();
   tour_planner_->releaseTarget();
 }
 
@@ -1276,6 +1277,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   if (!tour_params_.enabled ||
       (global_graph_->getNumVertices() <= 1 && !discovery_target)) {
     tour_clusters_.clear();
+    discovery_committed_.reset();
     return std::nullopt;
   }
   noteGlobalGraphEdges();
@@ -1290,16 +1292,31 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   // cannot erase a discovery target's residence or hysteresis state.
   const bool allow_discovery = discovery_target && !coverage_ &&
       (!mola_map_ || have_mapping_snapshot_);
+  const double discovery_arrival_m = std::max(0.45, reach_distance_);
   std::vector<mgg::FrontierCluster> local_clusters;
   if (allow_discovery) {
+    const double min_discovery_dist =
+        std::max(planning_params_.edge_length_min, discovery_arrival_m);
     local_clusters = mgg::extractFrontierClusters(
         *local_graph_, fleet_params_.cluster_merge_radius_m,
         tour_params_.min_cluster_gain, tour_params_.cluster_id_cell_m,
-        [this](const mgg::Vertex& vertex) {
+        [this, min_discovery_dist](const mgg::Vertex& vertex) {
           return vertex.id != 0 && vertex.state.allFinite() &&
               (vertex.state.head<2>() - current_state_.head<2>()).norm() >
-                  planning_params_.edge_length_min;
+                  min_discovery_dist;
         });
+    if (local_clusters.empty()) {
+      local_clusters = mgg::extractFrontierClusters(
+          *local_graph_, fleet_params_.cluster_merge_radius_m,
+          tour_params_.min_cluster_gain, tour_params_.cluster_id_cell_m,
+          [this](const mgg::Vertex& vertex) {
+            return vertex.id != 0 && vertex.state.allFinite() &&
+                (vertex.state.head<2>() - current_state_.head<2>()).norm() >
+                    planning_params_.edge_length_min;
+          });
+    }
+    discovery_cluster_ids_.stabilize(local_clusters,
+                                     fleet_params_.cluster_merge_radius_m);
   }
   clusters = tourCandidates(std::move(clusters));
   if (allow_discovery) local_clusters = tourCandidates(std::move(local_clusters));
@@ -1357,6 +1374,47 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
       clusters = std::move(local_clusters);
     }
   }
+  bool discovery_still_valid = false;
+  const bool discovery_mode_changed = discovery != tour_was_discovery_;
+  if (!discovery) {
+    discovery_committed_.reset();
+  } else if (discovery_committed_) {
+    const double dist_to_committed =
+        (discovery_committed_->position.head<2>() - current_state_.head<2>()).norm();
+    const bool arrived = dist_to_committed <= discovery_arrival_m;
+    const bool set_aside = tour_set_aside_.count(discovery_committed_->id) > 0;
+    const bool target_matches = tour_planner_->target() == discovery_committed_->id;
+    mgg::FrontierCluster* live_match = nullptr;
+    if (!arrived && !set_aside && target_matches) {
+      for (auto& c : clusters) {
+        if (c.id == discovery_committed_->id) {
+          live_match = &c;
+          break;
+        }
+      }
+      if (!live_match) {
+        double best_d = fleet_params_.cluster_merge_radius_m;
+        for (auto& c : clusters) {
+          const double d = (c.position - discovery_committed_->position).norm();
+          if (d <= best_d) {
+            best_d = d;
+            live_match = &c;
+          }
+        }
+        if (live_match) live_match->id = discovery_committed_->id;
+      }
+    }
+    if (live_match) {
+      // Keep the committed discovery target's coordinates fixed while the
+      // robot drives to it so 1 Hz local-graph rebuilds do not jitter the
+      // target and supersede the active local route every second.
+      live_match->position = discovery_committed_->position;
+      discovery_still_valid = true;
+    } else {
+      discovery_committed_.reset();
+      tour_planner_->releaseTarget();
+    }
+  }
   // Without fleet assignment a cluster's worth is judged on every refresh,
   // on its current gain at its distance at the last solve: one crossing
   // the value floor either way solves the tour again at once, so a target
@@ -1376,13 +1434,15 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
                                mgg::kGlobalOtherRobotPenalty) !=
                            (tour_value_worth_.count(cluster.id) > 0);
                   });
-  if (discovery || worth_changed ||
+  if (discovery_mode_changed || (discovery && !discovery_still_valid) ||
+      worth_changed ||
       tour_planner_->needsSolve(clusters, graph_revision_,
                                 tour_assignment_version_, now_s)) {
     mgg::Vertex* link = discovery ? local_graph_->getVertex(0)
         : persistent_link ? persistent_link : linkRobotToGlobalGraph();
     if (link == nullptr) {
       tour_clusters_.clear();
+      discovery_committed_.reset();
       note = "; tour: the robot's pose cannot be linked to the global graph";
       return std::nullopt;
     }
@@ -1434,6 +1494,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
     }
     tour_planner_->solve(clusters, costs, graph_revision_,
                          tour_assignment_version_, now_s);
+    tour_was_discovery_ = discovery;
     tour_solve_ms_ = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - started)
                          .count();
@@ -1443,6 +1504,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
   const mgg::TourPlan& plan = tour_planner_->plan();
   for (const mgg::FrontierCluster& cluster : tour_clusters_) {
     if (cluster.id != tour_planner_->target()) continue;
+    if (discovery) discovery_committed_ = cluster;
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   "; tour: %zu of %zu cluster(s), %.1f m%s, target %016llx "
@@ -1952,6 +2014,8 @@ void PlannerNode::followMapCorrection(const Eigen::Isometry3d& delta) {
   // What was planned in the old placement is planned again.
   local_graph_->reset();
   local_graph_->setRobotId(own);
+  discovery_committed_.reset();
+  discovery_cluster_ids_ = {};
   best_path_.clear();
   ++graph_revision_;
   ++map_corrections_;

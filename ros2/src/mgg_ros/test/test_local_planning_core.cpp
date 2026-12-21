@@ -2485,3 +2485,29 @@ TEST(LocalPlanningCore, AerialLocalPlannerExtensionNeverCrossesPrefixOnReversal)
     }
   }
 }
+
+TEST(LocalPlanningCore, ExploreDrivesToShortDiscoveryTargetWithinTwoMetres) {
+  // Hardware frontier-tour discovery targets can lie < 2.0 m from the robot.
+  // LocalPlanningCore must NOT apply the 2.0 m coverage tolerance that caused
+  // LocalPlanner to drop aim into roam -> no_gain and loop in waiting forever.
+  mgg_test::Corridor corridor;
+  LocalPlanningCore core(mgg_test::sceneParams());
+  core.setGroundRecheckBudget(5);
+  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
+  observe(core, corridor, robot.at);
+  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
+  request.mode = LocalMode::kExplore;
+  ASSERT_TRUE(core.setMode(request).accepted);
+  LocalGuidance guidance;
+  guidance.session_id = "s1";
+  guidance.sequence_id = 1;
+  guidance.kind = GuidanceKind::kTarget;
+  guidance.target = drivingPoint(1.5, 0.1);  // 1.4 m ahead (< 2.0 m!)
+  guidance.route = {guidance.target};
+  guidance.reason = "guidance frontier discovery; tour: 1 of 1 cluster(s); unclustered frontier target";
+  core.setGuidance(guidance);
+  const auto plan = core.plan(soon(5));
+  ASSERT_TRUE(plan.path) << plan.reason << " / " << plan.blocked_cause;
+  EXPECT_EQ(plan.status, LocalStatus::kMoving);
+  EXPECT_GT(plan.path->poses.back().x(), 0.9);
+}

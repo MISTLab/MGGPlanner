@@ -162,7 +162,7 @@ struct Bundle {
       fb.sequence_id = extra == Extra::SameTickUnmatchedFeedback ? 2 : 1;
       fb.state = "executing";
       fb.progress_m = 0.5;
-      fb.speed_mps = 0.3;
+      fb.speed_mps = 0.5;
       fb.deceleration_mps2 = 0.5;
       fb.latency_s = 0.2;
       fb.speed_cap_mps = 0.6;

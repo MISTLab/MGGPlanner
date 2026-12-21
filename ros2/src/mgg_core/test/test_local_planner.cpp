@@ -3623,3 +3623,167 @@ TEST(LocalPlanner, SlowdownApproachingCornerDoesNotStretchPrefixIntoWall) {
   EXPECT_GT(res.path->poses.back().y(), 2.5);
   EXPECT_TRUE(planner.pathStillCertified(*res.path, 0.0)) << planner.lastRefusal();
 }
+
+TEST(LocalPlanner, BackOutMarksForwardEscapeWhenRobotBackedIntoPose) {
+  // Reproduces Botman backing into a spot (yaw=0, moving -X), then getting
+  // noteBlocked(): retracing its track goes +X (forward relative to yaw=0), so
+  // back_out() must emit reverse=false instead of reverse=true (which caused
+  // RPP to command +v while local_motion_fence clamped +v to 0 forever).
+  mgg_test::LocalScene s;
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  for (double x = 0.0; x >= -2.0001; x -= 0.05) {
+    planner.recordPose({x, 0.0, 0.5, 0.0});
+  }
+  auto in = s.inputs();
+  in.pose = StateVec(-2.0, 0.0, 0.5, 0.0);
+  in.speed_mps = 0.0;
+  in.target = Eigen::Vector3d(4.0, 0.0, 0.5);
+  // Trigger back_out() directly via noteBlocked(pose, nullptr).
+  planner.noteBlocked(in.pose);
+  const auto escape = planner.plan(in, {});
+  ASSERT_TRUE(escape.path) << escape.reason << " / " << escape.reverse_attempt;
+  ASSERT_GT(escape.path->poses.size(), 1u);
+  EXPECT_GT(escape.path->poses.back().x(), in.pose.x() + s.robot.size.x());
+  for (bool rev : escape.path->reverse) {
+    EXPECT_FALSE(rev) << "Forward track escape must not be tagged reverse=true";
+  }
+  // If that forward track escape is also reported blocked, noteBlocked must
+  // clear blocked_ instead of deadlocking on repeated back_out().
+  planner.noteBlocked(in.pose, &*escape.path);
+  const auto after = planner.plan(in, {});
+  ASSERT_TRUE(after.path) << after.reason;
+  EXPECT_GT(after.path->poses.back().x(), 2.0);
+}
+
+TEST(LocalPlanner, CompactHardwareWindowRoamSeesNearbyUnknownOpening) {
+  // On hardware, local_map_window_size_m is 9 x 9 m (half-width 4.5 m), which
+  // lies wholly inside kTrailSeenM (6.0 m). With walls flanking a 1.6 m opening
+  // into unknown floor at x = 2.6 m, roam must still find fresh exploration
+  // gain and certify a path instead of returning blocked_cause = no_gain.
+  class CompactMap : public mgg_test::LocalMap {
+   public:
+    std::optional<Eigen::AlignedBox3d> windowBounds() const override {
+      return Eigen::AlignedBox3d(Eigen::Vector3d(-4.5, -4.5, -2.0),
+                                 Eigen::Vector3d(4.5, 4.5, 4.0));
+    }
+    mgg::VoxelStatus getRayStatus(const Eigen::Vector3d& a,
+                                  const Eigen::Vector3d& b, bool stop,
+                                  Eigen::Vector3d& end) const override {
+      if (a.x() >= 2.6) {
+        end = b;
+        return mgg::VoxelStatus::kUnknown;
+      }
+      return mgg_test::LocalMap::getRayStatus(a, b, stop, end);
+    }
+  };
+  CompactMap map;
+  // Walled room except a 1.6 m doorway on +X at x = 2.6..4.5, y in [-0.8, 0.8].
+  map.solids.emplace_back(Eigen::Vector3d(-4.5, -4.5, 0.1), Eigen::Vector3d(-2.5, 4.5, 1.5));
+  map.solids.emplace_back(Eigen::Vector3d(-4.5, 2.2, 0.1), Eigen::Vector3d(4.5, 4.5, 1.5));
+  map.solids.emplace_back(Eigen::Vector3d(-4.5, -4.5, 0.1), Eigen::Vector3d(4.5, -2.2, 1.5));
+  map.solids.emplace_back(Eigen::Vector3d(2.4, 0.8, 0.1), Eigen::Vector3d(4.5, 2.2, 1.5));
+  map.solids.emplace_back(Eigen::Vector3d(2.4, -2.2, 0.1), Eigen::Vector3d(4.5, -0.8, 1.5));
+  // Floor and volume beyond x = 2.6 m are still unknown.
+  map.unseen_volumes.emplace_back(Eigen::Vector3d(2.6, -4.5, -1.0), Eigen::Vector3d(4.5, 4.5, 2.0));
+
+  mgg_test::LocalScene s;
+  GroundLayerParams gp;
+  gp.window_size_m = {9.0, 9.0};
+  GroundLayer layer(map, s.planning, s.robot, gp);
+  layer.reset({0.0, 0.0, 0.5}, 0.0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(map, layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = StateVec(0.0, 0.0, 0.5, 0.0);
+  in.target.reset();
+  in.coarse_route.clear();
+  in.explore = true;
+  in.visited = {Eigen::Vector3d(0.0, 0.0, 0.5)};
+  const auto res = planner.plan(in, {});
+  ASSERT_TRUE(res.path) << res.reason << " / " << res.blocked_cause;
+  EXPECT_GT(res.path->poses.back().x(), 0.8);
+}
+
+TEST(LocalPlanner, SweptTurnRefusesKneeHighOverhangUnderLidarBand) {
+  // Raised-lidar hardware robot: planning body box sits at z in [0.505, 0.755],
+  // while GroundLayer overhang check covers [0.15, 0.755]. A 0.30 m high curb /
+  // low bench beside the chassis is invisible to the upper lidar box alone;
+  // sweptTurnClear must still refuse swinging the chassis across it.
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -30; x <= 30; ++x)
+    for (int y = -30; y <= 30; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s;
+  s.map = mgg_test::LocalMap(std::move(tops), 0.15);
+  // Knee-high obstacle at y = +0.34..0.60, z = 0.18..0.42 (strictly below the
+  // 0.505 m lidar body band bottom, so only GroundLayer kRefusedOverhang sees it).
+  s.map.solids.push_back(Eigen::AlignedBox3d(
+      Eigen::Vector3d(-0.6, 0.34, 0.18), Eigen::Vector3d(0.6, 0.65, 0.42)));
+
+  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
+  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
+  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
+  s.planning.max_ground_height = 0.63;
+  s.planning.max_step_height = 0.17;
+
+  GroundLayerParams gparams;
+  gparams.window_size_m = {8.0, 8.0};
+  GroundLayer layer(s.map, s.planning, s.robot, gparams);
+  layer.reset({0.0, 0.0, 0.63}, 0.0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
+  LocalPathPlan turn;
+  turn.poses = {StateVec(0.0, 0.0, 0.63, 0.0), StateVec(0.0, 0.0, 0.63, M_PI / 2.0)};
+  turn.reverse = {false, false};
+  EXPECT_FALSE(planner.pathStillCertified(turn, 0.0));
+}
+
+TEST(LocalPlanner, StandingWallGrazeAllowsPullingAwayButBlocksMovingIntoWall) {
+  // A robot parked with its rear edge grazing a wall cell must still be able
+  // to drive forward away from the wall into wide-open space (instead of
+  // failing all root edges as occupied), while moving toward the wall stays
+  // strictly blocked.
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -30; x <= 30; ++x)
+    for (int y = -30; y <= 30; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s;
+  s.map = mgg_test::LocalMap(std::move(tops), 0.15);
+  // Wall at x <= -0.44 grazes the rear of the planning box (x in [-0.47, +0.23])
+  // by 3 cm when standing at (0, 0, 0.63, yaw=0).
+  s.map.solids.push_back(Eigen::AlignedBox3d(
+      Eigen::Vector3d(-1.5, -2.0, 0.05), Eigen::Vector3d(-0.44, 2.0, 1.2)));
+
+  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
+  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
+  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
+  s.planning.max_ground_height = 0.63;
+  s.planning.max_step_height = 0.17;
+  s.planning.v_max = 1.5;
+
+  GroundLayerParams gparams;
+  gparams.window_size_m = {8.0, 8.0};
+  GroundLayer layer(s.map, s.planning, s.robot, gparams);
+  layer.reset({0.0, 0.0, 0.63}, 0.0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = StateVec(0.0, 0.0, 0.63, 0.0);
+  in.speed_mps = 0.0;
+  in.grid_resolution_m = 0.35;
+  in.target = Eigen::Vector3d(2.5, 0.0, 0.63);
+  in.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+
+  const auto forward = planner.plan(in, {});
+  ASSERT_TRUE(forward.path) << forward.reason << " / " << forward.blocked_cause;
+  EXPECT_FALSE(forward.path->reverse.front());
+  EXPECT_GT(forward.path->poses.back().x(), 1.0);
+  EXPECT_TRUE(planner.pathStillCertified(*forward.path, 0.0)) << planner.lastRefusal();
+
+  // Moving backward into the wall must remain strictly refused.
+  LocalPathPlan into_wall;
+  into_wall.poses = {StateVec(0.0, 0.0, 0.63, 0.0), StateVec(-0.30, 0.0, 0.63, 0.0)};
+  into_wall.reverse = {true, true};
+  EXPECT_FALSE(planner.pathStillCertified(into_wall, 0.0));
+}

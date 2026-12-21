@@ -350,14 +350,17 @@ bool groundShortcutSegmentAdmissible(const ExpandContext& ctx,
                                      const Eigen::Vector3d& to,
                                      bool stop_at_unknown, bool is_hanging,
                                      const Eigen::Vector3d* physical_root,
-                                     const StandingStart* unknown_body_disk) {
+                                     const StandingStart* unknown_body_disk,
+                                     const OrientedBox* standing) {
   OrientedBox body;
   body.heading = std::atan2(to.y() - from.y(), to.x() - from.x());
   body.size = ctx.robot_box_size;
   EdgeBodyCheck check;
+  check.standing_at_start = standing != nullptr;
   check.sweep = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
     return orientedBoxPathStatus(*ctx.map, a, b, body, stop_at_unknown,
-                                 nullptr, true, ctx.unknown_body_above_center, ctx.own_body_known_free.get(),
+                                 standing, true, ctx.unknown_body_above_center,
+                                 ctx.own_body_known_free.get(),
                                  false, unknown_body_disk);
   };
   std::vector<Eigen::Vector3d> projected;

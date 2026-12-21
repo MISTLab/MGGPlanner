@@ -68,7 +68,8 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
                      bool root_edge = false,
                      const Eigen::Vector3d* physical_root = nullptr,
                      const StandingStart* unknown_body_disk = nullptr,
-                     const Eigen::Vector3d* strict_endpoint = nullptr) {
+                     const Eigen::Vector3d* strict_endpoint = nullptr,
+                     bool standing_unknown_only = true) {
   if (ctx.robot->type == RobotType::kAerialRobot) {
     return ctx.map->getStrictPathStatus(start, end, ctx.robot_box_size) ==
            VoxelStatus::kFree;
@@ -126,10 +127,11 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
   body.heading = std::atan2(end.y() - start.y(), end.x() - start.x());
   body.size = ctx.robot_box_size;
   EdgeBodyCheck check;
+  check.standing_at_start = standing != nullptr && !standing_unknown_only;
   check.sweep = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
     return orientedBoxPathStatus(*ctx.map, a, b, body, stop_at_unknown, standing, true,
                                   ctx.unknown_body_above_center,
-                                  ctx.own_body_known_free.get(), true,
+                                  ctx.own_body_known_free.get(), standing_unknown_only,
                                   unknown_body_disk);
   };
   // Ground robot: the edge has to follow the terrain.
@@ -493,15 +495,19 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
   // Attribution only: the caller's report receives the edge's status.
   ExpandGraphReport& report = report_out ? *report_out : own_report;
   std::vector<Eigen::Vector3d> projected;
+  const OrientedBox* standing =
+      root_edge && ctx.root_is_robot && ctx.standing_body ? &*ctx.standing_body
+                                                          : nullptr;
   return edgeTraversable(
       ctx, start, finish, hanging,
       root_edge && ctx.preserve_hanging_root_start_height,
       projected, report, ctx.stop_at_unknown,
       EdgeTravel::kForward,
-      nullptr, root_edge,
+      standing, root_edge,
       hanging && ctx.preserve_hanging_root_start_height ? &origin : nullptr,
       hanging ? &*ctx.hanging_root_unknown_body_disk : nullptr,
-      ctx.strict_projected_endpoint ? &end : nullptr) &&
+      ctx.strict_projected_endpoint ? &end : nullptr,
+      /*standing_unknown_only=*/false) &&
       (!ctx.projected_edge_admissible || ctx.projected_edge_admissible(projected));
 }
 

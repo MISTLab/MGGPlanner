@@ -241,6 +241,7 @@ class LocalPlanner {
     travel_from_.reset();
     blocked_.reset();
     straight_from_.reset();
+    back_out_sequence_ = 0;
     last_full_search_time_ = {};
     last_search_target_.reset();
     cache_.flushAll();
@@ -353,6 +354,7 @@ class LocalPlanner {
   std::optional<Eigen::Vector2d> blocked_;
   bool straight_next_ = false;
   std::optional<Eigen::Vector2d> straight_from_;
+  uint64_t back_out_sequence_ = 0;
   std::chrono::steady_clock::time_point last_full_search_time_{};
   std::optional<Eigen::Vector3d> last_search_target_;
 };

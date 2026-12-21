@@ -7232,5 +7232,40 @@ TEST_F(PlannerNodeTest, GroundFastTopologicalGuidanceBridgesOverlappingPeerCorri
   EXPECT_NEAR(route.back().y, -6.2, 1e-6);
 }
 
+TEST_F(PlannerNodeTest, DiscoveryTargetStaysFixedAcrossSmallPoseJitterUntilArrival) {
+  // Without coverage_ (hardware frontier tour), 1 Hz local-graph rebuilds shift
+  // leaf coordinates with small pose/scan jitter. refreshTour() must pin the
+  // committed discovery target's coordinates until the robot arrives (or the
+  // cluster disappears / is set aside) instead of superseding the route every 1 s.
+  auto node = makeNode("v2_discovery_stable", "world",
+      {rclcpp::Parameter("fleet.enabled", false)});
+  PlannerNodeTestPeer::seeAllRound(*node);
+  PlannerNodeTestPeer::setTour(*node, true, 1);
+  PlannerNodeTestPeer::observeFloor(*node, -1.0, 1.0, -1.0, 1.0);
+  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1);
+  // Paths of at most 0.71 m: shorter than principle_path_min_length so
+  // refreshTour() takes the unclustered local discovery path.
+  PlannerNodeTestPeer::setLattice(*node, {-0.5, -0.5}, {0.5, 0.5});
+  GuidanceListener listener("discovery_stable_listener");
+  const auto first = listener.cycle(*node);
+  ASSERT_EQ(first.kind, first.TARGET) << first.reason;
+  EXPECT_NE(first.reason.find("unclustered frontier target"), std::string::npos);
+  // Small 8 cm pose jitter shifts every local_graph_ vertex by 8 cm:
+  // committed discovery target coordinates must stay bit-identical.
+  PlannerNodeTestPeer::acceptOdometry(*node, 0.08, 0.03, 2);
+  const auto second = listener.cycle(*node);
+  ASSERT_EQ(second.kind, second.TARGET) << second.reason;
+  EXPECT_DOUBLE_EQ(second.target.x, first.target.x);
+  EXPECT_DOUBLE_EQ(second.target.y, first.target.y);
+  // Once the robot reaches within arrival radius of the discovery target,
+  // refreshTour() releases it and advances to a new target (or NONE).
+  PlannerNodeTestPeer::acceptOdometry(*node, first.target.x, first.target.y, 3);
+  const auto arrived = listener.cycle(*node);
+  if (arrived.kind == arrived.TARGET) {
+    EXPECT_GT(std::hypot(arrived.target.x - first.target.x,
+                         arrived.target.y - first.target.y), 0.3);
+  }
+}
+
 #endif  // MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY
 }  // namespace mgg_ros

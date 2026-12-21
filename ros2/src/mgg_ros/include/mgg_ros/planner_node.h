@@ -1145,6 +1145,9 @@ class PlannerNode : public rclcpp::Node {
   mgg::TourParams tour_params_;
   mgg::FleetParams fleet_params_;
   mgg::ClusterIdRegistry cluster_ids_;
+  mgg::ClusterIdRegistry discovery_cluster_ids_;
+  std::optional<mgg::FrontierCluster> discovery_committed_;
+  bool tour_was_discovery_ = false;
   std::unique_ptr<mgg::TourPlanner> tour_planner_;
   mgg::GraphDistanceCache tour_distances_;
   /// The clusters the last refreshTour offered the tour.

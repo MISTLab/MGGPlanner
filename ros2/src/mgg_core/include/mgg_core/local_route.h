@@ -73,7 +73,8 @@ bool groundShortcutSegmentAdmissible(const ExpandContext& ctx,
                                      bool stop_at_unknown,
                                      bool is_hanging = false,
                                      const Eigen::Vector3d* physical_root = nullptr,
-                                     const StandingStart* unknown_body_disk = nullptr);
+                                     const StandingStart* unknown_body_disk = nullptr,
+                                     const OrientedBox* standing = nullptr);
 
 /// How many vertices within edge_length_max of a goal, nearest first, the
 /// goal may be linked from when its nearest vertex cannot reach it.

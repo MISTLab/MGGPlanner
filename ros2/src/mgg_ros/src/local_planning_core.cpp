@@ -731,7 +731,20 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
     // counts it visited (PlannerNode::kTargetArrivedM). Driven onto, a pit's
     // lip took the robot over it (2026-10-21 trials). A drone's is a
     // viewpoint its selector retires only within retire_radius_m (1 m).
-    in.goal_tolerance_m = aerial_ ? 0.5 : 2.0;
+    // Hardware frontier-tour targets (without a coverage grid) are verified
+    // traversable graph vertices that can lie inside 2 m: use a tighter
+    // arrival tolerance so the local planner drives toward them instead of
+    // dropping aim into roam -> no_gain.
+    const bool discovery_guidance =
+        !aerial_ &&
+        guidance_->reason.find("unclustered frontier target") != std::string::npos;
+    const bool frontier_tour_guidance =
+        !aerial_ &&
+        guidance_->reason.find("guidance frontier discovery") != std::string::npos;
+    in.goal_tolerance_m = aerial_
+                              ? 0.5
+                              : (discovery_guidance ? 0.35
+                                                    : (frontier_tour_guidance ? 0.8 : 2.0));
   }
 
   // This robot's own trail is kept here, so exploring does not wait on the

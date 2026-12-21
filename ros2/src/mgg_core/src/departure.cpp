@@ -62,7 +62,7 @@ bool entersBeyondStanding(const Eigen::Vector2d& cell_center,
                           double resolution, const OrientedBox& swept,
                           const OrientedBox& standing) {
   if (pointInBox(cell_center, standing)) return false;
-  if (!cellMeetsBox(cell_center, resolution, standing, 1e-6)) return true;
+  if (!cellMeetsBox(cell_center, resolution, standing, -1e-9)) return true;
   PlanningCheckpointThrottle checkpoint;
   constexpr int kSamples = 8;
   const double half = 0.5 * resolution;

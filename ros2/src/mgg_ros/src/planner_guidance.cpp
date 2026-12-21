@@ -50,6 +50,8 @@ void PlannerNode::setupGuidance() {
         coverage_target_position_.reset();
         coverage_local_exhausted_ = false;
         coverage_no_gain_since_.reset();
+        discovery_committed_.reset();
+        if (tour_was_discovery_) tour_planner_->releaseTarget();
         // Graph maintenance waits for the first exploration or objective mode.
         if (request->mode != request->IDLE) ++planner_trigger_count_;
         // Return the service call immediately (< 1 ms): IDLE publishes NONE
