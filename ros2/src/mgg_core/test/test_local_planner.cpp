@@ -3398,3 +3398,29 @@ TEST(LocalPlanner, BunkerMiniThreadsRotatedCorridorAndTurnsLeftAtTJunction) {
   EXPECT_GT(pathLength(*res.path), 0.5);
   EXPECT_LT(res.cycle_ms, 120.0);
 }
+
+TEST(LocalPlanner, StraightBackRefusesUndrivenSpaceBehindTurnedRobot) {
+  // Robot drove east along y=0, turned 90 deg north, and stalled facing a wall
+  // just ahead at y=+1.1. Straight-back points south (y<0) into undriven space
+  // and must be refused in favor of backing along the driven track (west).
+  mgg_test::LocalScene s;
+  s.map.solids.emplace_back(Eigen::Vector3d(-1, 1.1, 0), Eigen::Vector3d(1, 1.5, 1));
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  for (double x = -3.0; x <= 0.0001; x += 0.05) planner.recordPose({x, 0, .5, 0});
+  auto in = s.inputs();
+  in.pose = StateVec(0, 0, .5, M_PI / 2);
+  in.speed_mps = 0;
+  in.target = Eigen::Vector3d(0, 7, .5);
+  LocalPathPlan dummy;
+  dummy.poses = {in.pose, StateVec(0, 1.0, .5, M_PI / 2)};
+  dummy.reverse = {false, false};
+  planner.noteBlocked(in.pose, &dummy);
+
+  const auto out = planner.plan(in, {});
+  ASSERT_TRUE(out.path) << out.reason << " / " << out.straight_attempt;
+  EXPECT_NE(out.straight_attempt, "back");
+  // Must not blindly drive straight south into undriven y < -0.2 space.
+  for (const auto& p : out.path->poses) {
+    EXPECT_GT(p.y(), -0.2) << "backed into undriven space at (" << p.x() << ", " << p.y() << ")";
+  }
+}

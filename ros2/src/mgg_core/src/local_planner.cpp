@@ -986,6 +986,33 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       p.head<3>() += (*end - in.pose.head<3>()) * (double(k) / steps);
       path.poses.push_back(p);
     }
+    // Never reverse blindly into undriven space behind the robot when stuck:
+    // require every straight-back pose to stay close to the robot's recent
+    // driven track (otherwise fall through to back_out() along the track).
+    if (back) {
+      const auto track_back = track_.backFrom(
+          in.pose, std::max(2.0 * max_len, 3.0 * robot_.size.x()));
+      const double max_off_track = std::max(0.20, map_.getResolution());
+      const auto near_track = [&](const Eigen::Vector2d& q) -> bool {
+        if (track_back.size() < 2) return false;
+        for (size_t j = 1; j < track_back.size(); ++j) {
+          const Eigen::Vector2d a = track_back[j - 1].head<2>();
+          const Eigen::Vector2d b = track_back[j].head<2>();
+          const Eigen::Vector2d ab = b - a;
+          const double len2 = ab.squaredNorm();
+          const double t =
+              len2 > 1e-12 ? std::clamp((q - a).dot(ab) / len2, 0.0, 1.0) : 0.0;
+          if ((q - (a + t * ab)).norm() <= max_off_track) return true;
+        }
+        return false;
+      };
+      for (size_t i = 1; i < path.poses.size(); ++i) {
+        if (!near_track(path.poses[i].head<2>())) {
+          result.straight_attempt += "undriven";
+          return false;
+        }
+      }
+    }
     path.reverse.assign(path.poses.size(), back);
     path.reaches_goal = target && (*end - *target).norm() <= in.goal_tolerance_m;
     if (publish(path)) {
