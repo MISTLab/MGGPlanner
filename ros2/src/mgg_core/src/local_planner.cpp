@@ -610,12 +610,20 @@ bool LocalPlanner::standingArrivalAdmissible(const StateVec& end,
 bool LocalPlanner::pathStillCertified(const LocalPathPlan& path,
                                       double progress) {
   if (path.reverse.size() != path.poses.size()) return false;
+  if (turnOnSpot(path)) {
+    auto copy = path;
+    return certify(copy, zones_);
+  }
   auto remaining = committedPrefix(path, progress, pathLength(path));
   return certify(remaining, zones_);
 }
 bool LocalPlanner::commitmentStillCertified(const LocalPathPlan& path,
                                             double progress) {
   if (path.reverse.size() != path.poses.size()) return false;
+  if (turnOnSpot(path)) {
+    auto copy = path;
+    return certify(copy, zones_);
+  }
   auto remaining = remainingCommitment(path, progress);
   return certify(remaining, zones_);
 }
@@ -1415,10 +1423,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     ctx.preserve_hanging_root_start_height = true;
     ctx.root_is_robot = true;
   }
+  const bool is_fine_grid = in.grid_resolution_m <= 0.25 + 1e-9;
   Eigen::AlignedBox3d search_window = window;
   search_window.min().head<2>().array() += 0.6;
   search_window.max().head<2>().array() -= 0.6;
-  if (in.grid_resolution_m < GroundGridSearchOptions{}.resolution_m) {
+  if (is_fine_grid) {
     const Eigen::Vector3d reach(4.0, 4.0, std::numeric_limits<double>::infinity());
     search_window = search_window.intersection(
         Eigen::AlignedBox3d(root.head<3>() - reach, root.head<3>() + reach));
@@ -1437,12 +1446,13 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   }
   GroundGridSearch::Options options;
   options.resolution_m = in.grid_resolution_m;
-  options.sixteen_connected = !roam;
+  // Reserve 16-connected knight steps for the fine-grid retry so primary
+  // 0.35-0.40 m lattice cycles stay fast on embedded CPUs (e.g. Jetson Orin)
+  // and reach well beyond the commit horizon without hitting the time cap.
+  options.sixteen_connected = !roam && is_fine_grid;
   const double knight_reach = std::hypot(2.0, 1.0) * options.resolution_m + 0.05;
   options.connection_radius_m =
-      roam ? 0.6 : std::max(0.6, knight_reach);
-  const bool is_fine_grid =
-      in.grid_resolution_m < GroundGridSearchOptions{}.resolution_m - 1e-9;
+      options.sixteen_connected ? std::max(0.6, knight_reach) : 0.6;
   if (!roam && aim) {
     options.heuristic_target = aim->head<2>();
     options.stop_after_goal_settled = 24;
@@ -1458,13 +1468,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         budgetDeadline(std::chrono::milliseconds(120)));
   }
   const double base_root_radius =
-      roam
-          ? 0.6
-          : (!prefix.poses.empty()
-                 ? std::max(0.85, knight_reach)
-                 : (is_fine_grid
-                        ? std::min(0.65, std::max(0.65, knight_reach))
-                        : std::max(0.6, knight_reach)));
+      (!roam && !prefix.poses.empty())
+          ? 0.85
+          : ((!roam && is_fine_grid)
+                 ? std::min(0.65, std::max(0.50, knight_reach))
+                 : 0.6);
   options.root_connection_radius_m = hanging_root
       ? std::max(base_root_radius, standing_->radius) : base_root_radius;
   // Off the grid, the robot's first step went to its nearest grid point and
@@ -1484,6 +1492,22 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // turn alone sent routes to a goal behind forward round a loop instead.
   options.turn_cost_m_per_rad = roam ? (planning_.v_max / 0.6) : (0.5 * planning_.v_max / kTurnRateRadps);
   bool prefix_rejected_edge = false;
+  // When stopped without full 360-degree turning room (e.g. parked beside a
+  // wall), PathTurnCheck refuses routes whose initial departure turns >
+  // kSharpTurnRad. Skip wall-clearance repulsion on gentle root departures
+  // (<= kSharpTurnRad) so clearanceCost never diverts forward candidates
+  // sideways into an illegal sharp root turn.
+  const bool root_lacks_turn_room = prefix.poses.empty() && !room(root);
+  const auto root_gentle_departure = [&](const StateVec& from,
+                                         const StateVec& to,
+                                         bool root_edge) -> bool {
+    if (!root_edge || !root_lacks_turn_room) return false;
+    const Eigen::Vector2d step_xy = (to - from).head<2>();
+    if (step_xy.squaredNorm() <= 1e-12) return true;
+    const double dep_turn = std::abs(
+        std::remainder(std::atan2(step_xy.y(), step_xy.x()) - root[3], 2.0 * M_PI));
+    return dep_turn <= kSharpTurnRad - 0.05;
+  };
   const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                 bool root_edge) -> std::optional<double> {
     PhaseTimer timer{profile.lattice_ms};
@@ -1573,9 +1597,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
       }
       ++root_edges.admitted;
     }
-    return planning_.path_clearance_margin > 0
-        ? ground.clearanceCost(from.head<3>(), to.head<3>(), ctx.robot_box_size, 1)
-        : (to.head<3>() - from.head<3>()).norm();
+    if (planning_.path_clearance_margin > 0 &&
+        !root_gentle_departure(from, to, root_edge)) {
+      return ground.clearanceCost(from.head<3>(), to.head<3>(), ctx.robot_box_size, 1);
+    }
+    return (to.head<3>() - from.head<3>()).norm();
   };
   const auto search_started = Clock::now();
   last_full_search_time_ = search_started;
@@ -2188,7 +2214,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // to go it stands and reports why.
   // A robot with room to turn but no certified turn (its nose over a drop)
   // stands on refused terrain (above): the driver has it backed out.
-  if (!blocked_here && !result.stands_on_refused_terrain && refusals.terrain_here == 0 && !lattice.hit_limit && !roam &&
+  if (!blocked_here && !result.stands_on_refused_terrain && refusals.terrain_here == 0 && !roam &&
       prefix.poses.empty() && aim &&
       std::abs(in.speed_mps) < kStoppedSpeedMps) {
     const double cur_dist = (in.pose.head<2>() - aim->head<2>()).norm();
