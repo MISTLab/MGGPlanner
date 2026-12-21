@@ -372,7 +372,12 @@ bool PlannerNode::fastTopologicalGuidanceRoute(
       if (!peer_to_local.empty()) added_overlay = true;
     }
   }
-  if (added_overlay && nodes.size() >= 2) {
+  // Bridge cross-owner roadmaps (own graph, merged peer graphs, keyframe
+  // chains, and projected overlays) wherever their corridors overlap on the
+  // same floor with no intervening wall. graph_merge only adds rendezvous
+  // links on the first merge, so dynamic cross-owner bridging here prevents
+  // multi-robot routes from detouring back through an old rendezvous point.
+  if ((added_overlay || merged_owners.size() >= 2) && nodes.size() >= 2) {
     const double cell_size = aerial ? 3.5 : 4.0;
     struct CellKey {
       std::int64_t x, y, z;
@@ -410,16 +415,17 @@ bool PlannerNode::fastTopologicalGuidanceRoute(
                   nodes[v].owner == kKeyframeChainOwner;
               const bool involves_proj =
                   nodes[u].projected_aerial || nodes[v].projected_aerial;
-              if (!aerial && !involves_kf && !involves_proj) continue;
               const Eigen::Vector3d delta = nodes[v].pos - nodes[u].pos;
               const double max_dz =
-                  involves_kf ? (aerial ? 1.5 : 1.0) : (involves_proj ? 0.8 : 2.0);
+                  involves_kf ? (aerial ? 1.5 : 1.0)
+                              : (aerial ? 2.0 : 0.8);
               if (std::abs(delta.z()) > max_dz) continue;
-              if (!aerial && involves_proj &&
+              if (!aerial && !involves_kf &&
                   std::abs(delta.z()) > std::max(0.45, 0.35 * delta.head<2>().norm()))
                 continue;
               const double max_r =
-                  involves_kf ? (aerial ? 2.5 : 2.0) : (involves_proj ? 4.0 : 3.5);
+                  involves_kf ? (aerial ? 2.5 : 2.0)
+                              : (involves_proj ? 4.0 : (aerial ? 3.5 : 3.0));
               const double sq = delta.squaredNorm();
               if (sq > max_r * max_r) continue;
               auto it_best = nearest_by_owner.find(nodes[v].owner);
@@ -986,12 +992,30 @@ void PlannerNode::guidanceTick() {
             const bool fast_blocked = anchorWallBlocked(fast_anchor);
             const double cov_gap = anchorGap(cov_route);
             const double fast_gap = anchorGap(fast_route);
+            const auto routeLen = [&](const std::vector<geometry_msgs::msg::Point>& r) {
+              double total = 0.0;
+              Eigen::Vector3d prev = here_vec;
+              for (const auto& pt : r) {
+                const Eigen::Vector3d cur(pt.x, pt.y, pt.z);
+                total += goalMetric(prev, cur);
+                prev = cur;
+              }
+              return total;
+            };
+            const double cov_len = routeLen(cov_route);
+            const double fast_len = routeLen(fast_route);
             const bool cross_floor_illusion =
                 !aerial && !goal_z_seen &&
                 fast_anchor.z() > here_vec.z() + 1.0 &&
                 fast_gap > cov_gap + 2.0;
+            const bool fast_meaningfully_shorter =
+                !cross_floor_illusion &&
+                cov_blocked == fast_blocked &&
+                fast_gap <= cov_gap + 1.0 &&
+                fast_len + 2.0 < 0.85 * cov_len;
             if ((cov_blocked && !fast_blocked && !cross_floor_illusion) ||
                 (cov_blocked == fast_blocked && fast_gap + 1.0 < cov_gap) ||
+                fast_meaningfully_shorter ||
                 (cov_blocked && fast_blocked && !cross_floor_illusion &&
                  fast_gap <= cov_gap + 8.0 &&
                  (fast_anchor - cov_anchor).head<2>().norm() > 1.5 &&

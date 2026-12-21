@@ -762,10 +762,15 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     // Never shrink prefix short of the executing path's existing commitment
     // (e.g. when a curvature/clearance speed cap slows the robot down): the
     // executor rejects any EXTEND splice that stops before commit_length_m.
+    // Size the prefix from actual speed rather than kRestHorizonSpeedMps so a
+    // slowing robot approaching a corner does not keep pinning its splice root
+    // 1.2 m ahead into a wall and stalling on bc=prefix until a full stop.
     const double remain_commit =
         std::max(0.0, in.executing_path->commit_length_m - in.progress_m);
+    const double speed_commit =
+        commitmentLength(std::abs(in.speed_mps), in.braking);
     prefix = committedPrefix(*in.executing_path, in.progress_m,
-                             std::max(commit, remain_commit));
+                             std::max(speed_commit, remain_commit));
     if (!timed_certify(prefix, in.no_go_zones)) {
       // The executor is held to the path's own commitment, not to this
       // cycle's horizon. When only what lies beyond it lost certification,
@@ -1481,8 +1486,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
   // passed for progress and the robot went on past its way back.
   options.nudge_root_edges = !hanging_root && prefix.poses.empty();
   // Near the robot, where it drives next: it replans as it goes, and
-  // nudging the whole window cost most of the cycle (2026-10-26).
-  options.nudge_radius_m = 4.0;
+  // nudging the whole window cost most of the cycle (2026-10-26). Fine
+  // retries only need cell nudging immediately around the doorway/bend.
+  options.nudge_radius_m = is_fine_grid ? 2.0 : 4.0;
   // A route costs every turn it asks of the robot as travel, its first from
   // the robot's heading: the angle at the controller's turn cap, driven at
   // cruise speed. Routes of equal length to the lattice cells round the
@@ -1866,6 +1872,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     return kept;
   };
+  // Track certified-length-exempt short forward candidates when stopped so a
+  // robot in a tight doorway or incomplete fine search does not discard valid
+  // 0.45-1.15 m progress and stall for 10 s when no >= commit path exists.
+  const double min_stopped_step = std::max(0.45, in.braking.margin_m + 0.15);
+  struct ShortCandidate {
+    int id;
+    double gap;
+    double length;
+  };
+  std::vector<ShortCandidate> short_candidates;
   for (const auto& candidate : candidates) {
     planningCheckpoint();
     const auto route = lattice.route(candidate.id);
@@ -1890,8 +1906,15 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
     auto lattice_path = build(route, std::vector<bool>(route.size(), false));
     if (!lattice_path) continue;
-    if (!lattice_path->reaches_goal && pathLength(*lattice_path) + 1e-9 < commit) {
+    const double lp_len = pathLength(*lattice_path);
+    if (!lattice_path->reaches_goal && lp_len + 1e-9 < commit) {
       ++refusals.too_short;
+      if (!roam && prefix.poses.empty() &&
+          std::abs(in.speed_mps) < kStoppedSpeedMps &&
+          lp_len + 1e-9 >= min_stopped_step &&
+          candidate.gap <= root_gap - 0.15) {
+        short_candidates.push_back({candidate.id, candidate.gap, lp_len});
+      }
       continue;
     }
     // A route is straightened once its lattice path is certified: refused
@@ -2204,6 +2227,43 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     boxed_in = boxed_in && retry.blocked_cause == "boxed_in";
     if (!retry.checks_complete) search_complete = false;
   }
+  // When stopped without full turning room (tight doorway/corner) or when the
+  // bounded lattice hit its time cap before reaching `commit`, accept the best
+  // certified shorter forward lattice route (>= min_stopped_step) instead of
+  // discarding it as too_short and stalling. Preserves open-space look-around
+  // behavior when search_complete && room(in.pose). Note: do not gate on
+  // refusals.terrain_here or stands_on_refused_terrain, because long U-turn
+  // candidates that swept a side wall while turning set those flags even when
+  // a straight short step ahead is completely clear; admissible() certifies
+  // every short candidate's terrain and swept footprint directly.
+  const bool allow_short_stopped_step = !search_complete || !room(in.pose);
+  if (allow_short_stopped_step && !short_candidates.empty() && !blocked_here &&
+      !roam && prefix.poses.empty() &&
+      std::abs(in.speed_mps) < kStoppedSpeedMps && Clock::now() < deadline) {
+    std::sort(short_candidates.begin(), short_candidates.end(),
+              [](const ShortCandidate& a, const ShortCandidate& b) {
+                return std::tie(a.gap, b.length, a.id) <
+                       std::tie(b.gap, a.length, b.id);
+              });
+    const std::size_t max_short_tries =
+        std::min<std::size_t>(short_candidates.size(), 6);
+    for (std::size_t si = 0; si < max_short_tries && Clock::now() < deadline;
+         ++si) {
+      planningCheckpoint();
+      const auto route = lattice.route(short_candidates[si].id);
+      if (route.size() < 2) continue;
+      auto short_path = build(route, std::vector<bool>(route.size(), false));
+      if (!short_path || pathLength(*short_path) + 1e-9 < min_stopped_step)
+        continue;
+      if (admissible(*short_path)) {
+        result.stands_on_refused_terrain = false;
+        emit(std::move(*short_path));
+        result.refusals = refusals;
+        result.reason = "certified short forward step";
+        return result;
+      }
+    }
+  }
   // Only where the robot cannot turn, and only to reach somewhere behind
   // it: a candidate that sets off behind it, refused for the turn it has no
   // room to make. Backing out wherever no forward path was certified
@@ -2220,7 +2280,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     const double cur_dist = (in.pose.head<2>() - aim->head<2>()).norm();
     const double goal_yaw =
         std::atan2(aim->y() - in.pose.y(), aim->x() - in.pose.x());
-    const double min_step = std::max(0.40, commit);
+    const double min_step =
+        allow_short_stopped_step ? min_stopped_step : std::max(0.40, commit);
     if (cur_dist > in.goal_tolerance_m + 0.35 &&
         std::abs(std::remainder(goal_yaw - in.pose[3], 2 * M_PI)) <= 1.31) {
       const double headings[8] = {
@@ -2228,14 +2289,19 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
           in.pose[3] + 0.12, in.pose[3] - 0.12,
           in.pose[3] + 0.28, in.pose[3] - 0.28,
           in.pose[3] + 0.45, in.pose[3] - 0.45};
-      const double max_step =
-          hanging_root ? std::max(1.0, standing_->radius + 0.50) : 1.0;
+      const double max_step = hanging_root
+                                  ? std::max(1.5, standing_->radius + 0.50)
+                                  : std::max(1.5, commit);
       const double long_len = std::min(max_step, std::max(min_step, cur_dist));
-      const double lengths[3] = {long_len, std::min(0.60, long_len), std::min(0.40, long_len)};
+      const double lengths[3] = {
+          long_len, std::min(0.80, long_len), std::min(min_step, long_len)};
       int angled_tried = 0;
       std::string last_angled_refusal;
+      double prev_len = -1.0;
       for (const double step_len : lengths) {
         if (step_len + 1e-9 < min_step) continue;
+        if (prev_len > 0.0 && std::abs(step_len - prev_len) < 1e-3) continue;
+        prev_len = step_len;
         for (const double h : headings) {
           const auto end = onLocalGround(
               in.pose.head<3>() +

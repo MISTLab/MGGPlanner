@@ -7195,5 +7195,42 @@ TEST_F(PlannerNodeTest, GroundMidLandingDoesNotClimbBackToUpperFloorDeadEnd) {
   }
 }
 
+TEST_F(PlannerNodeTest, GroundFastTopologicalGuidanceBridgesOverlappingPeerCorridorWithoutDetour) {
+  // Reproduces Botman choosing a long detour back to an old rendezvous point:
+  // Robot 1 (own) is at (-3.4, 4.4) with its own chain heading south-east to
+  // (-1.6, -1.4), where it originally merged with Peer 2 (Aslan). Peer 2 also
+  // has vertices right nearby at (-5.0, 3.0) leading directly to (-11.8, -6.2).
+  // Fast topological guidance must bridge directly across the 2.1 m gap to
+  // (-5.0, 3.0) instead of detouring south-east through (-1.6, -1.4).
+  auto node = makeNode("ground_peer_bridge_shortcut", "world");
+  PlannerNodeTestPeer::acceptOdometry(*node, odometryAt(-3.4, 4.4, 0.05, 1));
+
+  // Own chain (robot 1): (-3.4, 4.4) -> (-2.5, 1.5) -> (-1.6, -1.4)
+  const int r0 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -1.6, -1.4, 0.35, {});
+  const int r1 = PlannerNodeTestPeer::addGlobalVertex(*node, 1, -2.5, 1.5, 0.35, {r0});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 1, -3.4, 4.4, 0.35, {r1});
+
+  // Peer 2 (merged ONLY at the old rendezvous r0 = (-1.6, -1.4)!):
+  // (-1.6, -1.4) -> (-3.5, -1.0) -> (-5.0, 3.0) -> (-8.5, -1.5) -> (-11.8, -6.2)
+  const int p0 = PlannerNodeTestPeer::addGlobalVertex(*node, 2, -1.8, -1.4, 0.35, {r0});
+  const int p1 = PlannerNodeTestPeer::addGlobalVertex(*node, 2, -3.5, -1.0, 0.35, {p0});
+  const int p2 = PlannerNodeTestPeer::addGlobalVertex(*node, 2, -5.0, 3.0, 0.35, {p1});
+  const int p3 = PlannerNodeTestPeer::addGlobalVertex(*node, 2, -8.5, -1.5, 0.35, {p2});
+  PlannerNodeTestPeer::addGlobalVertex(*node, 2, -11.8, -6.2, 0.35, {p3});
+
+  std::vector<geometry_msgs::msg::Point> route;
+  std::string reason;
+  ASSERT_TRUE(PlannerNodeTestPeer::fastTopologicalGuidance(
+      *node, {-11.8, -6.2, 0.35}, route, reason)) << reason;
+  ASSERT_GE(route.size(), 3u);
+  bool detoured_east = false;
+  for (const auto& pt : route) {
+    if (pt.x > -2.8 && pt.y < 2.0) detoured_east = true;
+  }
+  EXPECT_FALSE(detoured_east) << "Route detoured south-east to old rendezvous instead of bridging nearby peer vertex";
+  EXPECT_NEAR(route.back().x, -11.8, 1e-6);
+  EXPECT_NEAR(route.back().y, -6.2, 1e-6);
+}
+
 #endif  // MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY
 }  // namespace mgg_ros

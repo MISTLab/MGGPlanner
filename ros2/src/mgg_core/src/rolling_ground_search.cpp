@@ -127,15 +127,27 @@ GroundGridSearchResult GroundGridSearch::search(
         if (!state.allFinite() || !window.contains(state.head<3>())) return std::nullopt;
         return state;
       };
-      for (double offset : {.125, -.125, .25, -.25, .375, -.375, .5, -.5}) {
+      // On fine grids (<= 0.25 m), quarter-cell steps already provide ~5 cm
+      // lateral resolution (matching eighth-cell steps on 0.40 m grids), while
+      // quartering worst-case wall-adjacent edge checks during fine retries.
+      static constexpr double kCoarseOffsets[8] = {
+          .125, -.125, .25, -.25, .375, -.375, .5, -.5};
+      static constexpr double kFineOffsets[2] = {.25, -.25};
+      const bool fine_nudge = resolution <= 0.25 + 1e-9;
+      const double* offsets = fine_nudge ? kFineOffsets : kCoarseOffsets;
+      const std::size_t offset_count = fine_nudge ? 2 : 8;
+      const double nudge_step = fine_nudge ? 0.25 : 0.125;
+      for (std::size_t oi = 0; oi < offset_count; ++oi) {
+        const double offset = offsets[oi];
         const auto state = at(offset);
         if (!state || !(cost = check(from, *state, root_edge))) continue;
         // The first place admitted is the one nearest what refused the grid
         // point; the cell stands mid-way along the run admitted beyond it,
         // where a lane's next cell can follow (2026-10-26).
         std::vector<std::pair<StateVec, double>> run{{*state, *cost}};
-        for (double next = offset + std::copysign(.125, offset); std::abs(next) <= .5 + 1e-9;
-             next += std::copysign(.125, offset)) {
+        for (double next = offset + std::copysign(nudge_step, offset);
+             std::abs(next) <= .5 + 1e-9;
+             next += std::copysign(nudge_step, offset)) {
           const auto beyond = at(next);
           const auto beyond_cost = beyond ? check(from, *beyond, root_edge) : std::nullopt;
           if (!beyond_cost) break;
@@ -171,7 +183,9 @@ GroundGridSearchResult GroundGridSearch::search(
       options.sixteen_connected &&
       std::hypot(2.0, 1.0) * resolution <= options.connection_radius_m + 1e-9;
   const bool nudge_cells = resolution > 0.15 + 1e-9;
-  const double root_nudge_radius = std::max(0.65, 1.5 * resolution);
+  const double root_nudge_radius =
+      resolution <= 0.25 + 1e-9 ? std::max(0.35, 1.5 * resolution)
+                                : std::max(0.65, 1.5 * resolution);
   bool goal_settled = false;
   std::size_t settled_after_goal = 0;
   while (!queue.empty()) {

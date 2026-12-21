@@ -3524,3 +3524,102 @@ TEST(LocalPlanner, TurnOnSpotRemainsCertifiedAcrossRecheck) {
   EXPECT_TRUE(planner.pathStillCertified(turn, 0.0)) << planner.lastRefusal();
   EXPECT_TRUE(planner.commitmentStillCertified(turn, 0.0)) << planner.lastRefusal();
 }
+
+TEST(LocalPlanner, StoppedTightDoorwayPublishesShortForwardStep) {
+  // Reproduces Botman tight-corridor stall: stopped Bunker Mini (v_max=1.5 ->
+  // commit=1.20 m) without 360 deg turn room in a 0.90 m wide throat where
+  // only ~0.75 m of clear forward floor exists before a wall/bend (< 1.20 m).
+  // Previously discarded valid forward paths as too_short and angled_attempt
+  // skipped all lengths (max_step=1.0 < min_step=1.20). Must publish a
+  // certified short forward step (>= 0.45 m) instead of stalling.
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -30; x <= 30; ++x)
+    for (int y = -30; y <= 30; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s;
+  s.map = mgg_test::LocalMap(std::move(tops), 0.10);
+  // Narrow corridor walls at y = +-0.46 m and end wall at x = +1.30 m (leaving
+  // ~0.85 m of forward chassis clearance from x=0 with center_offset=-0.12 m).
+  s.map.solids.push_back(Eigen::AlignedBox3d(
+      Eigen::Vector3d(-1.0, 0.46, 0.05), Eigen::Vector3d(1.6, 1.0, 1.2)));
+  s.map.solids.push_back(Eigen::AlignedBox3d(
+      Eigen::Vector3d(-1.0, -1.0, 0.05), Eigen::Vector3d(1.6, -0.46, 1.2)));
+  s.map.solids.push_back(Eigen::AlignedBox3d(
+      Eigen::Vector3d(1.30, -1.0, 0.05), Eigen::Vector3d(1.60, 1.0, 1.2)));
+
+  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
+  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
+  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
+  s.planning.max_ground_height = 0.63;
+  s.planning.max_step_height = 0.16;
+  s.planning.path_clearance_margin = 0.25;
+  s.planning.v_max = 1.5;
+
+  GroundLayerParams gparams;
+  gparams.window_size_m = {8.0, 8.0};
+  GroundLayer layer(s.map, s.planning, s.robot, gparams);
+  layer.reset({0.0, 0.0, 0.63}, 0.0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = StateVec(0.0, 0.0, 0.63, 0.0);
+  in.speed_mps = 0.0;
+  in.grid_resolution_m = 0.35;
+  in.target = Eigen::Vector3d(3.0, 0.0, 0.63);
+  in.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+
+  const auto res = planner.plan(in, {});
+  ASSERT_TRUE(res.path) << res.reason << " / " << res.blocked_cause;
+  EXPECT_EQ(res.status, LocalStatus::kMoving);
+  EXPECT_FALSE(res.path->reverse.front());
+  EXPECT_GE(pathLength(*res.path), 0.45);
+  EXPECT_LT(pathLength(*res.path), 1.20);
+  EXPECT_GT(res.path->commit_length_m, in.braking.margin_m);
+  EXPECT_TRUE(planner.pathStillCertified(*res.path, 0.0)) << planner.lastRefusal();
+  EXPECT_TRUE(planner.commitmentStillCertified(*res.path, 0.0)) << planner.lastRefusal();
+}
+
+TEST(LocalPlanner, SlowdownApproachingCornerDoesNotStretchPrefixIntoWall) {
+  // Executing a 1.6 m east path with commit_length_m = 1.20 m into a wall at
+  // x = 2.2 m. After advancing 0.60 m and slowing to 0.15 m/s, remain_commit
+  // is 0.60 m (to x=1.20) while speed_commit is ~0.36 m. Prefix must stop at
+  // x=1.20 m rather than stretching to x=1.60 m (via kRestHorizonSpeedMps=0.6)
+  // so the planner smoothly extends north around the corner without bc=prefix.
+  mgg_test::LocalScene s;
+  s.planning.v_max = 1.5;
+  s.map.solids.push_back(Eigen::AlignedBox3d(
+      Eigen::Vector3d(2.2, -2.0, 0.05), Eigen::Vector3d(2.6, 2.0, 1.5)));
+  s.layer.reset({0.0, 0.0, 0.5}, 0.0);
+  s.layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  LocalPathPlan exec;
+  exec.session_id = in.session_id;
+  exec.request_id = in.request_id;
+  exec.epoch = in.epoch;
+  exec.sequence_id = 10;
+  for (int i = 0; i <= 8; ++i) {
+    exec.poses.push_back(StateVec(0.2 * i, 0.0, 0.5, 0.0));
+  }
+  exec.reverse.assign(exec.poses.size(), false);
+  exec.commit_length_m = 1.20;
+  exec.prefix_length = 7;
+  ASSERT_TRUE(planner.pathStillCertified(exec, 0.0));
+
+  in.executing_path = exec;
+  in.pose = StateVec(0.60, 0.0, 0.5, 0.0);
+  in.progress_m = 0.60;
+  in.speed_mps = 0.15;
+  in.sequence_id = 11;
+  in.target = Eigen::Vector3d(1.2, 4.0, 0.5);
+
+  const auto res = planner.plan(in, {});
+  ASSERT_TRUE(res.path) << res.reason << " / " << res.blocked_cause;
+  EXPECT_EQ(res.path->kind, LocalPathKind::kExtend);
+  ASSERT_GE(res.path->prefix_length, 2u);
+  const double prefix_end_x = res.path->poses[res.path->prefix_length - 1].x();
+  EXPECT_LE(prefix_end_x, 1.25) << "Prefix was artificially stretched past remain_commit into the corner";
+  EXPECT_GT(res.path->poses.back().y(), 2.5);
+  EXPECT_TRUE(planner.pathStillCertified(*res.path, 0.0)) << planner.lastRefusal();
+}
