@@ -625,7 +625,7 @@ void GroundLayer::recheck(std::chrono::steady_clock::time_point deadline,
                                     support_voxel.z() + 0.5 * resolution_);
         }
         const double floor_band =
-            resolution_ < 0.15
+            resolution_ <= 0.15 + 1e-9
                 ? std::min(planning_.max_step_height, 1.5 * resolution_)
                 : 0.5 * resolution_;
         const double low =

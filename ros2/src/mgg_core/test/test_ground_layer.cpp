@@ -1477,5 +1477,52 @@ TEST(GroundLayer, FloorStraddlingFineVoxelBoundaryIsNotMarkedOverhang) {
   EXPECT_EQ(layer.verdict({0.75, 0.05}), GroundVerdict::kAdmitted);
   EXPECT_EQ(layer.verdict({1.45, 0.05}), GroundVerdict::kRefusedOverhang);
 }
+
+TEST(GroundLayer, FloorStraddling015mVoxelBoundaryIsNotMarkedOverhang) {
+  // Real-robot Aslan/Botman regression (2026-12-21): at 0.15 m resolution the
+  // legacy `resolution_ < 0.15` guard dropped floor_band to 0.075 m, causing
+  // flat floor returns straddling the -0.600 m boundary (within max_step_height
+  // = 0.17 m) to be refused as kRefusedOverhang.
+  struct Straddle015Map : mgg_test::TerrainFixture {
+    Straddle015Map() : mgg_test::TerrainFixture(0.15, makeTops()) {}
+    static std::map<std::pair<std::int64_t, std::int64_t>, double> makeTops() {
+      std::map<std::pair<std::int64_t, std::int64_t>, double> t;
+      for (int x = -25; x <= 25; ++x)
+        for (int y = -25; y <= 25; ++y) t[{x, y}] = -0.608;
+      return t;
+    }
+    std::optional<Eigen::AlignedBox3d> windowBounds() const override {
+      return Eigen::AlignedBox3d(Eigen::Vector3d(-3.75, -3.75, -2.1),
+                                 Eigen::Vector3d(3.75, 3.75, 1.95));
+    }
+    VoxelStatus getBoxStatus(const Eigen::Vector3d& p,
+                             const Eigen::Vector3d& size,
+                             bool stop) const override {
+      const double zmin = p.z() - size.z() / 2.0;
+      const double zmax = p.z() + size.z() / 2.0;
+      // Floor noise straddling -0.600 m up to -0.50 m (+0.108 m above -0.608 m,
+      // strictly within max_step_height = 0.17 m).
+      if (p.x() >= 0.45 && p.x() <= 1.05 && std::abs(p.y()) <= 0.30 &&
+          zmin <= -0.50 && zmax >= -0.60)
+        return VoxelStatus::kOccupied;
+      // Genuine knee-high obstacle at -0.40..-0.20 m (+0.208 m above floor).
+      if (p.x() >= 1.50 && p.x() <= 2.10 && std::abs(p.y()) <= 0.30 &&
+          zmin <= -0.20 && zmax >= -0.40)
+        return VoxelStatus::kOccupied;
+      return mgg_test::TerrainFixture::getBoxStatus(p, size, stop);
+    }
+  };
+  Straddle015Map map;
+  PlanningParams p = planning();
+  p.max_step_height = 0.17;
+  p.max_ground_height = 0.63;
+  RobotParams r = robot();
+  r.size = {0.68, 0.60, 0.25};
+  GroundLayer layer(map, p, r);
+  layer.reset({0.0, 0.0, 0.022}, -0.608);
+  finish(layer);
+  EXPECT_EQ(layer.verdict({0.75, 0.075}), GroundVerdict::kAdmitted);
+  EXPECT_EQ(layer.verdict({1.80, 0.075}), GroundVerdict::kRefusedOverhang);
+}
 }  // namespace
 }  // namespace mgg

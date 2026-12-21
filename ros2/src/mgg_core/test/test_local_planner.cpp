@@ -3787,3 +3787,61 @@ TEST(LocalPlanner, StandingWallGrazeAllowsPullingAwayButBlocksMovingIntoWall) {
   into_wall.reverse = {true, true};
   EXPECT_FALSE(planner.pathStillCertified(into_wall, 0.0));
 }
+
+TEST(LocalPlanner, StoppedRobotTurningOnValidExecutingPathContinuesWithoutBreak) {
+  // While rotating in place or accelerating from rest (speed_mps == 0) on a
+  // still-certified executing path that already reaches the goal past its
+  // committed prefix, MGG must continue with EXTEND instead of firing repeated
+  // BREAK restarts that zero cmd_vel every cycle.
+  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
+  for (int x = -30; x <= 30; ++x)
+    for (int y = -30; y <= 30; ++y) tops[{x, y}] = 0.0;
+  mgg_test::LocalScene s;
+  s.map = mgg_test::LocalMap(std::move(tops), 0.15);
+  // Dead-end wall right past the goal at x = 2.65 so lattice search from the
+  // prefix end cannot extend further and hits prefix_rejected_edge.
+  s.map.solids.push_back(Eigen::AlignedBox3d(
+      Eigen::Vector3d(2.65, -2.0, 0.05), Eigen::Vector3d(3.2, 2.0, 1.2)));
+
+  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
+  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
+  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
+  s.planning.max_ground_height = 0.63;
+  s.planning.max_step_height = 0.17;
+  s.planning.v_max = 1.5;
+
+  GroundLayerParams gparams;
+  gparams.window_size_m = {8.0, 8.0};
+  GroundLayer layer(s.map, s.planning, s.robot, gparams);
+  layer.reset({0.0, 0.0, 0.63}, 0.0);
+  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
+
+  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
+  auto in = s.inputs();
+  in.pose = StateVec(0.0, 0.0, 0.63, 0.0);
+  in.speed_mps = 0.0;
+  in.grid_resolution_m = 0.35;
+  in.target = Eigen::Vector3d(2.0, 0.0, 0.63);
+  in.goal_tolerance_m = 0.15;
+  in.allow_path_reuse = false;
+  in.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+
+  const auto first = planner.plan(in, {});
+  ASSERT_TRUE(first.path) << first.reason << " / " << first.blocked_cause;
+  ASSERT_TRUE(first.path->reaches_goal);
+
+  // Next cycle while still turning/starting from rest (speed_mps == 0,
+  // progress == 0) with updated guidance_sequence_id: must EXTEND, not BREAK.
+  auto next = in;
+  next.executing_path = *first.path;
+  next.executing_invalid = false;
+  next.progress_m = 0.0;
+  next.speed_mps = 0.0;
+  next.guidance_sequence_id = first.path->guidance_sequence_id + 1;
+  next.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+
+  const auto second = planner.plan(next, {});
+  ASSERT_TRUE(second.path) << second.reason << " / " << second.blocked_cause;
+  EXPECT_EQ(second.path->kind, LocalPathKind::kExtend);
+  EXPECT_EQ(second.path->extends_sequence_id, first.path->sequence_id);
+}

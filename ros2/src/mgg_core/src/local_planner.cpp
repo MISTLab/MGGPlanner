@@ -2566,8 +2566,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
     }
   }
   if (same && !in.executing_invalid && !prefix.poses.empty() &&
-      !prefix.reverse.front() && !blocked_here &&
-      std::abs(in.speed_mps) >= kStoppedSpeedMps) {
+      !prefix.reverse.front() && !blocked_here) {
     const auto remaining = committedPrefix(
         *in.executing_path, in.progress_m, pathLength(*in.executing_path));
     const double rem_len = pathLength(remaining);
@@ -2576,10 +2575,15 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
         target && !remaining.poses.empty() &&
         (remaining.poses.back().head<3>() - *target).norm() <=
             in.goal_tolerance_m + 1e-9;
+    const bool moving = std::abs(in.speed_mps) >= kStoppedSpeedMps;
     const bool progresses_to_aim =
         !aim || remaining.poses.empty() ||
-        (remaining.poses.back().head<2>() - aim->head<2>()).norm() <
-            (prefix.poses.back().head<2>() - aim->head<2>()).norm() + 0.10;
+        (moving
+             ? (remaining.poses.back().head<2>() - aim->head<2>()).norm() <
+                   (prefix.poses.back().head<2>() - aim->head<2>()).norm() + 0.10
+             : (reaches ||
+                (remaining.poses.back().head<2>() - aim->head<2>()).norm() + 0.10 <
+                    (in.pose.head<2>() - aim->head<2>()).norm()));
     if (remaining.poses.size() > 1 && progresses_to_aim &&
         (reaches || rem_len > pre_len + 0.05)) {
       auto continuation = identity;
